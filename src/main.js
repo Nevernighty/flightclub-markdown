@@ -9,10 +9,32 @@ const { MarkdownView, Menu, Modal, Notice, Platform, Plugin, TFile, TFolder, req
 /*__FC_PLUGIN_UPDATE__*/
 /*__FC_MARKDOWN_MEDIA__*/
 /*__FC_MARKDOWN_DIFF__*/
-const PLUGIN_VERSION = "1.14.0";
+const PLUGIN_VERSION = "1.15.0";
 const SHARED_FOLDER = "FlightClub Shared/";
 const SYNC_ARCHIVE_PREFIX = "FlightClub Sync Archive";
 const DEFAULT_HUB_CITIES = ["Київ", "Житомир", "Луцьк", "Львів"];
+
+function fcRandomUuid() {
+  try {
+    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+      return crypto.randomUUID();
+    }
+  } catch {}
+  const bytes = new Uint8Array(16);
+  try {
+    if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+      crypto.getRandomValues(bytes);
+    } else {
+      for (let i = 0; i < 16; i++) bytes[i] = Math.floor(Math.random() * 256);
+    }
+  } catch {
+    for (let i = 0; i < 16; i++) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
 
 function driveOpenUrlForPath(fileId, filePath = "") {
   const cleanId = String(fileId || "").trim();
@@ -3080,8 +3102,8 @@ class FlightClubSettingTab extends BasePluginSettingTab {
 module.exports = class FlightClubMarkdown extends Plugin {
   async onload() {
     this.alive = true;
-    this.clientId = "obs-" + crypto.randomUUID().slice(0, 12);
-    this.sharedPresenceId = crypto.randomUUID();
+    this.clientId = "obs-" + fcRandomUuid().slice(0, 12);
+    this.sharedPresenceId = fcRandomUuid();
     this.sharedPresenceSequence = 0;
     this.sourceKind = Platform?.isMobileApp ? "obsidian-mobile" : "obsidian";
     const data = await this.loadData().catch(() => null);
@@ -3097,9 +3119,16 @@ module.exports = class FlightClubMarkdown extends Plugin {
     this.pendingPageCreates = new Map(Object.entries(data?.pendingPageCreates ?? {}).filter(([path,value]) =>
       !isSyncArchivePath(path) && UUID.test(value?.userId ?? "") && SLUG.test(value?.slug ?? "") && /^[a-f0-9]{64}$/.test(value?.bodyHash ?? "")));
     this.requestCount=0;this.requestWaiters=new Set();this.updatingPlugin=false;
+    const fallbackPluginDir = (this.app.vault.configDir || ".obsidian") + "/plugins/flightclub-markdown";
+    const rawManifestDir = typeof this.manifest?.dir === "string"
+      ? this.manifest.dir.trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "")
+      : "";
+    const resolvedPluginDir = rawManifestDir && rawManifestDir.endsWith("/plugins/flightclub-markdown")
+      ? rawManifestDir
+      : fallbackPluginDir;
     this.updater=FC_PLUGIN_UPDATE.createPluginUpdater({
       adapter:this.app.vault.adapter,
-      directory:(this.app.vault.configDir||'.obsidian')+'/plugins/flightclub-markdown',
+      directory:resolvedPluginDir,
       requestUrl,getVersion:()=>PLUGIN_VERSION,getAppVersion:()=>obsidian.apiVersion,isActive:()=>this.alive,
       onState:()=>{
         if(!this.alive||!this.livePeers)return;
@@ -3642,6 +3671,37 @@ module.exports = class FlightClubMarkdown extends Plugin {
 
     this.addCommand({id:'update-plugin',name:'Перевірити й оновити плагін FlightClub',callback:()=>void this.checkPluginVersion(true,true)});
     this.registerInterval(setInterval(()=>{if(this.alive)void this.checkPluginVersion(true,false);},6*60*60*1000));
+    const scheduleResumeVersionCheck = (fromOnline = false) => {
+      if (!this.alive || !this.updater || this.updatingPlugin || this.checkingVersion) return;
+      if (typeof document !== "undefined" && document.hidden) return;
+      const snap = this.updater.snapshot();
+      const nowMs = Date.now();
+      const age = snap.verifiedAt ? nowMs - snap.verifiedAt : Infinity;
+      const minGap = snap.error ? 30_000 : 10 * 60_000;
+      if (!fromOnline && age < minGap) return;
+      if (fromOnline && !snap.error && age < 10 * 60_000) return;
+      if (this._lastResumeCheckAt && nowMs - this._lastResumeCheckAt < 15_000) return;
+      this._lastResumeCheckAt = nowMs;
+      if (fromOnline && snap.error) {
+        void this.checkPluginVersion(true, false).then((st) => {
+          if (this.alive && this.versionPromptReady && st?.status === "required") this.showUpdateDialog();
+        });
+      } else {
+        void this.checkPluginVersion(false, Boolean(this.versionPromptReady));
+      }
+    };
+    if (typeof this.registerDomEvent === "function") {
+      if (typeof document !== "undefined") {
+        this.registerDomEvent(document, "visibilitychange", () => {
+          if (!document.hidden) scheduleResumeVersionCheck(false);
+        });
+      }
+      if (typeof window !== "undefined") {
+        this.registerDomEvent(window, "online", () => {
+          scheduleResumeVersionCheck(true);
+        });
+      }
+    }
     this.registerInterval(setInterval(() => { if (!document.hidden) void this.runAutomaticDriveSync({ periodic: true }); }, 60_000));
     this.registerInterval(setInterval(() => { if (!document.hidden) void this.runAutomaticFolderSync(); }, 45_000));
     this.registerInterval(setInterval(() => { if (!document.hidden) void this.sharedVaultPulse(); }, 15_000));
@@ -4496,13 +4556,62 @@ module.exports = class FlightClubMarkdown extends Plugin {
     }
   }
 
+  formatUpdateErrorMessage(errorOrCode, backup){
+    const code = typeof errorOrCode === "string" ? errorOrCode : (errorOrCode?.code || "");
+    const bkp = backup || (typeof errorOrCode === "object" ? errorOrCode?.backup : null);
+    switch (code) {
+      case "UPDATE_INTEGRITY_FAILED":
+        return "Контрольна сума пакета не збігається (файл пошкоджено під час завантаження). Перевірте інтернет і повторіть спробу.";
+      case "UPDATE_DOWNLOAD_HTTP":
+        return "Сервер FlightClub тимчасово не віддав архів оновлення (помилка HTTP). Повторіть спробу за кілька секунд.";
+      case "UPDATE_DOWNLOAD_FAILED":
+        return "Не вдалося завантажити пакет оновлення. Перевірте інтернет і повторіть спробу.";
+      case "UPDATE_READBACK_FAILED":
+        return "Пристрій не встиг підтвердити запис файлів у Vault (затримка Android SAF / iCloud Drive / хмарної синхронізації). Зачекайте кілька секунд і спробуйте ще раз.";
+      case "OBSIDIAN_UPDATE_REQUIRED":
+        return "Потрібна новіша версія самої програми Obsidian. Оновіть Obsidian у App Store, Google Play або на obsidian.md, а потім повторіть.";
+      case "UPDATE_ROLLBACK_REQUIRED":
+        return "Не вдалося відновити файли плагіна." + (bkp ? " Резервна копія: " + bkp + "." : "") + " Синхронізацію призупинено до відновлення.";
+      case "INVALID_ARCHIVE":
+      case "INVALID_MANIFEST":
+        return "Завантажений архів оновлення некоректний або пошкоджений. Попередні файли збережено — спробуйте ще раз або встановіть .zip вручну.";
+      case "UPDATE_CHECK_UNAVAILABLE":
+        return "Перевірка версії недоступна. Перевірте інтернет і натисніть «Перевірити ще раз».";
+      case "UPDATE_CANCELLED":
+        return "Оновлення скасовано.";
+      case "DISK_VERSION_CHANGED":
+        return "Файли плагіна на диску змінилися (можливо, після синхронізації з іншого пристрою). Перезапустіть Obsidian і перевірте версію ще раз.";
+      case "UPDATE_BUSY":
+        return (typeof errorOrCode === "object" && errorOrCode?.message) ? errorOrCode.message : "Дочекайтеся завершення імпорту або публікації.";
+      case "UPDATE_INSTALL_FAILED":
+        return "Не вдалося записати файли оновлення у папку плагіна (обмеження ОС або сховища). Попередні файли збережено — повторіть спробу або скопіюйте посилання .zip.";
+      default:
+        if (code) return "Оновлення не завершене (" + code + "). Попередні файли плагіна збережено. Повторіть спробу.";
+        return (typeof errorOrCode === "object" && errorOrCode?.message) ? errorOrCode.message : "Оновлення не завершене. Попередні файли плагіна збережено.";
+    }
+  }
+
   showUpdateDialog(){
-    if(this.updateDialog||!this.alive)return;
-    const state=this.updater.snapshot(),modal=new Modal(this.app);this.updateDialog=modal;
-    modal.onOpen=()=>{
-      const content=modal.contentEl;content.addClass('fc-update-dialog');
+    if(!this.alive||!this.updater)return;
+    if(this.updateDialog){
+      this.updateDialog._fcRender?.();
+      return;
+    }
+    const modal=new Modal(this.app);this.updateDialog=modal;
+    let lastError=null;
+    const clearNode=(el)=>{
+      if(typeof el.empty==="function")el.empty();
+      else if(typeof el.replaceChildren==="function")el.replaceChildren();
+      else if(Array.isArray(el.children))el.children.length=0;
+    };
+    const renderBody=()=>{
+      if(!this.alive||this.updateDialog!==modal)return;
+      const state=this.updater.snapshot();
+      const content=modal.contentEl;
+      clearNode(content);
+      content.addClass?.('fc-update-dialog');
       content.createEl('h2',{text:state.status==='required'?'Оновіть FlightClub':'Оновлення плагіна'});
-      content.createEl('p',{text:'Встановлено '+PLUGIN_VERSION+(state.release?(state.status==='current'?' (актуальна · на сервері '+state.release.version+')':' · Доступно '+state.release.version):'')});
+      content.createEl('p',{text:'Встановлено '+PLUGIN_VERSION+(state.release?(state.status==='current'?' (актуальна · на сервері '+state.release.version+')':state.status==='installed'?' · Встановлено '+(state.installedOnDisk||state.release.version)+' (потрібен перезапуск)':' · Доступно '+state.release.version):'')});
       if(state.release?.history?.length){
         const history=content.createDiv({cls:'fc-plugin-release-history',attr:{'aria-label':'Журнал версій'}});
         for(const [index,entry] of state.release.history.entries()){
@@ -4512,72 +4621,160 @@ module.exports = class FlightClubMarkdown extends Plugin {
           for(const change of entry.changes)changes.createEl('li',{text:change});
         }
       }
-      content.createEl('p',{text:state.status==='required'?'Для синхронізації потрібна актуальна версія плагіна. Ваші нотатки й налаштування зберігаються.':'Перевірений пакет встановлюється зі збереженням акаунта, налаштувань і локальних файлів.'});
-      const status=content.createDiv({cls:'fc-update-status',attr:{role:'status'}});
-      if(state.error)status.setText('Перевірка версії недоступна. Повторіть спробу.');
-      const actions=content.createDiv({cls:'fc-update-actions'});
       const isCommunityManaged=Boolean(FC_PLUGIN_UPDATE?.COMMUNITY_MANAGED);
-      if(state.release&&state.status!=='current'){
+      content.createEl('p',{text:isCommunityManaged
+        ? (Platform?.isMobileApp
+          ? 'На телефоні (iOS/Android) оновлення встановлюється через Налаштування → Сторонні плагіни (Community Plugins) → «Перевірити оновлення» або BRAT. Ваші нотатки й налаштування зберігаються.'
+          : 'Ця збірка оновлюється через Налаштування → Сторонні плагіни (Community Plugins) → «Check for updates» або BRAT. Ваші нотатки й налаштування зберігаються.')
+        : (state.status==='required'
+          ? 'Для синхронізації потрібна актуальна версія плагіна. Ваші нотатки й налаштування зберігаються.'
+          : 'Перевірений пакет встановлюється зі збереженням акаунта, налаштувань і локальних файлів.')});
+      const status=content.createDiv({cls:'fc-update-status',attr:{role:'status'}});
+      const activeError=lastError||(state.error?{code:state.error,backup:state.backup}:null);
+      if(activeError){
+        status.setText(this.formatUpdateErrorMessage(activeError,activeError.backup||state.backup));
+      }else if(state.status==='installed'){
+        status.setText('Нову версію записано. Якщо плагін не перезавантажився автоматично — перезапустіть Obsidian.');
+      }else if(state.status==='current'&&state.release){
+        status.setText('У вас уже встановлена актуальна версія FlightClub Markdown.');
+      }
+      const actions=content.createDiv({cls:'fc-update-actions'});
+      if(state.release&&state.status!=='current'&&state.status!=='installed'){
         if(isCommunityManaged){
           const openCommunity=actions.createEl('button',{text:'Відкрити оновлення в Obsidian',cls:'mod-cta',attr:{type:'button'}});
           openCommunity.addEventListener('click',()=>{
             try{
+              if(typeof this.app?.plugins?.checkForUpdates==='function'){
+                void this.app.plugins.checkForUpdates();
+              }
+            }catch{}
+            try{
               this.app?.setting?.open?.();
               this.app?.setting?.openTabById?.('community-plugins');
             }catch{}
-            new Notice('Відкрийте Settings → Community Plugins та натисніть «Check for updates».');
+            new Notice(Platform?.isMobileApp
+              ? 'На телефоні: Налаштування → Сторонні плагіни → «Перевірити оновлення» → Оновити FlightClub Markdown.'
+              : 'Відкрито Community Plugins: натисніть «Check for updates» (Перевірити оновлення), щоб оновити FlightClub Markdown.');
             modal.close();
           });
         }else{
           const update=actions.createEl('button',{text:'Оновити зараз',cls:'mod-cta',attr:{type:'button'}});
+          update.disabled=Boolean(this.updatingPlugin||['downloading','installing'].includes(state.status));
           update.addEventListener('click',async()=>{
+            lastError=null;
             update.disabled=true;
             status.setText('Завантажуємо й перевіряємо пакет…');
             try { await this.installPluginUpdate(); }
             catch(error) {
-              status.setText(error.code==='UPDATE_ROLLBACK_REQUIRED'
-                ? 'Не вдалося відновити файли плагіна. Резервна копія: '+error.backup+'. Синхронізацію призупинено до відновлення.'
-                : error.code ? 'Оновлення не завершене. Попередні файли плагіна збережено. Повторіть спробу.' : error.message);
-              update.disabled=false;
+              lastError=error;
+              if(this.updateDialog===modal&&this.alive)renderBody();
             }
           });
         }
       }
+      const showCopyZip=!isCommunityManaged&&Boolean(state.release?.url)&&Boolean(activeError)&&
+        !['UPDATE_CHECK_UNAVAILABLE','OBSIDIAN_UPDATE_REQUIRED','UPDATE_CANCELLED','UPDATE_BUSY'].includes(activeError?.code||'');
+      if(showCopyZip){
+        const copyZip=actions.createEl('button',{text:'Скопіювати посилання .zip',attr:{type:'button'}});
+        copyZip.addEventListener('click',()=>void this.copyTextToClipboard(state.release.url,'Посилання на .zip скопійовано'));
+      }
       const check=actions.createEl('button',{text:'Перевірити ще раз',attr:{type:'button'}});
-      check.addEventListener('click',async()=>{check.disabled=true;await this.checkPluginVersion(true,false);modal.close();this.showUpdateDialog();});
+      check.addEventListener('click',async()=>{
+        lastError=null;
+        check.disabled=true;
+        status.setText('Перевіряємо версію на сервері…');
+        await this.checkPluginVersion(true,false);
+        if(this.updateDialog===modal&&this.alive)renderBody();
+      });
       const close=actions.createEl('button',{text:'Закрити',attr:{type:'button'}});close.addEventListener('click',()=>modal.close());
     };
+    modal._fcRender=renderBody;
+    modal.onOpen=()=>renderBody();
     modal.onClose=()=>{if(this.updateDialog===modal)this.updateDialog=null;};modal.open();
   }
 
   async installPluginUpdate(){
     if(FC_PLUGIN_UPDATE?.COMMUNITY_MANAGED){
       try{
+        if(typeof this.app?.plugins?.checkForUpdates==='function'){
+          void this.app.plugins.checkForUpdates();
+        }
+      }catch{}
+      try{
         this.app?.setting?.open?.();
         this.app?.setting?.openTabById?.('community-plugins');
       }catch{}
-      new Notice('Оновіть FlightClub Markdown через Community Plugins → Check for updates.');
+      new Notice(Platform?.isMobileApp
+        ? 'На телефоні: Налаштування → Сторонні плагіни → «Перевірити оновлення» → Оновити FlightClub Markdown.'
+        : 'Оновіть FlightClub Markdown через Community Plugins → Check for updates.');
       return;
     }
     if(this.updatingPlugin)return;
     if(this.driveDownloading||this.treeSyncBusy||this.publishingDrive||this.importingSlug){
-      throw new Error('Дочекайтеся завершення імпорту або публікації.');
+      throw Object.assign(new Error('Дочекайтеся завершення імпорту або публікації.'),{code:'UPDATE_BUSY'});
     }
     this.updatingPlugin=true;this.stopLiveSession();
     try{
       if(this.requestCount)await new Promise((resolve,reject)=>{
-        const timer=setTimeout(()=>{this.requestWaiters.delete(done);reject(new Error('Запит ще виконується. Повторіть після завершення синхронізації.'));},20000);
+        const timer=setTimeout(()=>{this.requestWaiters.delete(done);reject(Object.assign(new Error('Запит ще виконується. Повторіть після завершення синхронізації.'),{code:'UPDATE_BUSY'}));},20000);
         const done=()=>{clearTimeout(timer);resolve();};this.requestWaiters.add(done);
       });
-      if(!this.alive)throw new Error('UPDATE_CANCELLED');
-      await this.updater.install();
-      // Feature-detect Obsidian's plugin manager. Never reload the whole app or a note.
-      const manager=this.app.plugins;
-      if(typeof manager?.disablePlugin==='function'&&typeof manager?.enablePlugin==='function'){
+      if(!this.alive)throw Object.assign(new Error('UPDATE_CANCELLED'),{code:'UPDATE_CANCELLED'});
+      const result=await this.updater.install();
+      const targetVersion=result?.version||result?.installedOnDisk||this.updater.snapshot().release?.version||'';
+      if(this.updateDialog){
+        try{this.updateDialog.close();}catch{}
+        this.updateDialog=null;
+      }
+      if(result?.alreadyInstalled){
+        new Notice('FlightClub Markdown v'+(targetVersion||PLUGIN_VERSION)+' вже актуальна.');
+        return;
+      }
+      // Feature-detect Obsidian's plugin manager. Prefer unloadPlugin + loadManifests + loadPlugin
+      // so flightclub-markdown is never dropped from community-plugins.json (enabledPlugins) on mobile.
+      const manager=this.app?.plugins;
+      if(typeof manager?.loadManifests==='function'){
+        try{await manager.loadManifests();}catch{}
+      }
+      if(typeof manager?.unloadPlugin==='function'&&typeof manager?.loadPlugin==='function'){
+        await manager.unloadPlugin('flightclub-markdown');
+        if(typeof manager.loadManifests==='function'){
+          try{await manager.loadManifests();}catch{}
+        }
+        try{
+          await manager.loadPlugin('flightclub-markdown');
+          new Notice(targetVersion
+            ? 'FlightClub Markdown оновлено до v'+targetVersion+'.'
+            : 'FlightClub Markdown успішно оновлено.');
+        }catch{
+          new Notice(targetVersion
+            ? 'Пакет FlightClub v'+targetVersion+' оновлено. Перезапустіть Obsidian, щоб застосувати версію.'
+            : 'Пакет оновлено. Перезапустіть Obsidian, щоб увімкнути FlightClub.');
+        }
+      }else if(typeof manager?.disablePlugin==='function'&&(typeof manager?.enablePluginAndSave==='function'||typeof manager?.enablePlugin==='function')){
         await manager.disablePlugin('flightclub-markdown');
-        try{await manager.enablePlugin('flightclub-markdown');}
-        catch{new Notice('Пакет оновлено. Перезапустіть Obsidian, щоб увімкнути FlightClub.');}
-      }else new Notice('Плагін оновлено. Перезапустіть Obsidian, щоб застосувати версію.');
+        if(typeof manager.loadManifests==='function'){
+          try{await manager.loadManifests();}catch{}
+        }
+        try{
+          if(typeof manager.enablePluginAndSave==='function'){
+            await manager.enablePluginAndSave('flightclub-markdown');
+          }else{
+            await manager.enablePlugin('flightclub-markdown');
+          }
+          new Notice(targetVersion
+            ? 'FlightClub Markdown оновлено до v'+targetVersion+'.'
+            : 'FlightClub Markdown успішно оновлено.');
+        }catch{
+          new Notice(targetVersion
+            ? 'Пакет FlightClub v'+targetVersion+' оновлено. Перезапустіть Obsidian, щоб увімкнути FlightClub.'
+            : 'Пакет оновлено. Перезапустіть Obsidian, щоб увімкнути FlightClub.');
+        }
+      }else{
+        new Notice(targetVersion
+          ? 'Плагін оновлено до v'+targetVersion+'. Перезапустіть Obsidian, щоб застосувати версію.'
+          : 'Плагін оновлено. Перезапустіть Obsidian, щоб застосувати версію.');
+      }
     }finally{
       this.updatingPlugin=false;
       if(this.alive){
@@ -4670,9 +4867,13 @@ module.exports = class FlightClubMarkdown extends Plugin {
     card.createSpan({text:'FlightClub '+PLUGIN_VERSION+(hasUpdateArrow?' → '+state.release.version:''),cls:'fc-plugin-version'});
     const labels={required:'Потрібне оновлення',unavailable:'Версію не перевірено',unchecked:'Перевірка версії',downloading:'Завантаження…',installing:'Встановлення…',installed:'Потрібен перезапуск',available:'Доступне оновлення',current:'Актуальна версія'};
     card.createSpan({text:labels[state.status]||'',cls:'fc-plugin-update-state',attr:{role:'status'}});
-    const update=card.createEl('button',{text:['required','available'].includes(state.status)?'Оновити плагін':'Перевірити',cls:'fc-deck-btn',attr:{type:'button'}});
-    update.disabled=this.updatingPlugin||['downloading','installing'].includes(state.status);
-    update.addEventListener('click',()=>void this.checkPluginVersion(true,true));
+    const canInstall=['required','available'].includes(state.status);
+    const update=card.createEl('button',{text:canInstall?'Оновити плагін':'Перевірити',cls:'fc-deck-btn',attr:{type:'button'}});
+    update.disabled=this.updatingPlugin||Boolean(this.checkingVersion)||['downloading','installing'].includes(state.status);
+    update.addEventListener('click',()=>{
+      if(canInstall){this.showUpdateDialog();return;}
+      void this.checkPluginVersion(true,true);
+    });
   }
 
   // ==========================================================================
@@ -5724,7 +5925,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
         if (isDrive && session.isCanvas) {
           if (!session.forceRefresh && !FC_DRIVE_SYNC.canvasTextEquals(localComparable, session.base) && localComparable.length <= MAX_NOTE) {
             session.batch = {
-              opId: crypto.randomUUID(), baseRev: session.liveRev, revision: session.revision,
+              opId: fcRandomUuid(), baseRev: session.liveRev, revision: session.revision,
               baseContent: session.base, baseSha256: session.sha256, content: localComparable, isCanvas: true,
             };
           }
@@ -5733,7 +5934,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
           if (hunks.length && localComparable.length <= MAX_NOTE) {
             const change = diffToChange(session.base, localComparable);
             const seqChanges = hunks.length <= 32 ? hunksToSequentialChanges(hunks) : [change];
-            session.batch = { opId: crypto.randomUUID(), baseRev: session.liveRev, revision: session.revision, content: localComparable, change, changes: seqChanges };
+            session.batch = { opId: fcRandomUuid(), baseRev: session.liveRev, revision: session.revision, content: localComparable, change, changes: seqChanges };
           }
         }
       }
@@ -6147,7 +6348,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
               session.sha256 = freshHash;
               if (isCanvas) {
                 session.batch = {
-                  opId: crypto.randomUUID(),
+                  opId: fcRandomUuid(),
                   baseRev: session.liveRev,
                   revision: session.revision,
                   baseSha256: session.sha256,
@@ -6158,7 +6359,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
               } else {
                 const change = diffToChange(remoteText, smartMerged);
                 if (!change || smartMerged.length > MAX_NOTE) throw new Error("Об’єднаний текст перевищує ліміт Live Edit.");
-                session.batch = { opId: crypto.randomUUID(), baseRev: session.liveRev, revision: session.revision, content: smartMerged, change };
+                session.batch = { opId: fcRandomUuid(), baseRev: session.liveRev, revision: session.revision, content: smartMerged, change };
               }
             } else {
               if (!await this.applyNoteContent(session.file, freshLocal, smartMerged, stillOpen)) {
@@ -6168,7 +6369,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
               if (!change || smartMerged.length > MAX_NOTE) throw new Error("Об’єднаний текст перевищує ліміт Live Edit.");
               session.base = remoteText;
               session.revision = remote.updated_at;
-              session.batch = { opId: crypto.randomUUID(), revision: remote.updated_at, content: smartMerged, change };
+              session.batch = { opId: fcRandomUuid(), revision: remote.updated_at, content: smartMerged, change };
             }
             session.conflict = null;
             session.pendingCanvasPage = null;
@@ -6190,7 +6391,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
               if (isCanvas) {
                 if (freshNorm.length > MAX_NOTE) throw new Error("Розмір Canvas перевищує ліміт Live Edit.");
                 session.batch = {
-                  opId: crypto.randomUUID(),
+                  opId: fcRandomUuid(),
                   baseRev: session.liveRev,
                   revision: session.revision,
                   baseSha256: session.sha256,
@@ -6201,12 +6402,12 @@ module.exports = class FlightClubMarkdown extends Plugin {
               } else {
                 const change = diffToChange(remoteText, freshNorm);
                 if (!change || freshNorm.length > MAX_NOTE) throw new Error("Цей текст не можна відправити через Live Edit.");
-                session.batch = { opId: crypto.randomUUID(), baseRev: session.liveRev, revision: session.revision, content: freshNorm, change };
+                session.batch = { opId: fcRandomUuid(), baseRev: session.liveRev, revision: session.revision, content: freshNorm, change };
               }
             } else {
               const change = diffToChange(remoteText, freshNorm);
               if (!change || freshNorm.length > MAX_NOTE) throw new Error("Цей текст не можна відправити через Live Edit.");
-              session.batch = { opId: crypto.randomUUID(), revision: remote.updated_at, content: freshNorm, change };
+              session.batch = { opId: fcRandomUuid(), revision: remote.updated_at, content: freshNorm, change };
               session.base = remoteText;
               session.revision = remote.updated_at;
             }
@@ -7534,7 +7735,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
     try {
       const bytes = crypto.getRandomValues(new Uint8Array(24));
       const token = "fco_" + Array.from(bytes, (value) => value.toString(16).padStart(2, "0")).join("");
-      const id = crypto.randomUUID();
+      const id = fcRandomUuid();
       const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
       const challenge = Array.from(new Uint8Array(digest), (value) => value.toString(16).padStart(2, "0")).join("");
       if (!this.alive) return;
@@ -9709,7 +9910,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       }
       const retry = this.drivePublishRetry;
       const requestId = retry?.fileId === baseline.fileId && retry.sha256 === change.sha256
-        ? retry.requestId : crypto.randomUUID();
+        ? retry.requestId : fcRandomUuid();
       this.drivePublishRetry = { fileId: baseline.fileId, sha256: change.sha256, requestId };
       const receipt = await this.driveClient.publish(change, baseline, requestId, this.vaultConfig?.revision);
       if (!receipt.stillCurrent || receipt.contentSha256 !== change.sha256 || !/^\d{1,30}$/.test(receipt.revision?.version)) {
@@ -9770,7 +9971,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       const requestedSlug = typeof metadata.slug === "string" ? metadata.slug.trim().toLowerCase() : "";
       this.pendingPageCreates ??= new Map();
       const pending = this.pendingPageCreates.get(path);
-      let slug = existing?.slug ?? (SLUG.test(requestedSlug) ? requestedSlug : slugFromTitle(file.basename, crypto.randomUUID()));
+      let slug = existing?.slug ?? (SLUG.test(requestedSlug) ? requestedSlug : slugFromTitle(file.basename, fcRandomUuid()));
       if (!existing) {
         const bodyHash = await contentHash(local.body);
         if (!stillCurrent()) return;
@@ -10533,7 +10734,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
               throw new Error("Спершу синхронізуйте локальні правки.");
             }
             const key = history.currentRevision + "/" + entry.revision;
-            if (receipt?.key !== key) receipt = { key, opId: crypto.randomUUID() };
+            if (receipt?.key !== key) receipt = { key, opId: fcRandomUuid() };
             const response = await this.sitePost(link.slug, { action: "restore", expectedUpdatedAt: history.currentRevision,
               restoreRevision: entry.revision, opId: receipt.opId, source: this.sourceKind });
             if (response.status !== 200 || response.json?.ok !== true) throw new Error(response.json?.error || "Версію не підтверджено. Оновіть історію.");
@@ -13952,7 +14153,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
         driveInput.focus();
         return;
       }
-      const id = crypto.randomUUID();
+      const id = fcRandomUuid();
       this.pendingVault = { id, expires: Date.now() + TTL };
       const target = new URL(SITE + "/m/obsidian-sync");
       target.searchParams.set("obsidian", id);
@@ -15471,7 +15672,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
           let sDraft = this.shareDrafts?.get(draftKey);
           if (!sDraft) {
             sDraft = {
-              slug: existingPage?.slug || activeLink?.slug || slugFromTitle(file.basename, typeof crypto !== "undefined" && crypto.randomUUID ? crypto.randomUUID() : String(Date.now())),
+              slug: existingPage?.slug || activeLink?.slug || slugFromTitle(file.basename, fcRandomUuid()),
               is_published: existingPage ? existingPage.is_published !== false : true,
               is_public: existingPage?.is_public === true,
               target_roles: Array.isArray(existingPage?.target_roles) ? [...existingPage.target_roles] : [],
@@ -17535,7 +17736,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
     if (this.platformNote(file)) return;
     const current = this.linkFor(file);
     if (intent === "update" && !current?.version) return;
-    const id = crypto.randomUUID();
+    const id = fcRandomUuid();
     this.dialogForm({
       title: intent === "create" ? "Створити сторінку FlightClub" : "Оновити сторінку FlightClub",
       description: intent === "create"

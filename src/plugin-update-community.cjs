@@ -41,9 +41,19 @@ function createPluginUpdater({ requestUrl, getVersion, onState = () => {}, now =
     if (!force && state.verifiedAt && now() - state.verifiedAt < (state.error ? 30000 : 600000)) return { ...state };
     checking = (async () => {
       try {
-        const response = await requestUrl({ url: ORIGIN + "/m/obsidian-sync?obsidian=release-v1", method: "GET", throw: false });
+        const bust = force ? "&_ts=" + now() : "";
+        const response = await requestUrl({
+          url: ORIGIN + "/m/obsidian-sync?obsidian=release-v1" + bust,
+          method: "GET",
+          headers: { "Cache-Control": "no-cache", "Pragma": "no-cache" },
+          throw: false,
+        });
         if (response.status !== 200) throw failure("UPDATE_CHECK_UNAVAILABLE");
-        const release = parseRelease(response.json), installed = getVersion();
+        let parsedBody = response.json;
+        if (!parsedBody && typeof response.text === "string" && response.text.trim().startsWith("{")) {
+          parsedBody = JSON.parse(response.text);
+        }
+        const release = parseRelease(parsedBody), installed = getVersion();
         const status = compare(installed, release.minimumVersion) < 0 ? "required" : compare(installed, release.version) < 0 ? "available" : "current";
         return publish({ status, release, verifiedAt: now(), error: null });
       } catch (error) {
