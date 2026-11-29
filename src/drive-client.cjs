@@ -279,6 +279,7 @@ function isUnmodifiedLegacyPlatformNote(localContent, serverNote, { parseYaml, k
   if (!localContent.trim()) return true;
   try {
     const parsed = readPlatformNote(localContent, { parseYaml, kind, id });
+    if (kind === "item" && parsed.itemHidden !== null && parsed.itemHidden !== serverNote.itemHidden) return false;
     const norm = v => String(v ?? "").replace(/\r\n/g, "\n").trim();
     if (kind === "user" && !norm(parsed.description)) return true;
     if (parsed.format >= 2) {
@@ -901,7 +902,62 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     return call(identity, params, data, "platform-device-v1");
   }
 
-  async function pullPlatform({ lookup, entries, forget, report, onEntry = () => {}, includePeople = false, includePhotos = true, shouldContinue = () => true }) {
+  function itemVisibility(page, note) {
+    const visibility = page.itemVisibility;
+    return page.kind === "item" && note.itemHidden !== null &&
+      visibility?.hidden === note.itemHidden && typeof visibility.byBox === "boolean" &&
+      Number.isInteger(visibility.revision) && visibility.revision >= 0 && visibility.revision <= 2_147_483_646
+      ? visibility : null;
+  }
+
+  async function platformBaseline(userId, page, note, itemStatus = null) {
+    const encoder = new TextEncoder();
+    const visibility = itemVisibility(page, note);
+    return {
+      userId, kind: "platform", entity: page.kind, fileId: page.id, version: page.revision, canEdit: page.kind !== "user",
+      platformPath: page.path,
+      sha256: await hashBytes(encoder.encode(page.content)), detailsSha: await hashBytes(encoder.encode(note.details)),
+      ...(page.kind === "item" ? {
+        itemStatus: (extractYamlScalar(page.content, "item-status") || itemStatus || "available").toLowerCase(),
+        itemHolder: extractYamlScalar(page.content, "item-holder") || null,
+        itemHub: extractYamlScalar(page.content, "item-hub") || null,
+        itemCondition: extractYamlScalar(page.content, "item-condition") || null,
+        ...(visibility ? { itemVisibility: visibility, descriptionSha: await hashBytes(encoder.encode(note.description)) } : {}),
+      } : {}),
+      ...(typeof page.syncState === "string" && SHA.test(page.syncState) ? { syncState: page.syncState } : {}),
+      ...(note.format >= 2 ? {
+        format: note.format, title: note.heading, heading: note.heading, propertyTitle: note.propertyTitle,
+        propertiesSha: await hashBytes(encoder.encode(note.protectedProperties)),
+      } : {}),
+    };
+  }
+
+  async function visibilityDraft(content, baseline, remoteNote) {
+    let local;
+    try {
+      local = readPlatformNote(content, { parseYaml, kind: "item", id: baseline.fileId });
+    } catch {
+      return null;
+    }
+    if (local.itemHidden === null || local.format !== baseline.format) return null;
+    const encoder = new TextEncoder();
+    const previousProperties = JSON.parse(local.protectedProperties);
+    previousProperties["item-hidden"] = !local.itemHidden;
+    const onlyPropertyChanged = await hashBytes(encoder.encode(JSON.stringify(previousProperties))) === baseline.propertiesSha;
+    const previous = baseline.itemVisibility?.hidden ?? (onlyPropertyChanged ? !local.itemHidden : null);
+    if (previous === null || previous === local.itemHidden) return null;
+    const onlyVisibilityChanged = onlyPropertyChanged && local.heading === baseline.heading &&
+      local.propertyTitle === baseline.propertyTitle && await hashBytes(encoder.encode(local.details)) === baseline.detailsSha &&
+      (baseline.descriptionSha
+        ? await hashBytes(encoder.encode(local.description)) === baseline.descriptionSha
+        : local.description === remoteNote.description);
+    return { hidden: local.itemHidden, onlyVisibilityChanged };
+  }
+
+  async function pullPlatform({
+    lookup, entries, forget, report, onEntry = () => {}, includePeople = false, includePhotos = true,
+    pushItemVisibility = false, shouldContinue = () => true,
+  }) {
     const identity = getIdentity();
     if (!identity) throw syncError("AUTH_REQUIRED");
     const counts = { saved: 0, conflicts: 0, skipped: 0 };
@@ -993,6 +1049,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
             cachedBase?.entity === kind &&
             cachedBase?.fileId === id &&
             cachedBase?.format === 3 &&
+            (!cachedBase.platformPath || cachedBase.platformPath === cachedPath) &&
             cachedBase?.syncState === expectedSyncState
           ) {
             const cachedFile = vault.getAbstractFileByPath(cachedPath);
@@ -1008,16 +1065,59 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
               }
             }
           }
-          const { page } = await platformRequest(identity, { kind, id });
+          let { page } = await platformRequest(identity, { kind, id });
           if (typeof page?.path === "string") activityPath = page.path;
           if (fatal || !shouldContinue()) break;
           if (repeated.has(kind+":"+id)) { record("conflict","duplicate_binding"); continue; }
           if (page?.id !== id || page.kind !== kind || !platformNotePath(page.path,kind) || !SHA.test(page.revision)) {
             record("skipped","invalid_remote"); continue;
           }
-          const note = readPlatformNote(page.content, { parseYaml, kind, id });
+          let note = readPlatformNote(page.content, { parseYaml, kind, id });
           const previousPath = oldPaths.get(kind + ":" + id);
           const previousBaseline = previousPath ? lookup(previousPath) : null;
+          const boundFile = previousPath && vault.getAbstractFileByPath(previousPath);
+          const remoteVisibility = itemVisibility(page, note);
+          let acceptedVisibility = null;
+          let nextBaseline = null;
+          if (pushItemVisibility && remoteVisibility && boundFile instanceof TFile &&
+            previousBaseline?.userId === identity.userId && previousBaseline?.kind === "platform" &&
+            previousBaseline?.entity === "item" && previousBaseline?.canEdit && previousBaseline?.fileId === id) {
+            const content = await vault.read(boundFile);
+            const draft = await visibilityDraft(content, previousBaseline, note);
+            if (draft) {
+              if (remoteVisibility.hidden !== draft.hidden) {
+                if (!draft.hidden && remoteVisibility.byBox) {
+                  record("conflict", "visibility_inherited", { path: previousPath }); continue;
+                }
+                const expected = previousBaseline.itemVisibility?.revision ?? remoteVisibility.revision;
+                if (expected !== remoteVisibility.revision) {
+                  record("conflict", "visibility_revision", { path: previousPath }); continue;
+                }
+                if (!shouldContinue()) break;
+                if (boundFile.path !== previousPath || await vault.read(boundFile) !== content || lookup(previousPath) !== previousBaseline) {
+                  record("conflict", "local_changes", { path: previousPath }); continue;
+                }
+                const receipt = await platformRequest(identity, {}, { action: "item-visibility", id, hidden: draft.hidden, expected });
+                if (!shouldContinue()) break;
+                ({ page } = await platformRequest(identity, { kind, id }));
+                if (page?.id !== id || page.kind !== kind || !platformNotePath(page.path, kind) || !SHA.test(page.revision)) {
+                  record("skipped", "invalid_remote"); continue;
+                }
+                note = readPlatformNote(page.content, { parseYaml, kind, id });
+                const confirmed = itemVisibility(page, note);
+                if (confirmed?.hidden !== draft.hidden || confirmed.revision !== receipt.visibilityRevision) {
+                  record("conflict", "visibility_revision", { path: previousPath }); continue;
+                }
+              }
+              if (!shouldContinue()) break;
+              sameIdentity(identity);
+              activityPath = page.path;
+              acceptedVisibility = { content, ...draft };
+              nextBaseline = await platformBaseline(identity.userId, page, note, remoteItemStatuses.get(id));
+              // Mixed drafts stay on disk. Advance the server baseline so they can still be published.
+              if (!draft.onlyVisibilityChanged) remember(previousPath, nextBaseline);
+            }
+          }
           const path = page.path, parent = path.split("/").slice(0, -1).join("/");
           let file = vault.getAbstractFileByPath(path);
           const old = previousPath && previousPath !== path && vault.getAbstractFileByPath(previousPath);
@@ -1033,10 +1133,14 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
           const isEditingPlatformLeaf = target => app.workspace.getLeavesOfType("markdown")
             .some(leaf => leaf.view?.file === target && (leaf.view?.dirty === true || leaf.view?.getMode?.() !== "preview"));
           if (old) {
+            const sameVisibilityDraft = acceptedVisibility && old instanceof TFile && await vault.read(old) === acceptedVisibility.content;
+            if (acceptedVisibility && !sameVisibilityDraft) remember(previousPath, nextBaseline);
             if (isEditingPlatformLeaf(old)) {
               record("conflict","open_editor",{path:previousPath}); continue;
             }
-            if (!(old instanceof TFile) || (!oldUnmodifiedLegacy && await hashBytes(await vault.readBinary(old)) !== previousBaseline?.sha256)) {
+            const safeVisibilityMove = sameVisibilityDraft && acceptedVisibility.onlyVisibilityChanged;
+            if (!(old instanceof TFile) || (!oldUnmodifiedLegacy && !safeVisibilityMove &&
+              (acceptedVisibility || await hashBytes(await vault.readBinary(old)) !== previousBaseline?.sha256))) {
               record("conflict","local_changes",{path:previousPath}); continue;
             }
             sameIdentity(identity);
@@ -1048,19 +1152,23 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
             forget(previousPath);
             file = old;
           }
-          const sha256 = await hashBytes(encoder.encode(page.content));
+          nextBaseline ??= await platformBaseline(identity.userId, page, note, remoteItemStatuses.get(id));
+          const { sha256 } = nextBaseline;
           let platformUpdateInfo = null;
           if (file) {
             if (!(file instanceof TFile)) { record("conflict","path_collision"); continue; }
             const existing = await vault.read(file);
+            if (acceptedVisibility && existing !== acceptedVisibility.content) remember(path, nextBaseline);
             const hash = await hashBytes(encoder.encode(existing));
             if (hash !== sha256) {
               if (isEditingPlatformLeaf(file)) {
                 record("conflict","open_editor"); continue;
               }
-              const baseline = lookup(path) ?? previousBaseline;
-              const safeBoundMatch = baseline?.userId === identity.userId && baseline?.fileId === id && baseline?.sha256 === hash;
-              const safeLegacyUpgrade = !safeBoundMatch && isUnmodifiedLegacyPlatformNote(existing, note, { parseYaml, kind, id });
+              const baseline = acceptedVisibility ? previousBaseline : (lookup(path) ?? previousBaseline);
+              const safeBoundMatch = acceptedVisibility
+                ? acceptedVisibility.onlyVisibilityChanged && existing === acceptedVisibility.content
+                : baseline?.userId === identity.userId && baseline?.fileId === id && baseline?.sha256 === hash;
+              const safeLegacyUpgrade = !acceptedVisibility && !safeBoundMatch && isUnmodifiedLegacyPlatformNote(existing, note, { parseYaml, kind, id });
               if ((!safeBoundMatch && !safeLegacyUpgrade) || typeof vault.process !== "function") {
                 record("conflict",unboundPaths.has(path) ? "unbound_platform" : "local_changes"); continue;
               }
@@ -1071,7 +1179,10 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
               await vault.process(file, current => {
                 sameIdentity(identity);
                 if (!shouldContinue()) throw syncError("SYNC_CANCELLED");
-                if (file.path !== path || current !== existing) throw syncError("REVISION_CONFLICT");
+                if (file.path !== path || current !== existing) {
+                  if (acceptedVisibility && file.path === path) remember(path, nextBaseline);
+                  throw syncError("REVISION_CONFLICT");
+                }
                 return page.content;
               });
             }
@@ -1080,20 +1191,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
             if (!shouldContinue()) break;
             await vault.create(path, page.content);
           }
-          const itemStatusMeta = kind === "item" ? {
-            itemStatus: (extractYamlScalar(page.content, "item-status") || remoteItemStatuses.get(id) || "available").toLowerCase(),
-            itemHolder: extractYamlScalar(page.content, "item-holder") || null,
-            itemHub: extractYamlScalar(page.content, "item-hub") || null,
-            itemCondition: extractYamlScalar(page.content, "item-condition") || null,
-          } : {};
-          remember(path, { userId: identity.userId, kind: "platform", entity: kind, fileId: id, version: page.revision, canEdit: kind !== "user",
-            sha256, detailsSha: await hashBytes(encoder.encode(note.details)),
-            ...itemStatusMeta,
-            ...(typeof page.syncState === "string" && SHA.test(page.syncState) ? { syncState: page.syncState } : {}),
-            ...(note.format >= 2 ? {
-              format: note.format, title: note.heading, heading: note.heading, propertyTitle: note.propertyTitle,
-              propertiesSha: await hashBytes(encoder.encode(note.protectedProperties)),
-            } : {}) });
+          remember(path, nextBaseline);
           const photoJobs = (includePhotos ? page.photos || [] : []).filter(photo => {
             if (!UUID.test(photo.id) || !new RegExp("^" + photo.id + "\\.(?:png|jpe?g|webp|gif|avif)$", "i").test(photo.filename)) return false;
             const target = parent + "/assets/" + photo.filename;
@@ -1136,6 +1234,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
         } catch (error) {
           if (error?.code === "AUTH_REQUIRED") fatal = error;
           else if (error?.code === "REVISION_CONFLICT") record("conflict","revision");
+          else if (error?.code === "ITEM_VISIBILITY_CONFLICT") record("conflict", "visibility_revision", { path: oldPaths.get(kind + ":" + id) || activityPath });
           else if (error?.code === "SYNC_CANCELLED") break;
           else record("skipped",error?.code || "unavailable");
         } finally { report(++finished, ids.length); }
@@ -1162,7 +1261,11 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
       kind: baseline.entity, id: baseline.fileId, revision: baseline.version,
       title, description: note.description,
     });
-    return { ...receipt, ...(note.format >= 2 ? { title, heading: note.heading, propertyTitle: note.propertyTitle } : {}) };
+    return {
+      ...receipt,
+      ...(note.format >= 2 ? { title, heading: note.heading, propertyTitle: note.propertyTitle } : {}),
+      ...(baseline.itemVisibility ? { descriptionSha: await hashBytes(encoder.encode(note.description)) } : {}),
+    };
   }
   const reviews = new Map();
   const failedCreates = new Map();
@@ -1188,13 +1291,8 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
       if (!platformNotePath(entry.path,entry.entity)) throw syncError("ACCESS_DENIED");
       const note = readPlatformNote(page.content,{parseYaml,kind:entry.entity,id:entry.fileId});
       const bytes = new TextEncoder().encode(page.content);
-      return {
-        bytes, text:page.content, sha256:await hashBytes(bytes), version:page.revision,
-        baseline:{userId:identity.userId,kind:"platform",entity:entry.entity,fileId:entry.fileId,
-          version:page.revision,canEdit:entry.entity !== "user",detailsSha:await hashBytes(new TextEncoder().encode(note.details)),
-          ...(note.format >= 2 ? {format:note.format,title:note.heading,heading:note.heading,propertyTitle:note.propertyTitle,
-            propertiesSha:await hashBytes(new TextEncoder().encode(note.protectedProperties))} : {})},
-      };
+      const baseline = await platformBaseline(identity.userId, page, note);
+      return { bytes, text: page.content, sha256: baseline.sha256, version: page.revision, baseline };
     }
     if (entry.channel !== "drive" || !ID.test(entry.fileId) || !UUID.test(entry.bindingRevision) ||
       !validPath(entry.sourcePath)) throw syncError("ACCESS_DENIED");

@@ -78,7 +78,8 @@ function readPlatformNote(content, {parseYaml,kind,id} = {}) {
     protectedProperties = JSON.stringify(canonical(rest));
   }
   return {heading,propertyTitle,description:editable.slice(firstLine[0].length).trim(),
-    details:parts[1],protectedProperties,format};
+    details:parts[1],protectedProperties,format,
+    itemHidden: kind === "item" && typeof properties?.["item-hidden"] === "boolean" ? properties["item-hidden"] : null};
 }
 
 function platformEditableTitle(note, baseline) {

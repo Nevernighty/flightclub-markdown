@@ -9,7 +9,7 @@ const { MarkdownView, Menu, Modal, Notice, Platform, Plugin, TFile, TFolder, req
 /*__FC_PLUGIN_UPDATE__*/
 /*__FC_MARKDOWN_MEDIA__*/
 /*__FC_MARKDOWN_DIFF__*/
-const PLUGIN_VERSION = "1.15.0";
+const PLUGIN_VERSION = "1.15.1";
 const SHARED_FOLDER = "FlightClub Shared/";
 const SYNC_ARCHIVE_PREFIX = "FlightClub Sync Archive";
 const DEFAULT_HUB_CITIES = ["Київ", "Житомир", "Луцьк", "Львів"];
@@ -3730,6 +3730,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
     }));
     this.registerEvent(this.app.vault.on("modify", (file) => {
       this.onVaultFileChanged("modify", file);
+      if (this.driveFiles.get(file.path)?.entity === "item") this.lastPlatformAutoSyncAt = 0;
       this.queueFolderSync(file.path);
       if (this.app.workspace.getActiveFile() === file) this.queuePublishCheck();
     }));
@@ -9210,6 +9211,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
             lookup: path => this.driveFiles.get(path), entries: this.driveFiles,
             forget: path => this.driveFiles.delete(path), includePeople:this.accountIsAdmax,
             includePhotos:this.vaultConfig.importPhotos, shouldContinue:stillCurrent,
+            pushItemVisibility: pushLocal && this.vaultConfig.pairedCanEdit,
             onEntry,
             report: (current, total) => {
               this.updateImportProgress("Об’єкти FlightClub",current,total);
@@ -9487,6 +9489,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
         open_editor:"Файл щойно редагувався — синхронізація захистила ваші правки від перезапису.",
         ambiguous_path:"Кілька файлів на Drive мають однаковий шлях.",
         unbound_platform:"Звірте нотатку з її записом на сайті.",
+        visibility_inherited:"Предмет приховано разом із боксом. Щоб показати предмет, спочатку покажіть бокс у каталозі.",
+        visibility_revision:"Видимість предмета вже змінилася в каталозі. Звірте версії перед повторною правкою.",
         path_collision:"Шлях зайнятий іншим файлом або папкою.",
         revision:"Версія змінилася під час синхронізації.",
         invalid_remote:"Сервер повернув неповні дані.",
@@ -9903,7 +9907,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
         const title = receipt.title === undefined ? {} : {
           title: receipt.title, heading: receipt.heading, propertyTitle: receipt.propertyTitle,
         };
-        this.driveFiles.set(file.path, { ...baseline, ...title, sha256: change.sha256, version: receipt.revision });
+        this.driveFiles.set(file.path, { ...baseline, ...title, sha256: change.sha256, version: receipt.revision,
+          ...(receipt.descriptionSha ? { descriptionSha: receipt.descriptionSha } : {}) });
         await this.persist();
         new Notice("Зміни опубліковано на FlightClub.");
         return;
