@@ -9,7 +9,7 @@ const { MarkdownView, Menu, Modal, Notice, Platform, Plugin, TFile, TFolder, req
 /*__FC_PLUGIN_UPDATE__*/
 /*__FC_MARKDOWN_MEDIA__*/
 /*__FC_MARKDOWN_DIFF__*/
-const PLUGIN_VERSION = "1.15.4";
+const PLUGIN_VERSION = "1.15.5";
 const SHARED_FOLDER = "FlightClub Shared/";
 const SYNC_ARCHIVE_PREFIX = "FlightClub Sync Archive";
 const DEFAULT_HUB_CITIES = ["Київ", "Житомир", "Луцьк", "Львів"];
@@ -8238,6 +8238,168 @@ module.exports = class FlightClubMarkdown extends Plugin {
     this.refreshDockViews();
   }
 
+  cancelDirectAuth() {
+    if (this.directAuth?.busy || this.pairSaving) return;
+    this.directAuth = null;
+    this.directAuthOpen = false;
+    this.refreshDockViews();
+  }
+
+  async requestDirectAuthCode(rawIdentifier, preferredChannel = "auto") {
+    if (!this.alive || this.directAuth?.busy || this.pairSaving) return;
+    const identifier = String(rawIdentifier ?? this.directAuth?.identifier ?? "").trim();
+    if (identifier.length < 3) {
+      this.directAuth = { ...(this.directAuth || {}), step: "input", identifier, busy: false, error: "Введіть email, телефон (+380…) або @telegram." };
+      this.refreshDockViews();
+      return;
+    }
+    this.directAuth = { ...(this.directAuth || {}), step: this.directAuth?.step || "input", identifier, busy: true, error: null };
+    this.refreshDockViews();
+    try {
+      const bytes = crypto.getRandomValues(new Uint8Array(24));
+      const token = "fco_" + Array.from(bytes, (value) => value.toString(16).padStart(2, "0")).join("");
+      const requestId = fcRandomUuid();
+      const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
+      const challenge = Array.from(new Uint8Array(digest), (value) => value.toString(16).padStart(2, "0")).join("");
+      const response = await this.siteRequest({
+        url: SITE + "/m/obsidian-sync?obsidian=direct-auth-v1",
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "request_code",
+          identifier,
+          channel: preferredChannel,
+          challenge,
+          requestId,
+          deviceName: "Obsidian",
+        }),
+        throw: false,
+      });
+      if (!this.alive) return;
+      const data = response.json || {};
+      if (response.status !== 200 || data.ok !== true) {
+        this.directAuth = {
+          step: "input",
+          identifier,
+          busy: false,
+          error: data.error || "Не вдалося надіслати код. Перевірте дані або спробуйте вхід через браузер.",
+        };
+        this.refreshDockViews();
+        return;
+      }
+      this.directAuth = {
+        step: "code",
+        identifier,
+        token,
+        requestId,
+        challenge,
+        channel: data.channel || "telegram",
+        destinationHint: data.destinationHint || "месенджер",
+        availableChannels: Array.isArray(data.availableChannels) ? data.availableChannels : [],
+        expiresAt: Date.now() + Number(data.expiresInSeconds || 300) * 1000,
+        codeDraft: "",
+        busy: false,
+        error: null,
+      };
+      new Notice(`Код надіслано: ${this.directAuth.destinationHint}`);
+      this.refreshDockViews();
+    } catch {
+      if (!this.alive) return;
+      this.directAuth = {
+        step: "input",
+        identifier,
+        busy: false,
+        error: "Не вдалося з’єднатися із сервером FlightClub. Перевірте інтернет.",
+      };
+      this.refreshDockViews();
+    }
+  }
+
+  async verifyDirectAuthCode(rawCode) {
+    const cur = this.directAuth;
+    if (!this.alive || !cur || cur.step !== "code" || cur.busy || this.pairSaving) return;
+    const code = String(rawCode ?? cur.codeDraft ?? "").replace(/\D+/g, "").slice(0, 6);
+    if (!/^\d{6}$/.test(code)) {
+      cur.error = "Введіть 6 цифр коду.";
+      this.refreshDockViews();
+      return;
+    }
+    if (Date.now() >= cur.expiresAt) {
+      cur.step = "input";
+      cur.error = "Термін дії коду вийшов. Надішліть новий код.";
+      this.refreshDockViews();
+      return;
+    }
+    cur.busy = true;
+    cur.error = null;
+    cur.codeDraft = code;
+    this.refreshDockViews();
+    try {
+      const response = await this.siteRequest({
+        url: SITE + "/m/obsidian-sync?obsidian=direct-auth-v1",
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "verify_code",
+          requestId: cur.requestId,
+          challenge: cur.challenge,
+          code,
+          deviceName: "Obsidian",
+        }),
+        throw: false,
+      });
+      if (!this.alive || this.directAuth !== cur) return;
+      const data = response.json || {};
+      if (response.status !== 200 || data.ok !== true || data.approved !== true) {
+        cur.busy = false;
+        cur.error = data.error || "Неправильний код. Спробуйте ще раз.";
+        if (["CODE_EXPIRED", "TOO_MANY_ATTEMPTS", "CHALLENGE_NOT_FOUND", "CHALLENGE_CONSUMED"].includes(data.code)) {
+          cur.step = "input";
+        }
+        this.refreshDockViews();
+        return;
+      }
+      const verified = await this.verifyDeviceTokenOnServer(cur.token);
+      if (!this.alive || this.directAuth !== cur) return;
+      if (!verified.ok) {
+        cur.busy = false;
+        cur.error = verified.error || "Код підтверджено, але доступ до Vault обмежений роллю.";
+        this.refreshDockViews();
+        return;
+      }
+      await this.acceptDevice(cur.token, verified.viewer);
+      this.directAuth = null;
+      this.directAuthOpen = false;
+      this.pendingPair = null;
+      this.pairMessage = null;
+      this.refreshDockViews();
+    } catch {
+      if (!this.alive || this.directAuth !== cur) return;
+      cur.busy = false;
+      cur.error = "Не вдалося перевірити код. Повторіть спробу.";
+      this.refreshDockViews();
+    }
+  }
+
+  async cleanupDetectedDuplicates() {
+    const dups = Array.isArray(this.lastDuplicateCopies) ? this.lastDuplicateCopies : [];
+    if (!dups.length || typeof this.driveClient?.cleanupDuplicateLocalCopies !== "function" || this.driveDownloading) return;
+    try {
+      const res = await this.driveClient.cleanupDuplicateLocalCopies({
+        duplicates: dups,
+        markInternalPath: p => this.markInternalSyncWrite(p),
+        forget: p => this.driveFiles?.delete(p),
+      });
+      this.lastDuplicateCopies = [];
+      await this.persist().catch(() => {});
+      const extra = res.archived > 0 ? ` (${res.archived} змінених копій збережено в архіві)` : "";
+      new Notice(`Прибрано локальних дублікатів: ${res.removed}${extra}.`);
+      this.refreshDockViews();
+    } catch {
+      new Notice("Не вдалося прибрати дублікати. Перевірте відкриті файли.");
+    }
+  }
+
   async checkPairing(pending) {
     if (!this.alive || this.pendingPair !== pending || pending.checking) return;
     if (this.pairTimer) clearTimeout(this.pairTimer);
@@ -9634,6 +9796,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       if (result.pendingStructure?.total > 0 && (this.vaultConfig.pairedCanEdit || this.accountIsAdmax)) {
         this.scheduleStructurePrompt();
       }
+      this.lastDuplicateCopies = Array.isArray(result.duplicateCopies) ? result.duplicateCopies.slice(0, 300) : [];
       this.syncTotals.drive = result;
       if (result.partial) this.syncResultNote = "Список Drive частковий. Доступні результати можна відкрити нижче.";
       let platformResult = null;
@@ -14249,21 +14412,122 @@ module.exports = class FlightClubMarkdown extends Plugin {
     } catch {}
   }
 
+  renderDirectAuthForm(hostContainer) {
+    const state = this.directAuth || { step: "input", identifier: "", busy: false, error: null };
+    const box = hostContainer.createDiv({ cls: "fc-direct-auth-box", attr: { "data-fc-direct-auth": "" } });
+    const head = box.createDiv({ cls: "fc-direct-auth-head" });
+    head.createEl("div", { cls: "fc-direct-auth-title", text: "Вхід без браузера" });
+    if (this.directAuthOpen && this.vaultConfig?.deviceToken) {
+      const closeBtn = head.createEl("button", { text: "Закрити", cls: "fc-direct-auth-link", attr: { type: "button" } });
+      closeBtn.addEventListener("click", () => this.cancelDirectAuth());
+    }
+    if (state.step === "code") {
+      box.createEl("p", {
+        cls: "fc-direct-auth-sub",
+        text: `Введіть 6-значний код із ${state.destinationHint || "месенджера"}. Код діє 5 хвилин.`,
+      });
+      const codeRow = box.createDiv({ cls: "fc-direct-auth-row" });
+      const codeInput = codeRow.createEl("input", {
+        cls: "fc-direct-auth-input fc-direct-auth-otp",
+        attr: {
+          type: "text",
+          inputmode: "numeric",
+          autocomplete: "one-time-code",
+          maxlength: "6",
+          placeholder: "000000",
+          "aria-label": "6-значний код підтвердження",
+          "data-fc-direct-code": "",
+        },
+      });
+      codeInput.value = state.codeDraft || "";
+      codeInput.disabled = Boolean(state.busy);
+      codeInput.addEventListener("input", () => {
+        const clean = codeInput.value.replace(/\D+/g, "").slice(0, 6);
+        if (codeInput.value !== clean) codeInput.value = clean;
+        if (this.directAuth) this.directAuth.codeDraft = clean;
+        if (clean.length === 6 && !this.directAuth?.busy) void this.verifyDirectAuthCode(clean);
+      });
+      codeInput.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          void this.verifyDirectAuthCode(codeInput.value);
+        }
+      });
+      const verifyBtn = fcAppendButton(box, {
+        text: state.busy ? "Перевірка…" : "Підтвердити вхід",
+        cls: "fc-btn-hero-login fc-span-full",
+        attr: { "data-fc-direct-verify": "" },
+        onClick: () => void this.verifyDirectAuthCode(codeInput.value),
+      });
+      verifyBtn.disabled = Boolean(state.busy);
+
+      const altRow = box.createDiv({ cls: "fc-direct-auth-alt" });
+      const channels = Array.isArray(state.availableChannels) ? state.availableChannels : [];
+      for (const ch of channels) {
+        if (ch === state.channel) continue;
+        const chLabel = ch === "telegram" ? "Надіслати в Telegram" : ch === "whatsapp" ? "Надіслати у WhatsApp" : "Надіслати на Email";
+        const chBtn = altRow.createEl("button", { text: chLabel, cls: "fc-direct-auth-link", attr: { type: "button" } });
+        chBtn.disabled = Boolean(state.busy);
+        chBtn.addEventListener("click", () => void this.requestDirectAuthCode(state.identifier, ch));
+      }
+      const backBtn = altRow.createEl("button", { text: "Інший акаунт", cls: "fc-direct-auth-link", attr: { type: "button" } });
+      backBtn.disabled = Boolean(state.busy);
+      backBtn.addEventListener("click", () => {
+        this.directAuth = { step: "input", identifier: state.identifier || "", busy: false, error: null };
+        this.refreshDockViews();
+      });
+    } else {
+      box.createEl("p", {
+        cls: "fc-direct-auth-sub",
+        text: "Введіть email, телефон (+380…) або @telegram — надішлемо 6-значний код у Telegram, WhatsApp або на пошту.",
+      });
+      const idInput = box.createEl("input", {
+        cls: "fc-direct-auth-input",
+        attr: {
+          type: "text",
+          placeholder: "Email, +380… або @telegram",
+          "aria-label": "Email, телефон або Telegram",
+          "data-fc-direct-identifier": "",
+        },
+      });
+      idInput.value = state.identifier || "";
+      idInput.disabled = Boolean(state.busy);
+      idInput.addEventListener("input", () => {
+        this.directAuth = { ...(this.directAuth || { step: "input", busy: false, error: null }), identifier: idInput.value };
+      });
+      idInput.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          void this.requestDirectAuthCode(idInput.value);
+        }
+      });
+      const sendBtn = fcAppendButton(box, {
+        text: state.busy ? "Надсилаємо код…" : "Надіслати код",
+        cls: "fc-btn-hero-login fc-span-full",
+        attr: { "data-fc-direct-send": "" },
+        onClick: () => void this.requestDirectAuthCode(idInput.value),
+      });
+      sendBtn.disabled = Boolean(state.busy);
+    }
+    if (state.error) {
+      box.createEl("p", { cls: "fc-direct-auth-error", text: state.error, attr: { role: "alert" } });
+    }
+  }
+
   renderAuthCardBlock(hostContainer, hasToken, { showSettingsShortcut = false } = {}) {
     const authCard = hostContainer.createDiv({
       cls: "fc-auth-card" + (hasToken ? " fc-auth-card-connected" : ""),
     });
     if (!hasToken) {
-      authCard.createEl("div", {
-        text: "Підключіть акаунт FlightClub, щоб синхронізувати сторінки й вставляти згадки.",
-        cls: "fc-deck-sub",
-      });
-      const loginGrid = authCard.createDiv({ cls: "fc-deck-grid" });
+      if (!this.pendingPair) {
+        this.renderDirectAuthForm(authCard);
+      }
+      const loginGrid = authCard.createDiv({ cls: "fc-deck-grid fc-auth-fallback-row" });
       if (!this.pendingPair) {
         fcAppendButton(loginGrid, {
-          text: "Підключити акаунт",
-          icon: "lock",
-          cls: "fc-btn-hero-login fc-span-full",
+          text: "Через браузер",
+          icon: "external",
+          cls: "fc-deck-btn",
           onClick: () => this.startPairingFlow(),
         });
       }
@@ -14311,9 +14575,13 @@ module.exports = class FlightClubMarkdown extends Plugin {
         const rePairBtn = inlineActs.createEl("button", {
           text: "Змінити",
           cls: "fc-deck-btn fc-auth-switch-btn",
-          attr: { type: "button", title: "Підтвердити або змінити акаунт для цього Obsidian у браузері" },
+          attr: { type: "button", title: "Змінити акаунт без браузера або через сайт" },
         });
-        rePairBtn.addEventListener("click", () => this.startPairingFlow());
+        rePairBtn.addEventListener("click", () => {
+          this.directAuthOpen = !this.directAuthOpen;
+          if (!this.directAuthOpen) this.directAuth = null;
+          this.refreshDockViews();
+        });
       }
       if (showSettingsShortcut) {
         const doc = inlineActs.ownerDocument;
@@ -14329,6 +14597,12 @@ module.exports = class FlightClubMarkdown extends Plugin {
         if (svg) setBtn.append(svg);
         else setBtn.setText("Налашт.");
         setBtn.addEventListener("click", () => this.openPluginSettingsTab());
+      }
+      if (this.directAuthOpen && !this.pendingPair) {
+        this.renderDirectAuthForm(authCard);
+        const switchAlt = authCard.createDiv({ cls: "fc-direct-auth-alt" });
+        const browserBtn = switchAlt.createEl("button", { text: "Або увійти через браузер", cls: "fc-direct-auth-link", attr: { type: "button" } });
+        browserBtn.addEventListener("click", () => this.startPairingFlow());
       }
     }
 
@@ -15262,6 +15536,24 @@ module.exports = class FlightClubMarkdown extends Plugin {
             onClick: () => void this.startVaultDownload(undefined, { pushLocal: false, showResults: true }),
           });
           restoreTrashBtn.disabled = isSyncBlocked;
+        }
+
+        if (hasToken && !showSyncProgress && Array.isArray(this.lastDuplicateCopies) && this.lastDuplicateCopies.length > 0) {
+          const dupCount = this.lastDuplicateCopies.length;
+          const dupBanner = syncCard.createDiv({ cls: "fc-dup-banner", attr: { "data-fc-dup-banner": "" } });
+          dupBanner.createEl("div", { cls: "fc-dup-title", text: `Локальні дублікати Drive · ${dupCount}` });
+          dupBanner.createEl("p", {
+            cls: "fc-dup-desc",
+            text: "Знайдено копії з тим самим Drive ID (наприклад, після перенесення в архів). Повторне завантаження в Drive заблоковано.",
+          });
+          const dupBtn = fcAppendButton(dupBanner, {
+            text: `Прибрати дублікати (${dupCount})`,
+            icon: "alert",
+            cls: "fc-deck-btn mod-warning",
+            attr: { "data-fc-clean-duplicates": "" },
+            onClick: () => void this.cleanupDetectedDuplicates(),
+          });
+          dupBtn.disabled = isSyncBlocked;
         }
 
         if (hasToken && structSummaryAll.hasChanges && canWriteDrive) {

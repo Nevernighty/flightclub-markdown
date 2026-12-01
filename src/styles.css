@@ -5732,3 +5732,129 @@ body .fc-deck-btn.fc-tut-close-btn {
     width: 100%;
   }
 }
+
+/* v1.15.5 — Browserless Direct Login & Duplicate Cleanup (Anti-Slop Flat Hairline) */
+.fc-direct-auth-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 0 10px;
+  border-top: 2px solid #ED2939;
+}
+
+.fc-direct-auth-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.fc-direct-auth-title {
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--text-normal, #F4F6F9);
+}
+
+.fc-direct-auth-sub {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-muted, #A1A8B3);
+}
+
+.fc-direct-auth-input {
+  width: 100%;
+  min-height: 40px;
+  padding: 8px 10px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 2px;
+  background: var(--background-primary, #06070A);
+  color: var(--text-normal, #F4F6F9);
+  font-size: 13px;
+  box-sizing: border-box;
+}
+
+.fc-direct-auth-input:focus {
+  outline: none;
+  border-color: rgba(255, 255, 255, 0.34);
+}
+
+.fc-direct-auth-otp {
+  font-family: var(--font-monospace, "JetBrains Mono", monospace);
+  font-variant-numeric: tabular-nums;
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: 0.32em;
+  text-align: center;
+}
+
+.fc-direct-auth-alt {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding-top: 2px;
+}
+
+.fc-direct-auth-link {
+  background: transparent;
+  border: 0;
+  padding: 4px 0;
+  font-size: 12px;
+  color: var(--text-muted, #A1A8B3);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+
+.fc-direct-auth-link:hover {
+  color: var(--text-normal, #F4F6F9);
+}
+
+.fc-direct-auth-error {
+  margin: 2px 0 0;
+  padding: 6px 10px;
+  border-left: 2px solid #ED2939;
+  background: rgba(237, 41, 57, 0.08);
+  color: #FCA5A5;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.fc-auth-fallback-row {
+  margin-top: 8px;
+  padding-top: 10px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.fc-dup-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 0 12px;
+  margin-bottom: 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  border-left: 2px solid #F59E0B;
+  padding-left: 10px;
+}
+
+.fc-dup-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-normal, #F4F6F9);
+}
+
+.fc-dup-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-muted, #A1A8B3);
+}
+
+@media (max-width: 600px) {
+  .fc-direct-auth-input,
+  .fc-direct-auth-link {
+    min-height: 44px;
+  }
+}

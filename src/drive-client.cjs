@@ -18,7 +18,21 @@ const {
   splitFrontmatter,
   driveViewUrl,
   siteVaultEditUrl,
+  extractDriveIdFromMeta,
 } = require("./yaml-properties.cjs");
+
+function extractEmbeddedDriveIdFromText(rawText) {
+  if (typeof rawText !== "string" || !rawText.trimStart().startsWith("---")) return null;
+  const fm = splitFrontmatter(rawText);
+  if (!fm.hasFrontmatter || !fm.yaml) return null;
+  const meta = {
+    drive_url: extractYamlScalar(rawText, "drive_url"),
+    site_url: extractYamlScalar(rawText, "site_url"),
+    drive_id: extractYamlScalar(rawText, "drive_id"),
+  };
+  const fid = extractDriveIdFromMeta(meta);
+  return fid && ID.test(fid) ? fid : null;
+}
 
 function shouldUnescapeCalloutsOnPath(localPath) {
   return !/(?:^|\/)05 sop\/(?!SOP ДЛЯ НЕЙРОМЕРЕЖ)/i.test(String(localPath || ""));
@@ -1652,12 +1666,13 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
       saved: 0, downloaded: 0, uploaded: 0, created: 0, movedLocal: 0, movedRemote: 0,
       foldersMovedRemote: 0, foldersCreatedRemote: 0, foldersTrashedRemote: 0,
       prunedEmptyFolders: 0, trashedRemote: 0, archivedConflicts: 0, archivedRemoteDelete: 0,
+      duplicateLocalCopies: 0,
       unchanged: 0, fastSkipped: 0, dirty: 0, deferred: 0, conflicts: 0, skipped: 0,
       available: remoteFiles.length, partial: Boolean(listing.partial),
       canEdit: Boolean(listing.canEdit), bindingRevision: listing.bindingRevision,
       rootId: typeof listing.rootId === "string" && ID.test(listing.rootId) ? listing.rootId : null,
       source: driveSource(listing, prefix),
-      prefix, backups: [], pendingStructure: { folderOps: [], fileMoves: [], total: 0 },
+      prefix, backups: [], duplicateCopies: [], pendingStructure: { folderOps: [], fileMoves: [], total: 0 },
     };
     const emit = (status, file, path, extra = {}) => {
       onEntry({
@@ -1697,6 +1712,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     });
     const remoteById = new Map(files.map(file => [file.id, file]));
     const remoteByLocalKey = new Map(files.map(file => [joinPrefix(file.path).normalize("NFC").toLowerCase(), file]));
+    const allSeenRemoteIds = new Set(listing.files.map(file => file?.id).filter(Boolean));
 
     const disk = new Map(loaded.map(file => [file.path.normalize("NFC").toLowerCase(), file.path]));
     const dirs = new Map();
@@ -1860,8 +1876,31 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     const handledMoveIds = new Set();
     const deferredStructureIds = new Set();
     const deferredStructureLocalPaths = new Set();
+    const pendingDeleteIds = bindingTransition
+      ? new Set()
+      : new Set((Array.isArray(pendingDeletes) ? pendingDeletes : []).map(d => d?.fileId).filter(Boolean));
 
-    // Synthesize file move candidates from BOTH explicit pendingMoves AND baseline path divergence (when Drive didn't move the file).
+    const resolveEmbeddedDriveId = async localFile => {
+      if (!(localFile instanceof TFile) || !isMdPath(localFile.path)) return null;
+      const fm = app.metadataCache?.getFileCache?.(localFile)?.frontmatter;
+      if (fm && typeof fm === "object") {
+        const cachedId = extractDriveIdFromMeta(fm);
+        if (cachedId && ID.test(cachedId)) return cachedId;
+      }
+      if (Number.isFinite(localFile.stat?.size) && localFile.stat.size > 1_048_576) return null;
+      try {
+        const bytes = await vault.readBinary(localFile);
+        if (bytes.byteLength > 1_048_576) return null;
+        const headText = new TextDecoder("utf-8", { fatal: false }).decode(
+          bytes.byteLength > 16_384 ? new Uint8Array(bytes, 0, 16_384) : bytes,
+        );
+        return extractEmbeddedDriveIdFromText(headText);
+      } catch {
+        return null;
+      }
+    };
+
+    // Synthesize file move candidates from explicit pendingMoves, baseline path divergence, AND embedded Drive ID / MD5 identity.
     const effectiveMoveById = new Map();
     for (const move of pendingMoveList) {
       if (!move?.fileId || !move?.newPath) continue;
@@ -1907,6 +1946,86 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
         });
       }
     }
+
+    // Identity-based local move discovery: catches files/folders moved outside Obsidian, via Explorer/Relay,
+    // after baseline loss, or during folder drags — preventing Drive from re-downloading duplicates to old paths!
+    const missingRemoteFiles = files.filter(file => {
+      if (effectiveMoveById.has(file.id) || pendingDeleteIds.has(file.id)) return false;
+      const desiredPath = joinPrefix(file.path);
+      return !(vault.getAbstractFileByPath(desiredPath) instanceof TFile);
+    });
+    if (missingRemoteFiles.length > 0) {
+      const missingById = new Map(missingRemoteFiles.map(f => [f.id, f]));
+      const missingByMd5 = new Map();
+      for (const f of missingRemoteFiles) {
+        const md5 = typeof f.revision?.md5Checksum === "string" ? f.revision.md5Checksum.toLowerCase() : null;
+        if (!md5) continue;
+        const list = missingByMd5.get(md5) || [];
+        list.push(f);
+        missingByMd5.set(md5, list);
+      }
+      const claimedMoveTargetKeys = new Set(
+        [...effectiveMoveById.values()].map(m => m.newPath.normalize("NFC").toLowerCase()),
+      );
+      const embeddedHitsById = new Map();
+      const md5HitsById = new Map();
+      for (const localFile of existingFilesList) {
+        if (!shouldContinue()) break;
+        if (isReservedSystemPath(localFile.path) || IGNORED_LOCAL_FILE.test(localFile.path)) continue;
+        const rel = stripPrefix(localFile.path);
+        if (!rel || !validPath(rel)) continue;
+        const normLocal = localFile.path.normalize("NFC").toLowerCase();
+        if (remoteByLocalKey.has(normLocal) || claimedMoveTargetKeys.has(normLocal)) continue;
+        let matchedByEmbedded = false;
+        if (isMdPath(localFile.path)) {
+          const embeddedId = await resolveEmbeddedDriveId(localFile);
+          if (embeddedId && missingById.has(embeddedId)) {
+            const list = embeddedHitsById.get(embeddedId) || [];
+            list.push(localFile.path);
+            embeddedHitsById.set(embeddedId, list);
+            matchedByEmbedded = true;
+          }
+        }
+        if (!matchedByEmbedded && missingByMd5.size > 0) {
+          try {
+            if (!Number.isFinite(localFile.stat?.size) || localFile.stat.size <= 8_388_608) {
+              const localBytes = await vault.readBinary(localFile);
+              if (localBytes.byteLength <= 8_388_608) {
+                const localMd5 = md5Hex(localBytes);
+                const md5Matches = missingByMd5.get(localMd5);
+                if (md5Matches && md5Matches.length === 1) {
+                  const targetRemote = md5Matches[0];
+                  const list = md5HitsById.get(targetRemote.id) || [];
+                  list.push(localFile.path);
+                  md5HitsById.set(targetRemote.id, list);
+                }
+              }
+            }
+          } catch { /* ignore unreadable candidate */ }
+        }
+      }
+      for (const file of missingRemoteFiles) {
+        const candidates = embeddedHitsById.get(file.id) || md5HitsById.get(file.id);
+        if (!candidates || candidates.length !== 1) continue;
+        const movedLocalPath = candidates[0];
+        const relTarget = stripPrefix(movedLocalPath);
+        if (!relTarget || !validPath(relTarget)) continue;
+        const desiredPath = joinPrefix(file.path);
+        if (movedLocalPath === desiredPath) continue;
+        effectiveMoveById.set(file.id, {
+          fileId: file.id,
+          oldPath: desiredPath,
+          newPath: movedLocalPath,
+          relTarget,
+          rawMove: null,
+          discoveredByIdentity: true,
+        });
+      }
+    }
+
+    // Preserve detected move locations so structureMode === "revert" MOVES files back instead of re-downloading duplicates!
+    const revertCandidatesById = new Map(effectiveMoveById);
+    const revertedFromDirs = [];
 
     // Validate pendingFolderOps against current local & Drive state.
     const validFolderOps = [];
@@ -2029,6 +2148,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
               newPath: nextLocal,
               relTarget: nextRel,
               rawMove: null,
+              discoveredByIdentity: true,
             });
             added++;
           }
@@ -2036,7 +2156,43 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
         return added;
       };
       const extraEmptyFolderDeletes = [];
-      // 1A) Push folder renames/moves atomically on Google Drive first (preserves Drive folder IDs & ACLs!).
+      // 1A) Push newly created folders FIRST (top-down) so move destinations (e.g. 01_00 archive) exist on Drive before moving folders/files into them!
+      const createFolderOps = validFolderOps
+        .filter(op => op.kind === "create_folder")
+        .sort((a, b) => a.relNew.split("/").length - b.relNew.split("/").length);
+      for (const op of createFolderOps) {
+        if (!shouldContinue()) break;
+        if (remoteFolderByRelKey.has(op.relNew.normalize("NFC").toLowerCase())) {
+          removeFolderOp(op);
+          continue;
+        }
+        try {
+          const createdFolderRes = await call(identity, {}, {
+            action: "create_folder",
+            path: op.relNew,
+            bindingRevision: listing.bindingRevision,
+            requestId: crypto.randomUUID(),
+          });
+          const fid = createdFolderRes.fileId || createdFolderRes.file?.id;
+          if (fid) {
+            remoteFolderByRelKey.set(op.relNew.normalize("NFC").toLowerCase(), { id: fid, path: op.relNew, kind: "folder" });
+            rememberFolder(op.path, {
+              userId: identity.userId,
+              folderId: fid,
+              sourcePath: op.relNew,
+              bindingRevision: listing.bindingRevision,
+              version: String(createdFolderRes.revision?.version || "1"),
+            });
+            counts.foldersCreatedRemote++;
+            emit("created_folder_remote", { id: fid, path: op.relNew, kind: "folder" }, op.path, { sourcePath: op.relNew });
+          }
+          removeFolderOp(op);
+        } catch {
+          // Keep queued for retry on transient failure.
+        }
+      }
+
+      // 1B) Push folder renames/moves atomically on Google Drive (preserves Drive folder IDs & ACLs!).
       const renameFolderOps = validFolderOps
         .filter(op => op.kind === "rename_folder")
         .sort((a, b) => a.relOld.split("/").length - b.relOld.split("/").length);
@@ -2118,43 +2274,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
         }
       }
 
-      // 1B) Push newly created folders to Google Drive (even if currently empty).
-      const createFolderOps = validFolderOps
-        .filter(op => op.kind === "create_folder")
-        .sort((a, b) => a.relNew.split("/").length - b.relNew.split("/").length);
-      for (const op of createFolderOps) {
-        if (!shouldContinue()) break;
-        if (remoteFolderByRelKey.has(op.relNew.normalize("NFC").toLowerCase())) {
-          removeFolderOp(op);
-          continue;
-        }
-        try {
-          const createdFolderRes = await call(identity, {}, {
-            action: "create_folder",
-            path: op.relNew,
-            bindingRevision: listing.bindingRevision,
-            requestId: crypto.randomUUID(),
-          });
-          const fid = createdFolderRes.fileId || createdFolderRes.file?.id;
-          if (fid) {
-            remoteFolderByRelKey.set(op.relNew.normalize("NFC").toLowerCase(), { id: fid, path: op.relNew, kind: "folder" });
-            rememberFolder(op.path, {
-              userId: identity.userId,
-              folderId: fid,
-              sourcePath: op.relNew,
-              bindingRevision: listing.bindingRevision,
-              version: String(createdFolderRes.revision?.version || "1"),
-            });
-            counts.foldersCreatedRemote++;
-            emit("created_folder_remote", { id: fid, path: op.relNew, kind: "folder" }, op.path, { sourcePath: op.relNew });
-          }
-          removeFolderOp(op);
-        } catch {
-          // Keep queued for retry on transient failure.
-        }
-      }
-
-      // 1C) Push file moves/renames to Google Drive (using fresh remote.revision.version when remote path matches baseline).
+      // 1C) Push file moves/renames to Google Drive (using fresh remote.revision.version when remote path matches baseline or identity-discovered move).
       for (const move of effectiveMoveById.values()) {
         if (!shouldContinue()) break;
         const remote = remoteById.get(move.fileId);
@@ -2164,13 +2284,27 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
           continue;
         }
         const desiredOldPath = joinPrefix(remote.path);
-        const baseline = lookup(move.newPath) || lookup(move.oldPath) || (trackedById.get(remote.id)?.[0]?.[1]);
-        // Only abort if Drive itself moved the file to a different path since baseline was recorded!
-        if (!baseline || (baseline.sourcePath && baseline.sourcePath !== remote.path) || desiredOldPath === move.newPath) {
+        if (desiredOldPath === move.newPath) {
+          if (move.rawMove) removeMoveOp(move.rawMove);
+          continue;
+        }
+        const baseline = lookup(move.newPath) || lookup(move.oldPath) || (trackedById.get(remote.id)?.[0]?.[1]) || null;
+        // Abort only if Drive itself moved the file to a different path since baseline was recorded!
+        if (baseline?.sourcePath && baseline.sourcePath !== remote.path) {
+          if (move.rawMove) removeMoveOp(move.rawMove);
+          continue;
+        }
+        if (!baseline && !move.discoveredByIdentity && !move.rawMove) {
           if (move.rawMove) removeMoveOp(move.rawMove);
           continue;
         }
         if (remoteByLocalKey.has(move.newPath.normalize("NFC").toLowerCase())) {
+          // Target already exists on Drive (e.g., earlier duplicate): NEVER let Step 3 re-download oldPath or Step 5 duplicate newPath!
+          handledMoveIds.add(remote.id);
+          deferredStructureIds.add(remote.id);
+          deferredStructureLocalPaths.add(move.newPath);
+          counts.conflicts++;
+          emit("conflict", remote, move.newPath, { reason: "target_already_exists", fromPath: desiredOldPath });
           if (move.rawMove) removeMoveOp(move.rawMove);
           continue;
         }
@@ -2186,16 +2320,26 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
           remoteByLocalKey.set(move.newPath.normalize("NFC").toLowerCase(), remote);
           if (move.oldPath !== move.newPath) forget(move.oldPath);
           if (desiredOldPath !== move.newPath) forget(desiredOldPath);
-          remember(move.newPath, {
-            ...baseline, bindingRevision: listing.bindingRevision, version: String(remote.revision.version),
-            sourcePath: remote.path, canEdit: true,
-          });
+          if (baseline) {
+            remember(move.newPath, {
+              ...baseline, bindingRevision: listing.bindingRevision, version: String(remote.revision.version),
+              sourcePath: remote.path, canEdit: true,
+            });
+          } else {
+            const movedBytes = await vault.readBinary(targetFile);
+            const movedSha = await hashBytes(movedBytes);
+            remember(move.newPath, {
+              userId: identity.userId, fileId: remote.id, bindingRevision: listing.bindingRevision,
+              version: String(remote.revision.version), sha256: movedSha, remoteSha256: movedSha,
+              kind: remote.kind, canEdit: true, sourcePath: remote.path, propsVersion: 3, ...statMeta(targetFile),
+            });
+          }
           handledMoveIds.add(remote.id);
           counts.movedRemote++;
           emit("moved_remote", remote, move.newPath, { sourcePath: remote.path });
           if (move.rawMove) removeMoveOp(move.rawMove);
         } catch (moveErr) {
-          // NEVER roll back locally moved files on a failed push! Defer instead so user's structure stays intact.
+          // NEVER roll back or re-download locally moved files on a failed push! Defer instead so user's structure stays intact with zero duplicates.
           handledMoveIds.add(remote.id);
           deferredStructureIds.add(remote.id);
           deferredStructureLocalPaths.add(move.newPath);
@@ -2230,9 +2374,18 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
           removeFolderOp(op);
         }
       }
+    } else if (effectiveMoveById.size > 0) {
+      // Read-only / non-push / bindingTransition with locally moved files: defer instead of re-downloading duplicates to old paths!
+      for (const m of effectiveMoveById.values()) {
+        handledMoveIds.add(m.fileId);
+        deferredStructureIds.add(m.fileId);
+        deferredStructureLocalPaths.add(m.newPath);
+        counts.deferred++;
+        emit("deferred_structure", remoteById.get(m.fileId) || null, m.newPath, { reason: "local_structure_pending" });
+      }
     }
 
-    // 2) Process Drive-side moves/renames before per-file download/upload.
+    // 2) Process Drive-side moves/renames (and clean zero-duplicate structureMode === "revert") before per-file download/upload.
     for (const file of files) {
       if (!shouldContinue() || handledMoveIds.has(file.id) || deferredStructureIds.has(file.id)) continue;
       const desiredPath = joinPrefix(file.path);
@@ -2242,7 +2395,14 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
         emit("conflict", file, desiredPath, { reason: "duplicate_binding" });
         continue;
       }
-      const [oldPath, oldBase] = trackedList[0] || [];
+      let [oldPath, oldBase] = trackedList[0] || [];
+      if (!oldPath && structureMode === "revert") {
+        const revCand = revertCandidatesById.get(file.id);
+        if (revCand?.newPath && vault.getAbstractFileByPath(revCand.newPath) instanceof TFile) {
+          oldPath = revCand.newPath;
+          oldBase = lookup(oldPath) || lookup(desiredPath) || null;
+        }
+      }
       if (!oldPath || oldPath === desiredPath) continue;
       // CRITICAL: Only treat as a Drive-side move if Drive's path actually changed from oldBase.sourcePath
       // (or if user explicitly requested structureMode === "revert")!
@@ -2263,6 +2423,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
       try {
         const localBytes = await vault.readBinary(oldFile);
         const localHash = await hashBytes(localBytes);
+        const localMd5 = md5Hex(localBytes);
         const displaced = vault.getAbstractFileByPath(desiredPath);
         if (displaced instanceof TFile) {
           const dispBytes = await vault.readBinary(displaced);
@@ -2273,24 +2434,60 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
           }
           await removeLocal(displaced);
         }
-        if (localHash === oldBase.sha256) {
+        const parentOfOld = oldPath.includes("/") ? oldPath.slice(0, oldPath.lastIndexOf("/")) : "";
+        let unmodified = Boolean(
+          (oldBase?.sha256 && localHash === oldBase.sha256) ||
+          (oldBase?.remoteSha256 && localHash === oldBase.remoteSha256) ||
+          (file.revision?.md5Checksum && localMd5 === String(file.revision.md5Checksum).toLowerCase()),
+        );
+        let downloadedRemote = null;
+        if (!unmodified && structureMode === "revert" && !oldBase) {
+          downloadedRemote = await downloadRemoteBytes(file);
+          if (localHash === downloadedRemote.sha256) {
+            unmodified = true;
+          } else if (isTextKind(file.kind) && isMdPath(desiredPath)) {
+            try {
+              const localNorm = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(localBytes).replace(/\r\n?/g, "\n");
+              const remoteNorm = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(downloadedRemote.data).replace(/\r\n?/g, "\n");
+              const injectedNorm = applyMdProps(desiredPath, remoteNorm, file.id, { fallbackText: localNorm }).text.replace(/\r\n?/g, "\n");
+              if (localNorm === remoteNorm || localNorm === injectedNorm) unmodified = true;
+            } catch {}
+          }
+        }
+        if (unmodified) {
           await renameLocal(oldFile, desiredPath);
           forget(oldPath);
-          remember(desiredPath, { ...oldBase, bindingRevision: listing.bindingRevision, sourcePath: file.path, canEdit: Boolean(listing.canEdit) });
+          const nextFileObj = vault.getAbstractFileByPath(desiredPath) || oldFile;
+          remember(desiredPath, {
+            ...(oldBase || {}),
+            userId: identity.userId,
+            fileId: file.id,
+            bindingRevision: listing.bindingRevision,
+            version: String(downloadedRemote?.revision?.version || oldBase?.version || file.revision?.version || "1"),
+            sha256: localHash,
+            remoteSha256: downloadedRemote?.sha256 || oldBase?.remoteSha256 || localHash,
+            kind: file.kind,
+            canEdit: Boolean(listing.canEdit),
+            sourcePath: file.path,
+            propsVersion: 3,
+            ...statMeta(nextFileObj),
+          });
+          if (parentOfOld) revertedFromDirs.push(parentOfOld);
           counts.movedLocal++;
           emit("moved_local", file, desiredPath, { fromPath: oldPath });
         } else {
-          // Drive moved file while local edited: Drive wins, local draft archived safely.
+          // Drive moved file (or revert) while local edited: Drive wins, local draft archived safely, oldPath removed (zero duplicates).
           const backup = await writeArchiveBackup(oldPath, localBytes, "conflicts");
-          const remote = await downloadRemoteBytes(file);
-          const { writtenSha256 } = await writeSyncedFile(desiredPath, remote.data, isTextKind(file.kind), file.id);
+          const remote = downloadedRemote || await downloadRemoteBytes(file);
+          const synced = await writeSyncedFile(desiredPath, remote.data, isTextKind(file.kind), file.id);
           await removeLocal(oldFile);
           forget(oldPath);
           remember(desiredPath, {
             userId: identity.userId, fileId: file.id, bindingRevision: listing.bindingRevision,
-            version: remote.revision.version, sha256: writtenSha256, remoteSha256: remote.sha256, kind: file.kind,
-            canEdit: Boolean(listing.canEdit), sourcePath: file.path,
+            version: remote.revision.version, sha256: synced.writtenSha256, remoteSha256: remote.sha256, kind: file.kind,
+            canEdit: Boolean(listing.canEdit), sourcePath: file.path, propsVersion: 3, ...statMeta(synced.fileObj),
           });
+          if (parentOfOld) revertedFromDirs.push(parentOfOld);
           counts.archivedConflicts++;
           counts.backups.push({ path: desiredPath, backupPath: backup, reason: "remote_move" });
           emit("archived_conflict", file, desiredPath, { backupPath: backup, reason: "remote_move" });
@@ -2760,11 +2957,11 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
 
     // 4) Drive deletions: when tree listing is complete, archive & remove tracked files deleted in Drive.
     if (!listing.partial) {
-      const removedInStep4Dirs = [];
+      const removedInStep4Dirs = [...revertedFromDirs];
       for (const [trackedPath, row] of [...entries]) {
         if (!shouldContinue()) break;
         if (row?.userId !== identity.userId || row?.kind === "platform") continue;
-        if (remoteById.has(row.fileId)) continue;
+        if (remoteById.has(row.fileId) || allSeenRemoteIds.has(row.fileId)) continue;
         const existing = vault.getAbstractFileByPath(trackedPath);
         if (existing instanceof TFile) {
           if (isEditorDirty(existing)) {
@@ -2931,6 +3128,29 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
                   failedCreates.set(file.path, { mtime: statMtime, size: statSize, reason: "platform_protected", retryAfter: Date.now() + 900_000 });
                   emit("skipped", null, file.path, { reason: "platform_protected" });
                   continue;
+                }
+                // Anti-duplicate guard: NEVER upload a local .md copy whose YAML drive_url/site_url references an existing Drive file!
+                if (format === "text" && isMdPath(file.path)) {
+                  const embeddedId = extractEmbeddedDriveIdFromText(decodedText);
+                  if (embeddedId && allSeenRemoteIds.has(embeddedId)) {
+                    const existingRemote = remoteById.get(embeddedId) || null;
+                    const canonicalPath = existingRemote ? joinPrefix(existingRemote.path) : null;
+                    counts.conflicts++;
+                    counts.duplicateLocalCopies++;
+                    if (canonicalPath && canonicalPath !== file.path) {
+                      counts.duplicateCopies.push({
+                        fileId: embeddedId,
+                        duplicatePath: file.path,
+                        canonicalPath,
+                      });
+                    }
+                    emit("conflict", existingRemote, file.path, {
+                      reason: "duplicate_local_copy",
+                      duplicateFileId: embeddedId,
+                      duplicateOfPath: canonicalPath,
+                    });
+                    continue;
+                  }
                 }
               }
               const localHash = await hashBytes(localBytes);
@@ -3280,12 +3500,84 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     return { ok: true, status: "downloaded", fileId: baseline.fileId, version: remoteVersion, backupPath, content: finalText, healedFromGoogleDocs, path: file.path };
   }
 
-  return { preview, previewDesync, peekManifest, pull, sync, pushSingleFile, pullSingleFile, prepare, publish, pullPlatform, publishPlatform, platformHistory, inspect, resolveReview,
+  async function cleanupDuplicateLocalCopies({ duplicates = [], markInternalPath = () => {}, forget = () => {} } = {}) {
+    let removed = 0, archived = 0, skipped = 0, prunedFolders = 0;
+    const parentDirs = new Set();
+    const backups = [];
+    for (const item of Array.isArray(duplicates) ? duplicates : []) {
+      const dupPath = item?.duplicatePath;
+      const canonPath = item?.canonicalPath;
+      if (!dupPath || !canonPath || dupPath === canonPath || RESERVED_LOCAL_ROOT.test(dupPath)) {
+        skipped++;
+        continue;
+      }
+      const dupFile = vault.getAbstractFileByPath(dupPath);
+      const canonFile = vault.getAbstractFileByPath(canonPath);
+      if (!(dupFile instanceof TFile) || !(canonFile instanceof TFile)) {
+        skipped++;
+        continue;
+      }
+      try {
+        const [dupBytes, canonBytes] = await Promise.all([vault.readBinary(dupFile), vault.readBinary(canonFile)]);
+        const [dupHash, canonHash] = await Promise.all([hashBytes(dupBytes), hashBytes(canonBytes)]);
+        if (dupHash !== canonHash) {
+          const stamp = new Date().toISOString().replace(/[:.]/g, "-") + "-" + Math.random().toString(36).slice(2, 6);
+          const cleanRel = String(dupPath).split("/").filter(seg => seg && seg !== "." && seg !== "..").join("/");
+          const candidate = `FlightClub Sync Archive/duplicates/${stamp}/${cleanRel}`;
+          const backupPath = candidate.length <= 230 ? candidate : `FlightClub Sync Archive/duplicates/${stamp}-${cleanRel.split("/").at(-1).slice(-100)}`;
+          const parts = backupPath.split("/").slice(0, -1);
+          for (let i = 1; i <= parts.length; i++) {
+            const p = parts.slice(0, i).join("/");
+            if (!(vault.getAbstractFileByPath(p) instanceof TFolder)) {
+              markInternalPath(p);
+              await vault.createFolder(p);
+            }
+          }
+          markInternalPath(backupPath);
+          await vault.createBinary(backupPath, dupBytes);
+          backups.push({ path: dupPath, backupPath, reason: "duplicate_diff_archived" });
+          archived++;
+        }
+        markInternalPath(dupPath);
+        if (typeof vault.trash === "function") await vault.trash(dupFile, false);
+        else if (typeof vault.delete === "function") await vault.delete(dupFile);
+        else { skipped++; continue; }
+        forget(dupPath);
+        removed++;
+        let dir = dupPath.includes("/") ? dupPath.slice(0, dupPath.lastIndexOf("/")) : "";
+        while (dir && !RESERVED_LOCAL_ROOT.test(dir)) {
+          parentDirs.add(dir);
+          dir = dir.includes("/") ? dir.slice(0, dir.lastIndexOf("/")) : "";
+        }
+      } catch {
+        skipped++;
+      }
+    }
+    const sortedDirs = [...parentDirs].sort((a, b) => b.split("/").length - a.split("/").length);
+    const removedDirs = new Set();
+    for (const dir of sortedDirs) {
+      const folderObj = vault.getAbstractFileByPath(dir);
+      if (!(folderObj instanceof TFolder)) continue;
+      if (Array.isArray(folderObj.children) && folderObj.children.some(c => c && !removedDirs.has(c.path))) continue;
+      const prefixCheck = dir + "/";
+      if (vault.getAllLoadedFiles().some(entry => entry?.path && !removedDirs.has(entry.path) && entry.path.startsWith(prefixCheck))) continue;
+      markInternalPath(dir);
+      if (typeof vault.trash === "function") await vault.trash(folderObj, false);
+      else if (typeof vault.delete === "function") await vault.delete(folderObj);
+      else continue;
+      removedDirs.add(dir);
+      prunedFolders++;
+    }
+    return { removed, archived, skipped, prunedFolders, backups };
+  }
+
+  return { preview, previewDesync, peekManifest, pull, sync, pushSingleFile, pullSingleFile, cleanupDuplicateLocalCopies, prepare, publish, pullPlatform, publishPlatform, platformHistory, inspect, resolveReview,
     clearReviews: () => reviews.clear() };
 }
 
 module.exports = {
   createDriveClient,
+  extractEmbeddedDriveIdFromText,
   hashBytes,
   md5Hex,
   toBase64,
