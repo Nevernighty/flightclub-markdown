@@ -9,7 +9,7 @@ const { MarkdownView, Menu, Modal, Notice, Platform, Plugin, TFile, TFolder, req
 /*__FC_PLUGIN_UPDATE__*/
 /*__FC_MARKDOWN_MEDIA__*/
 /*__FC_MARKDOWN_DIFF__*/
-const PLUGIN_VERSION = "1.15.3";
+const PLUGIN_VERSION = "1.15.4";
 const SHARED_FOLDER = "FlightClub Shared/";
 const SYNC_ARCHIVE_PREFIX = "FlightClub Sync Archive";
 const DEFAULT_HUB_CITIES = ["Київ", "Житомир", "Луцьк", "Львів"];
@@ -9953,6 +9953,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
         drive_wins_adopt:"Файл існував локально з іншим вмістом; активна версія з Google Drive, локальну копію збережено в архіві.",
         google_docs_yaml_healed:"Google Docs пошкодив YAML-властивості: плагін автоматично відновив коректний блок Properties і застосував оновлений текст нотатки. (Текст редагуйте в Docs, Properties — в Obsidian.)",
         docs_yaml_corrupted_ambiguous:"Google Docs пошкодив межу YAML (---): щоб зберегти Properties і не загубити текст із Docs, правку збережено в архіві конфліктів.",
+        docs_yaml_pending:"Цю версію з Google Docs уже збережено в архіві конфліктів: її YAML пошкоджено. Виправте Properties у Docs або перенесіть текст з архівної копії. Повторно плагін її не завантажує, доки на Drive не з’явиться нова версія.",
         deleted_on_drive:"Файл видалено з Google Drive; локальну резервну копію збережено в архіві.",
         bulk_trash_confirm:"Видалено понад 10 локальних файлів: масове видалення в Drive зупинено для безпеки. Натисніть «🗑️ Підтвердити видалення в Drive» нижче або «⬇️ Відновити файли з Drive».",
         oversized:"Файл перевищує ліміт розміру синхронізації (1 МБ для тексту, 8 МБ для зображень).",

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Semver release tag (e.g. 1.15.1)"
+        description: "Semver release tag (e.g. 1.15.4)"
         required: true
         type: string
 

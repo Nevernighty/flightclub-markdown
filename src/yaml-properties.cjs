@@ -110,7 +110,8 @@ const INLINE_KEY_BOUNDARY_RE = new RegExp(
 const ESCAPED_YAML_KEY_RE = /(?:^|[\s\n])([A-Za-z0-9_.-]*\\_[A-Za-z0-9_.-]*)\s*:/;
 const MD_LINK_IN_YAML_RE = /\[[^\]]*\]\((?:https?:\/\/|mailto:)[^)\s]+\)/i;
 const ESCAPED_WIKILINK_RE = /\\\[\\\[/;
-const COLLAPSED_LIST_KEY_RE = /^\s*-\s+[^\n]+\s+(?:site_url|drive_url|description|source|status|todo|date|owner|пошта|tags)\s*:/im;
+// Same line only: `\s` would also match the newline between a valid list item and the next key.
+const COLLAPSED_LIST_KEY_RE = /^[ \t]*-[ \t]+[^\n]+[ \t]+(?:site_url|drive_url|description|source|status|todo|date|owner|пошта|tags)[ \t]*:/im;
 
 function normalizeTopKey(rawKey) {
   return String(rawKey ?? "").replace(/\\_/g, "_").trim();

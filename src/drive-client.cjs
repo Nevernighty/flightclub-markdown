@@ -1564,7 +1564,11 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
       }
       return { writtenBytes: bytesBuffer, writtenSha256: await hashBytes(bytesBuffer), fileObj, healedFromGoogleDocs: false, healedText: null };
     }
-    async function archiveIfUnrepairableDocsMd(remote, file, localPath, fallbackText) {
+    // A Drive version already archived as unrepairable stays a conflict until Drive has a newer version.
+    function docsYamlConflictPending(known, file) {
+      return Boolean(known?.docsConflictVersion) && known.docsConflictVersion === String(file?.revision?.version ?? "");
+    }
+    async function archiveIfUnrepairableDocsMd(remote, file, localPath, fallbackText, known) {
       if (!isTextKind(file.kind) || !isMdPath(localPath)) return false;
       let remoteText = null;
       try {
@@ -1574,6 +1578,8 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
       }
       if (!isUnrepairableDocsFrontmatter(remoteText, { fallbackText, parseYaml })) return false;
       const backup = await writeArchiveBackup(file.path, remote.data, "docs-yaml-conflict");
+      // Keep the local baseline, but record the archived Drive version so the next sync does not download it again.
+      if (known) remember(localPath, { ...known, docsConflictVersion: String(remote.revision?.version ?? file.revision?.version ?? "") });
       counts.conflicts++;
       counts.archivedConflicts++;
       counts.backups.push({ path: localPath, backupPath: backup, reason: "docs_yaml_corrupted_ambiguous" });
@@ -2523,13 +2529,18 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
           }
 
           if (!localChanged && remoteChanged) {
+            if (docsYamlConflictPending(known, file)) {
+              counts.conflicts++;
+              emit("conflict", file, localPath, { reason: "docs_yaml_pending" });
+              continue;
+            }
             const remote = await downloadRemoteBytes(file);
             if (isEditorDirty(existing)) {
               counts.deferred++;
               emit("deferred", file, localPath, { reason: "open_editor" });
               continue;
             }
-            if (await archiveIfUnrepairableDocsMd(remote, file, localPath, localNormText)) {
+            if (await archiveIfUnrepairableDocsMd(remote, file, localPath, localNormText, known)) {
               continue;
             }
             const synced = await writeSyncedFile(localPath, remote.data, isTextKind(file.kind), file.id, { fallbackText: localNormText });
@@ -2653,6 +2664,11 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
             emit("deferred", file, localPath, { reason: "open_editor" });
             continue;
           }
+          if (docsYamlConflictPending(known, file)) {
+            counts.conflicts++;
+            emit("conflict", file, localPath, { reason: "docs_yaml_pending" });
+            continue;
+          }
           const remote = await downloadRemoteBytes(file);
           if (isEditorDirty(existing)) {
             counts.deferred++;
@@ -2713,7 +2729,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
               // Fall back safely to Drive-wins + archive backup below.
             }
           }
-          if (await archiveIfUnrepairableDocsMd(remote, file, localPath, localNormText)) {
+          if (await archiveIfUnrepairableDocsMd(remote, file, localPath, localNormText, known)) {
             continue;
           }
           const backup = await writeArchiveBackup(file.path, localBytes, "conflicts");
