@@ -9,7 +9,7 @@ const { MarkdownView, Menu, Modal, Notice, Platform, Plugin, TFile, TFolder, req
 /*__FC_PLUGIN_UPDATE__*/
 /*__FC_MARKDOWN_MEDIA__*/
 /*__FC_MARKDOWN_DIFF__*/
-const PLUGIN_VERSION = "1.15.1";
+const PLUGIN_VERSION = "1.15.2";
 const SHARED_FOLDER = "FlightClub Shared/";
 const SYNC_ARCHIVE_PREFIX = "FlightClub Sync Archive";
 const DEFAULT_HUB_CITIES = ["Київ", "Житомир", "Луцьк", "Львів"];
@@ -3116,6 +3116,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
     }
     this.vaultConfig = readVaultConfig(data?.vaultConfig);
     this.graphPreset = readGraphPreset(data?.graphPreset);
+    this.tutorialSeen = Boolean(data?.tutorialSeen);
     this.pendingPageCreates = new Map(Object.entries(data?.pendingPageCreates ?? {}).filter(([path,value]) =>
       !isSyncArchivePath(path) && UUID.test(value?.userId ?? "") && SLUG.test(value?.slug ?? "") && /^[a-f0-9]{64}$/.test(value?.bodyHash ?? "")));
     this.requestCount=0;this.requestWaiters=new Set();this.updatingPlugin=false;
@@ -3670,6 +3671,10 @@ module.exports = class FlightClubMarkdown extends Plugin {
     );
 
     this.addCommand({id:'update-plugin',name:'Перевірити й оновити плагін FlightClub',callback:()=>void this.checkPluginVersion(true,true)});
+    this.addCommand({id:'open-tutorial',name:'Відкрити туторіал по Obsidian та FlightClub',callback:()=>{
+      if(!this.tutorialSeen){this.tutorialSeen=true;void this.persist().catch(()=>{});this.refreshDockViews();}
+      this.openTutorialModal();
+    }});
     this.registerInterval(setInterval(()=>{if(this.alive)void this.checkPluginVersion(true,false);},6*60*60*1000));
     const scheduleResumeVersionCheck = (fromOnline = false) => {
       if (!this.alive || !this.updater || this.updatingPlugin || this.checkingVersion) return;
@@ -4857,6 +4862,36 @@ module.exports = class FlightClubMarkdown extends Plugin {
       if(canInstall){this.showUpdateDialog();return;}
       void this.checkPluginVersion(true,true);
     });
+    const tutorialUnseen=!this.tutorialSeen;
+    const tutBtn=ctrl.createEl('button',{
+      cls:'fc-hero-tutorial-btn'+(tutorialUnseen?' is-unseen':' is-seen'),
+      attr:{
+        type:'button',
+        title:tutorialUnseen
+          ? 'Туторіал: як користуватися Obsidian та плагіном FlightClub (натисніть для перегляду)'
+          : 'Відкрити туторіал по Obsidian та FlightClub',
+        'aria-label':tutorialUnseen
+          ? 'Новий туторіал по Obsidian та FlightClub'
+          : 'Туторіал по Obsidian та FlightClub',
+        'data-fc-tutorial-btn':tutorialUnseen ? 'unseen' : 'seen',
+      },
+    });
+    const tutIconEl=tutBtn.createSpan({cls:'fc-hero-tutorial-icon',attr:{'aria-hidden':'true'}});
+    if(tutorialUnseen){
+      obsidian.setIcon?.(tutIconEl,'alert-circle');
+      if(!tutIconEl.firstChild) tutIconEl.setText('!');
+    }else{
+      obsidian.setIcon?.(tutIconEl,'book-open');
+      if(!tutIconEl.firstChild) tutIconEl.setText('?');
+    }
+    tutBtn.addEventListener('click',()=>{
+      if(!this.tutorialSeen){
+        this.tutorialSeen=true;
+        void this.persist().catch(()=>{});
+        this.refreshDockViews();
+      }
+      this.openTutorialModal();
+    });
     return ctrl;
   }
 
@@ -4875,6 +4910,251 @@ module.exports = class FlightClubMarkdown extends Plugin {
       if(canInstall){this.showUpdateDialog();return;}
       void this.checkPluginVersion(true,true);
     });
+  }
+
+  openTutorialModal(initialTab = "basics") {
+    const modal = new Modal(this.app);
+    modal.modalEl.addClass("fc-tutorial-modal");
+    modal.titleEl.setText("Посібник: Obsidian × FlightClub");
+    const root = modal.contentEl;
+    root.empty();
+    root.addClass("fc-tutorial-root");
+
+    // Legend strip: native Obsidian vs FlightClub Plugin (Signal Red highlight)
+    const legend = root.createDiv({ cls: "fc-tut-legend" });
+    const legObs = legend.createDiv({ cls: "fc-tut-legend-item" });
+    legObs.createSpan({ cls: "fc-tut-dot is-obsidian" });
+    legObs.createSpan({ text: "Стандартний Obsidian — базові функції редактора" });
+    const legFc = legend.createDiv({ cls: "fc-tut-legend-item is-fc" });
+    legFc.createSpan({ cls: "fc-tut-dot is-fc" });
+    legFc.createSpan({ text: "Плагін FlightClub — червона лінія позначає те, що додає або використовує наш плагін" });
+
+    const TABS = [
+      { id: "basics", label: "1. Ази Obsidian" },
+      { id: "markdown", label: "2. Markdown у FlightClub" },
+      { id: "plugin", label: "3. Інтерфейс плагіна" },
+      { id: "team-plugins", label: "4. Плагіни команди" },
+    ];
+    let activeTab = TABS.some((t) => t.id === initialTab) ? initialTab : "basics";
+
+    const nav = root.createDiv({ cls: "fc-tut-tabs", attr: { role: "tablist" } });
+    const body = root.createDiv({ cls: "fc-tut-body" });
+    const tabButtons = new Map();
+
+    const addSection = (parent, { title, badge, isFc = false, intro, items = [], code = null, action = null }) => {
+      const sec = parent.createDiv({ cls: "fc-tut-section" + (isFc ? " is-fc-highlight" : "") });
+      const head = sec.createDiv({ cls: "fc-tut-section-head" });
+      head.createEl("h3", { cls: "fc-tut-section-title", text: title });
+      if (badge || isFc) {
+        head.createSpan({
+          cls: "fc-tut-badge" + (isFc ? " is-fc" : ""),
+          text: badge || "Плагін FlightClub",
+        });
+      }
+      if (intro) sec.createEl("p", { cls: "fc-tut-intro", text: intro });
+      if (items.length) {
+        const list = sec.createEl("ul", { cls: "fc-tut-list" });
+        for (const it of items) {
+          const li = list.createEl("li", { cls: "fc-tut-list-item" + (it.isFc ? " is-fc-item" : "") });
+          const row = li.createDiv({ cls: "fc-tut-item-head" });
+          if (it.key) row.createEl("code", { cls: "fc-tut-kbd", text: it.key });
+          if (it.label) row.createEl("strong", { cls: "fc-tut-item-label", text: it.label });
+          if (it.isFc) row.createSpan({ cls: "fc-tut-mini-tag", text: "FlightClub" });
+          if (it.desc) li.createEl("p", { cls: "fc-tut-item-desc", text: it.desc });
+        }
+      }
+      if (code) {
+        const pre = sec.createEl("pre", { cls: "fc-tut-code" });
+        pre.createEl("code", { text: code });
+      }
+      if (action) {
+        const actBtn = sec.createEl("button", {
+          cls: "fc-deck-btn" + (action.cta ? " mod-cta" : ""),
+          text: action.label,
+          attr: { type: "button" },
+        });
+        actBtn.addEventListener("click", () => {
+          modal.close();
+          action.onClick();
+        });
+      }
+      return sec;
+    };
+
+    const renderTab = () => {
+      body.empty();
+      for (const [id, btn] of tabButtons.entries()) {
+        btn.classList.toggle("is-active", id === activeTab);
+        btn.setAttr("aria-selected", String(id === activeTab));
+      }
+
+      if (activeTab === "basics") {
+        addSection(body, {
+          title: "Що таке Vault (Сховище) і де що знаходиться",
+          badge: "Obsidian",
+          intro: "Obsidian — це швидкий редактор бази знань, де кожна нотатка є звичайним файлом .md у вашій папці (Vault). Ви завжди контролюєте свої файли.",
+          items: [
+            { label: "Ліва панель — Дерево файлів і Пошук", desc: "Тут знаходяться всі папки та нотатки. Клік по файлу відкриває його в центрі." },
+            { label: "Центральна область — Редактор і Вкладки", desc: "Можна відкривати кілька нотаток у вкладках або розділити екран навпіл. Натисніть Ctrl+E, щоб перемикатися між режимом редагування (Live Preview) та читанням." },
+            { label: "Права панель — Док FlightClub", isFc: true, desc: "Тут живе панель нашого плагіна: синхронізація з Google Drive, спільне редагування, швидкі згадки @, оновлення та публікація на сайт." },
+            { label: "Нижній статус-бар", isFc: true, desc: "Показує статус синхронізації FlightClub Drive, кількість слів та активний режим Live Collab." },
+          ],
+        });
+        addSection(body, {
+          title: "Головні гарячі клавіші для старту",
+          badge: "Obsidian",
+          items: [
+            { key: "Ctrl + O", label: "Швидкий перехід", desc: "Миттєво знайти та відкрити будь-яку нотатку за назвою." },
+            { key: "Ctrl + P", label: "Палітра команд", desc: "Доступ до всіх команд Obsidian та команд плагіна FlightClub (введіть «FlightClub»)." },
+            { key: "Ctrl + E", label: "Редагування / Читання", desc: "Перемикає між редагуванням тексту та чистим переглядом." },
+            { key: "Ctrl + Shift + F", label: "Пошук по всьому Vault", desc: "Знаходить будь-яке слово або тег у всіх файлах проєкту." },
+            { key: "Ctrl + N", label: "Нова нотатка", desc: "Створює чистий .md файл у поточній папці." },
+          ],
+        });
+        addSection(body, {
+          title: "Властивості нотатки (Properties / YAML) та статуси в дереві",
+          isFc: true,
+          intro: "У верхній частині нотатки Obsidian показує блок властивостей (Properties): теги, статуси, відповідальних. Плагін FlightClub автоматично читає ці поля.",
+          items: [
+            { label: "Статуси майна та людей у дереві файлів", isFc: true, desc: "Поруч із назвами карток у лівому дереві з’являються кольорові мітки стану (наприклад, етапи воронки курсантів або статус обладнання)." },
+            { label: "Лічильники оновлень у папках", isFc: true, desc: "Цифри біля папок і крапки біля файлів показують, що колеги оновили в Drive або що оновилося з сайту flightclub.com.ua." },
+          ],
+        });
+      } else if (activeTab === "markdown") {
+        addSection(body, {
+          title: "Базовий синтаксис Markdown у нотатках FlightClub",
+          badge: "Obsidian",
+          intro: "У проєкті FlightClub усі інструкції, протоколи, картки майна та плани ведуться в чистому Markdown. Ось конструкції, які використовуються щодня:",
+          code: "# Заголовок 1 рівня\n## Підзаголовок (розділ)\n\n**Жирний текст** та *курсив* та `код / параметр`\n\n- [ ] Невиконане завдання (чекліст)\n- [x] Виконане завдання\n\n[[Назва іншої нотатки]]   — внутрішнє посилання\n![[photo.png]]             — вбудувати фото або PDF\n#дрон #інструкція          — теги для фільтрації\n\n> [!IMPORTANT] Важливо\n> Блок акценту (Callout): підтримує NOTE, TIP, WARNING, IMPORTANT",
+        });
+        addSection(body, {
+          title: "Швидкі згадки @ (Люди, Майно, Події, Сторінки, Drive)",
+          isFc: true,
+          intro: "Плагін FlightClub розширює звичайний Markdown інтерактивними згадками об’єктів клубу. Вони працюють і в Obsidian, і після публікації на сайті.",
+          items: [
+            { label: "Як вставити згадку", isFc: true, desc: "Перейдіть на вкладку «Співпраця» → «Швидкі згадки @», оберіть категорію (Люди, Майно, Події, Сторінки, Drive), знайдіть потрібний запис і натисніть на нього — посилання вставиться в активну нотатку." },
+            { label: "Кнопка «Відкрити» / «Drive ↗»", isFc: true, desc: "Дозволяє миттєво перейти до профілю людини, картки майна на сайті або файлу в Google Drive." },
+          ],
+        });
+        addSection(body, {
+          title: "Таблиці, YouTube-вбудовування та Canvas-дошки",
+          isFc: true,
+          intro: "Окрім тексту, у нашому Vault активно використовуються медіа та схеми:",
+          items: [
+            { label: "YouTube-плеєр прямо в нотатці", isFc: true, desc: "Плагін FlightClub автоматично перетворює посилання на YouTube у зручний вбудований плеєр під час перегляду нотатки." },
+            { label: "Obsidian Canvas (.canvas)", isFc: true, desc: "Візуальні дошки зі схемами та картками теж підтримують двосторонню синхронізацію через FlightClub." },
+            { label: "Таблиці Markdown", desc: "У Live Preview просто натисніть правою кнопкою миші → Insert → Table, щоб не малювати таблицю вручну." },
+          ],
+        });
+      } else if (activeTab === "plugin") {
+        addSection(body, {
+          title: "Верхня панель плагіна FlightClub",
+          isFc: true,
+          items: [
+            { label: "Версія та кнопка «Перевірити»", isFc: true, desc: "Показує вашу поточну версію плагіна. Натисніть «Перевірити», щоб оновитися до найсвіжішої версії в один клік." },
+            { label: "Іконка туторіала (праворуч від «Перевірити»)", isFc: true, desc: "Завжди відкриває цей посібник. Після першого перегляду перестає блимати." },
+            { label: "Блок акаунта (Змінити / Налаштування)", isFc: true, desc: "Показує ваш поточний акаунт, роль (наприклад, ADMAX · Київ) та статус підключення до сервера клубу." },
+          ],
+        });
+        addSection(body, {
+          title: "Вкладка 1: «Синхронізація» (Google Drive Primary)",
+          isFc: true,
+          intro: "Google Drive — головне спільне сховище команди. Плагін автоматично підтягує зміни колег і відправляє ваші правки.",
+          items: [
+            { label: "Лічильник на вкладці", isFc: true, desc: "Червона цифра показує кількість локальних або віддалених змін, які чекають на синхронізацію." },
+            { label: "Конфлікти редагування", isFc: true, desc: "Якщо дві людини змінили один рядок офлайн, плагін відкриє безпечне вікно порівняння — нічого не перезапишеться мовчки." },
+          ],
+        });
+        addSection(body, {
+          title: "Вкладка 2: «Співпраця» (Live Collab, Згадки, Оновлення)",
+          isFc: true,
+          items: [
+            { label: "Live-редагування", isFc: true, desc: "Вмикає спільне редагування активної нотатки в реальному часі (видно курсори колег, як у Google Docs)." },
+            { label: "Швидкі згадки @", isFc: true, desc: "Миттєвий пошук по людях, майну, подіях, сторінках /m/ та файлах Drive." },
+            { label: "Стрічка «Оновлення»", isFc: true, desc: "Показує останні правки з Сайту та Drive. Кнопка «✓» позначає файл прочитаним, а «Прочитано все» очищає лічильники." },
+          ],
+        });
+        addSection(body, {
+          title: "Вкладка 3: «Публікація & Клуб»",
+          isFc: true,
+          items: [
+            { label: "Публікація на flightclub.com.ua/m/", isFc: true, desc: "Відкрийте потрібну нотатку — тут з’явиться кнопка публікації на сайт із налаштуванням доступу." },
+            { label: "Інструменти Клубу", isFc: true, desc: "Швидкий доступ до веб-Vault, спільного вольта на сайті, синхронізації профілів курсантів та налаштувань акаунта." },
+            { label: "Сторінки бази знань /m/ та Граф знань", isFc: true, desc: "Розкривні списки для швидкої навігації по опублікованих сторінках і зв’язках між нотатками." },
+          ],
+        });
+      } else if (activeTab === "team-plugins") {
+        const teamList = Array.isArray(this.teamPluginsCatalog?.plugins) ? this.teamPluginsCatalog.plugins : [];
+        const installedIds = new Set(Object.keys(this.app?.plugins?.manifests || {}).map((id) => id.toLowerCase()));
+        const enabledIds = new Set(Array.from(this.app?.plugins?.enabledPlugins || []).map((id) => String(id).toLowerCase()));
+
+        addSection(body, {
+          title: "Як працює синхронізація «Плагінів команди»",
+          isFc: true,
+          intro: "Щоб усі учасники FlightClub бачили однакові таблиці, схеми й інтерфейси в нотатках, адміністратори ADMAX ведуть спільний список плагінів. Вам не потрібно шукати їх вручну — наш плагін встановлює та вмикає їх із Community Plugins автоматично.",
+          action: teamList.length > 0
+            ? { label: `Відкрити інсталятор плагінів команди (${teamList.length})`, cta: true, onClick: () => void this.openTeamPluginsInstallerModal() }
+            : (this.accountIsAdmax ? { label: "Налаштувати список плагінів команди", cta: true, onClick: () => void this.openAdmaxTeamPluginsModal() } : null),
+        });
+
+        if (teamList.length > 0) {
+          addSection(body, {
+            title: `Активний список плагінів команди (${teamList.length})`,
+            isFc: true,
+            items: teamList.map((tp) => {
+              const idKey = String(tp.id || "").toLowerCase();
+              const status = !installedIds.has(idKey)
+                ? "Не встановлено"
+                : enabledIds.size && !enabledIds.has(idKey)
+                  ? "Вимкнено"
+                  : "Активний";
+              return {
+                key: status,
+                label: tp.name || tp.id,
+                isFc: true,
+                desc: tp.description || tp.note || `ID плагіна: ${tp.id}`,
+              };
+            }),
+          });
+        }
+
+        addSection(body, {
+          title: "Що роблять ключові плагіни екосистеми Obsidian у FlightClub",
+          badge: "Довідник",
+          intro: "Нижче — коротке пояснення найпоширеніших плагінів, які команда підключає через «Плагіни команди»:",
+          items: [
+            { label: "Dataview", desc: "Перетворює ваш Vault на базу даних: автоматично будує живі таблиці й списки з властивостей (Properties) нотаток (наприклад, список усього майна в ремонті)." },
+            { label: "Excalidraw", desc: "Вбудована дошка для малювання схем, діаграм, маршрутів польотів та начерків прямо всередині Obsidian." },
+            { label: "Kanban", desc: "Перетворює звичайну Markdown-нотатку на Trello-подібну дошку з колонками та картками завдань." },
+            { label: "Tasks", desc: "Збирає всі чеклісти `- [ ]` з різних нотаток в один список задач із дедлайнами та пріоритетами." },
+            { label: "Templater", desc: "Дозволяє створювати нові нотатки за готовими шаблонами клубу (картка події, протокол, звіт) з автозаповненням дати та полів." },
+            { label: "Editing Toolbar", desc: "Додає звичну панель форматування (жирний, заголовки, списки, кольори), як у Word / Google Docs — зручно для новачків." },
+          ],
+        });
+      }
+    };
+
+    for (const t of TABS) {
+      const btn = nav.createEl("button", {
+        cls: "fc-tut-tab",
+        text: t.label,
+        attr: { type: "button", role: "tab", "aria-selected": String(t.id === activeTab) },
+      });
+      btn.addEventListener("click", () => {
+        activeTab = t.id;
+        renderTab();
+      });
+      tabButtons.set(t.id, btn);
+    }
+
+    renderTab();
+
+    const footer = root.createDiv({ cls: "fc-tut-footer" });
+    footer.createSpan({ cls: "fc-tut-footer-hint", text: "Порада: цей посібник завжди доступний через іконку книги праворуч від «Перевірити» або Ctrl+P → «туторіал»." });
+    const closeBtn = footer.createEl("button", { cls: "fc-deck-btn mod-cta fc-tut-close-btn", text: "Зрозуміло", attr: { type: "button" } });
+    closeBtn.addEventListener("click", () => modal.close());
+
+    modal.open();
   }
 
   // ==========================================================================
@@ -17962,6 +18242,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
         unreviewedUpdates: Object.fromEntries(this.unreviewedUpdates ?? []),
         unreviewedUpdatesUserId: this.vaultConfig?.pairedUserId || null,
         pendingPageCreates: Object.fromEntries(this.pendingPageCreates ?? []),
+        tutorialSeen: Boolean(this.tutorialSeen),
         vaultConfig: { ...this.vaultConfig, deviceToken: this.useSecretStorage ? null : this.vaultConfig.deviceToken },
       }),
     );
