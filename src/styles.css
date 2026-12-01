@@ -5242,33 +5242,162 @@ body .fc-hero-tutorial-btn.fc-hero-tutorial-btn.is-unseen:hover {
   height: 14px;
 }
 
-/* Tutorial Modal */
-.modal.fc-tutorial-modal {
-  width: min(760px, 94vw);
-  max-width: 94vw;
-  max-height: 88vh;
-  display: flex;
-  flex-direction: column;
+/* Live DOM Spotlight Overlay */
+.fc-tut-spotlight {
+  position: fixed;
+  z-index: 9998;
+  pointer-events: none;
+  border-radius: 6px;
+  opacity: 0;
+  transform: scale(0.992);
+  transition:
+    top 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    left 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    width 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    height 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 160ms ease,
+    transform 160ms ease,
+    border-color 160ms ease,
+    box-shadow 160ms ease;
 }
 
-.fc-tutorial-root {
+.fc-tut-spotlight.is-visible {
+  opacity: 1;
+  transform: scale(1);
+}
+
+.fc-tut-spotlight.is-obsidian {
+  border: 2px solid rgba(244, 246, 249, 0.9);
+  background: rgba(244, 246, 249, 0.04);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.55), 0 0 24px rgba(244, 246, 249, 0.2);
+}
+
+.fc-tut-spotlight.is-fc {
+  border: 2px solid #ED2939;
+  background: rgba(237, 41, 57, 0.07);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.55), 0 0 28px rgba(237, 41, 57, 0.36);
+}
+
+.fc-tut-spotlight-label {
+  position: absolute;
+  top: 6px;
+  left: 8px;
+  padding: 2px 8px;
+  border-radius: 3px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.fc-tut-spotlight.is-obsidian .fc-tut-spotlight-label {
+  background: #F4F6F9;
+  color: #06070A;
+}
+
+.fc-tut-spotlight.is-fc .fc-tut-spotlight-label {
+  background: #ED2939;
+  color: #ffffff;
+}
+
+/* Non-blocking Floating Interactive Guide */
+.fc-tut-floating {
+  position: fixed;
+  top: 44px;
+  left: 24px;
+  z-index: 9999;
+  width: min(540px, calc(100vw - 32px));
+  max-height: calc(100vh - 68px);
   display: flex;
   flex-direction: column;
-  gap: 12px;
-  min-width: 0;
+  gap: 10px;
+  padding: 14px 16px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-top: 2px solid #ED2939;
+  background: rgba(11, 13, 18, 0.96);
+  backdrop-filter: blur(14px);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+  color: #F4F6F9;
   font-size: 13px;
-  line-height: 1.5;
-  color: var(--fc-text);
+  line-height: 1.48;
+  box-sizing: border-box;
+}
+
+.fc-tut-floating * {
+  box-sizing: border-box;
+}
+
+.fc-tut-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  cursor: grab;
+  user-select: none;
+  padding-bottom: 8px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.fc-tut-header:active {
+  cursor: grabbing;
+}
+
+.fc-tut-header-title-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.fc-tut-header-kicker {
+  font-family: var(--fc-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: #ED2939;
+}
+
+.fc-tut-header-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  color: #F4F6F9;
+}
+
+body .fc-tut-icon-close.fc-tut-icon-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: transparent;
+  color: #A1A8B3;
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+  box-shadow: none;
+}
+
+body .fc-tut-icon-close.fc-tut-icon-close:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: #F4F6F9;
 }
 
 .fc-tut-legend {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px 16px;
-  padding: 8px 0 10px;
-  border-bottom: 1px solid var(--fc-line);
-  font-size: 11.5px;
-  color: var(--fc-muted);
+  align-items: center;
+  gap: 6px 14px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  font-size: 11px;
+  color: #A1A8B3;
 }
 
 .fc-tut-legend-item {
@@ -5278,8 +5407,14 @@ body .fc-hero-tutorial-btn.fc-hero-tutorial-btn.is-unseen:hover {
 }
 
 .fc-tut-legend-item.is-fc {
-  color: var(--fc-text);
-  font-weight: 500;
+  color: #F4F6F9;
+  font-weight: 600;
+}
+
+.fc-tut-legend-tip {
+  flex: 1 1 100%;
+  font-size: 11px;
+  color: #6B7280;
 }
 
 .fc-tut-dot {
@@ -5290,18 +5425,18 @@ body .fc-hero-tutorial-btn.fc-hero-tutorial-btn.is-unseen:hover {
 }
 
 .fc-tut-dot.is-obsidian {
-  background: var(--fc-muted);
+  background: #F4F6F9;
 }
 
 .fc-tut-dot.is-fc {
-  background: var(--fc-accent);
+  background: #ED2939;
 }
 
 .fc-tut-tabs {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 4px;
-  border-bottom: 1px solid var(--fc-line);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
   padding-bottom: 6px;
 }
 
@@ -5309,13 +5444,13 @@ body .fc-tut-tab.fc-tut-tab {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-height: 34px;
-  padding: 6px 8px;
+  min-height: 32px;
+  padding: 5px 6px;
   border: 0;
-  border-radius: var(--fc-r-sm);
+  border-radius: 4px;
   background: transparent;
-  color: var(--fc-muted);
-  font-size: 12px;
+  color: #A1A8B3;
+  font-size: 11.5px;
   font-weight: 600;
   text-align: center;
   line-height: 1.2;
@@ -5326,23 +5461,24 @@ body .fc-tut-tab.fc-tut-tab {
 }
 
 body .fc-tut-tab.fc-tut-tab:hover {
-  background: var(--fc-bg-hover);
-  color: var(--fc-text);
+  background: rgba(255, 255, 255, 0.05);
+  color: #F4F6F9;
 }
 
 body .fc-tut-tab.fc-tut-tab.is-active {
-  background: var(--fc-bg-surface);
-  color: var(--fc-text);
+  background: rgba(255, 255, 255, 0.07);
+  color: #F4F6F9;
   font-weight: 700;
-  box-shadow: inset 0 -2px 0 var(--fc-accent);
+  box-shadow: inset 0 -2px 0 #ED2939;
 }
 
 .fc-tut-body {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 12px;
   overflow-y: auto;
-  max-height: 54vh;
+  flex: 1 1 auto;
+  min-height: 0;
   padding-right: 4px;
 }
 
@@ -5350,19 +5486,19 @@ body .fc-tut-tab.fc-tut-tab.is-active {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 4px 0 14px 12px;
-  border-bottom: 1px solid var(--fc-line);
-  border-left: 2px solid var(--fc-line-strong);
+  padding: 4px 0 12px 10px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  border-left: 2px solid rgba(255, 255, 255, 0.16);
 }
 
 .fc-tut-section:last-child {
   border-bottom: 0;
-  padding-bottom: 4px;
+  padding-bottom: 2px;
 }
 
 .fc-tut-section.is-fc-highlight {
-  border-left: 2px solid var(--fc-accent);
-  background: linear-gradient(90deg, rgba(237, 41, 57, 0.06) 0%, transparent 65%);
+  border-left: 2px solid #ED2939;
+  background: linear-gradient(90deg, rgba(237, 41, 57, 0.07) 0%, transparent 70%);
   padding-top: 8px;
   padding-right: 8px;
 }
@@ -5377,33 +5513,33 @@ body .fc-tut-tab.fc-tut-tab.is-active {
 
 .fc-tut-section-title {
   margin: 0;
-  font-size: 13.5px;
+  font-size: 13px;
   font-weight: 700;
-  color: var(--fc-text);
+  color: #F4F6F9;
 }
 
 .fc-tut-badge {
   display: inline-flex;
   align-items: center;
   padding: 2px 7px;
-  border-radius: var(--fc-r-sm);
-  border: 1px solid var(--fc-line);
-  background: var(--fc-bg-surface);
-  color: var(--fc-muted);
-  font-size: 10.5px;
+  border-radius: 3px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.04);
+  color: #A1A8B3;
+  font-size: 10px;
   font-weight: 600;
 }
 
 .fc-tut-badge.is-fc {
   border-color: rgba(237, 41, 57, 0.45);
-  background: rgba(237, 41, 57, 0.12);
-  color: var(--fc-accent);
+  background: rgba(237, 41, 57, 0.14);
+  color: #FF5C6A;
 }
 
 .fc-tut-intro {
   margin: 0;
-  font-size: 12.5px;
-  color: var(--fc-muted);
+  font-size: 12px;
+  color: #A1A8B3;
 }
 
 .fc-tut-list {
@@ -5412,72 +5548,151 @@ body .fc-tut-tab.fc-tut-tab.is-active {
   padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
 }
 
 .fc-tut-list-item {
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  padding: 4px 0 4px 8px;
-  border-left: 1px solid var(--fc-line-soft);
+  gap: 3px;
+  padding: 7px 9px;
+  border-radius: 4px;
+  border-left: 2px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.02);
+  transition: background-color 140ms ease, border-color 140ms ease, transform 140ms ease;
+}
+
+.fc-tut-list-item.is-hoverable {
+  cursor: pointer;
+}
+
+.fc-tut-list-item.is-hoverable:hover {
+  background: rgba(255, 255, 255, 0.06);
+  border-left-color: #F4F6F9;
+  transform: translateX(2px);
 }
 
 .fc-tut-list-item.is-fc-item {
-  border-left: 2px solid var(--fc-accent);
+  border-left: 2px solid rgba(237, 41, 57, 0.65);
+}
+
+.fc-tut-list-item.is-fc-item.is-hoverable:hover {
+  background: rgba(237, 41, 57, 0.1);
+  border-left-color: #ED2939;
 }
 
 .fc-tut-item-head {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   flex-wrap: wrap;
   gap: 6px;
 }
 
-.fc-tut-kbd {
-  font-family: var(--fc-mono);
+.fc-tut-item-left {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.fc-tut-item-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+}
+
+body .fc-tut-action-pill.fc-tut-action-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 24px;
+  padding: 2px 8px;
+  border-radius: 3px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.05);
+  color: #F4F6F9;
   font-size: 11px;
   font-weight: 600;
+  cursor: pointer;
+  box-shadow: none;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+body .fc-tut-action-pill.fc-tut-action-pill:hover {
+  background: rgba(255, 255, 255, 0.12);
+  border-color: rgba(255, 255, 255, 0.3);
+}
+
+body .fc-tut-action-pill.fc-tut-action-pill.is-fc {
+  border-color: rgba(237, 41, 57, 0.5);
+  background: rgba(237, 41, 57, 0.16);
+  color: #FF8A94;
+}
+
+body .fc-tut-action-pill.fc-tut-action-pill.is-fc:hover {
+  background: #ED2939;
+  border-color: #ED2939;
+  color: #ffffff;
+}
+
+.fc-tut-kbd {
+  font-family: var(--fc-mono);
+  font-size: 10.5px;
+  font-weight: 600;
   padding: 1px 6px;
-  border-radius: var(--fc-r-sm);
-  border: 1px solid var(--fc-line-strong);
-  background: var(--fc-bg-surface);
-  color: var(--fc-text);
+  border-radius: 3px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(255, 255, 255, 0.06);
+  color: #F4F6F9;
 }
 
 .fc-tut-item-label {
   font-size: 12.5px;
   font-weight: 600;
-  color: var(--fc-text);
+  color: #F4F6F9;
 }
 
 .fc-tut-mini-tag {
-  font-size: 10px;
+  font-size: 9.5px;
   font-weight: 700;
   padding: 1px 5px;
-  border-radius: var(--fc-r-sm);
-  background: rgba(237, 41, 57, 0.14);
-  color: var(--fc-accent);
+  border-radius: 3px;
+  background: rgba(237, 41, 57, 0.18);
+  color: #FF6B77;
 }
 
 .fc-tut-item-desc {
   margin: 0;
-  font-size: 12px;
-  color: var(--fc-muted);
+  font-size: 11.8px;
+  color: #A1A8B3;
+}
+
+.fc-tut-code-wrap {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
 
 .fc-tut-code {
-  margin: 2px 0 0;
+  margin: 0;
   padding: 10px 12px;
-  border-radius: var(--fc-r-sm);
-  border: 1px solid var(--fc-line);
-  background: var(--fc-bg-surface);
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: #06070A;
   font-family: var(--fc-mono);
-  font-size: 11.5px;
+  font-size: 11px;
   line-height: 1.5;
   overflow-x: auto;
   white-space: pre;
-  color: var(--fc-text);
+  color: #E5E7EB;
+}
+
+.fc-tut-copy-btn {
+  align-self: flex-end;
 }
 
 .fc-tut-footer {
@@ -5486,28 +5701,32 @@ body .fc-tut-tab.fc-tut-tab.is-active {
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 10px;
-  padding-top: 10px;
-  border-top: 1px solid var(--fc-line);
+  padding-top: 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
 }
 
 .fc-tut-footer-hint {
-  flex: 1 1 220px;
-  font-size: 11.5px;
-  color: var(--fc-muted);
+  flex: 1 1 200px;
+  font-size: 11px;
+  color: #6B7280;
 }
 
 body .fc-deck-btn.fc-tut-close-btn {
   width: auto;
-  min-width: 110px;
-  padding: 6px 16px;
+  min-width: 96px;
+  padding: 6px 14px;
 }
 
 @media (max-width: 600px) {
+  .fc-tut-floating {
+    top: 12px;
+    left: 8px;
+    width: calc(100vw - 16px);
+    max-height: calc(100vh - 24px);
+    padding: 12px;
+  }
   .fc-tut-tabs {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  .fc-tut-body {
-    max-height: 58vh;
   }
   body .fc-deck-btn.fc-tut-close-btn {
     width: 100%;
