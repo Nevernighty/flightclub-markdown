@@ -9,7 +9,7 @@ const { MarkdownView, Menu, Modal, Notice, Platform, Plugin, TFile, TFolder, req
 /*__FC_PLUGIN_UPDATE__*/
 /*__FC_MARKDOWN_MEDIA__*/
 /*__FC_MARKDOWN_DIFF__*/
-const PLUGIN_VERSION = "1.15.6";
+const PLUGIN_VERSION = "1.15.7";
 const SHARED_FOLDER = "FlightClub Shared/";
 const SYNC_ARCHIVE_PREFIX = "FlightClub Sync Archive";
 const SYNC_ARCHIVE_PATH_RE = /^(?:(?:інше|other)\/)?(?:00\s+)?FlightClub Sync Archive(?:\/|$)/iu;
@@ -3902,6 +3902,10 @@ module.exports = class FlightClubMarkdown extends Plugin {
 
   onunload() {
     this.alive = false;
+    if (this._dockRafId && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(this._dockRafId);
+      this._dockRafId = null;
+    }
     this.teardownFileExplorerObserver();
     this.teardownNativeGraphOverlays();
     this.updateDialog?.close();
@@ -4587,13 +4591,28 @@ module.exports = class FlightClubMarkdown extends Plugin {
     if (this.syncReviewClose && (!this.accountVerified || this.syncActivityUserId !== this.vaultConfig.pairedUserId)) {
       this.syncReviewClose();
     }
-    this.mobileHubRefresh?.(liveOnly);
-    try {
-      const leaves = this.app.workspace?.getLeavesOfType?.(DOCK_VIEW_TYPE) || [];
-      for (const leaf of leaves) {
-        if (!liveOnly || ["collab", "live"].includes(leaf.view?.activeTab)) leaf.view?.render?.();
-      }
-    } catch {}
+    const flush = (live) => {
+      this.mobileHubRefresh?.(live);
+      try {
+        const leaves = this.app.workspace?.getLeavesOfType?.(DOCK_VIEW_TYPE) || [];
+        for (const leaf of leaves) {
+          if (!live || ["collab", "live"].includes(leaf.view?.activeTab)) leaf.view?.render?.();
+        }
+      } catch {}
+    };
+    if (liveOnly && typeof requestAnimationFrame === "function") {
+      if (this._dockRafId) return;
+      this._dockRafId = requestAnimationFrame(() => {
+        this._dockRafId = null;
+        if (this.alive) flush(true);
+      });
+      return;
+    }
+    if (this._dockRafId && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(this._dockRafId);
+      this._dockRafId = null;
+    }
+    flush(liveOnly);
   }
 
   authHeaders(overrideToken) {
@@ -11996,7 +12015,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
         }
         const caption = button.createSpan({ cls: "fc-mention-caption" });
         const titleLine = caption.createDiv({ cls: "fc-mention-title-line" });
-        titleLine.createEl("strong", { text: item.label });
+        titleLine.createEl("strong", { text: item.label, attr: { title: item.label } });
         if (item.kind === "item" && item.status) {
           const st = normalizeEquipmentStatus(item.status);
           if (st) {
@@ -12020,7 +12039,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
             });
           }
         }
-        caption.createEl("small", { text: item.subtitle || LABEL[item.kind] });
+        const subText = item.subtitle || LABEL[item.kind];
+        caption.createEl("small", { text: subText, attr: { title: subText } });
         button.addEventListener("click", () => {
           if (this.insertEntityTokenIntoActiveEditor(item, editor, file)) onInsert?.();
         });
@@ -12045,7 +12065,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       lastQuery = key;
       const request = ++generation;
       const cached = !force ? this._mentionCache.get(key) : null;
-      if (cached && (Date.now() - cached.at) < 15_000) {
+      if (cached && (Date.now() - cached.at) < 45_000) {
         results.classList.remove("is-loading");
         progress.classList.remove("is-active");
         results.setAttribute("aria-busy", "false");
@@ -12095,7 +12115,13 @@ module.exports = class FlightClubMarkdown extends Plugin {
       generation++;
       lastQuery = null;
       if (timer) clearTimeout(timer);
-      timer = setTimeout(() => void search(), 300);
+      const instantKey = state.kind + "\n" + state.query.trim();
+      const cachedHit = this._mentionCache.get(instantKey);
+      if (cachedHit && (Date.now() - cachedHit.at) < 45_000) {
+        void search();
+        return;
+      }
+      timer = setTimeout(() => void search(), 160);
     });
     form.addEventListener("submit", (event) => { event.preventDefault(); void search(); });
     void search();
@@ -14753,6 +14779,9 @@ module.exports = class FlightClubMarkdown extends Plugin {
       });
       codeInput.value = state.codeDraft || "";
       codeInput.disabled = Boolean(state.busy);
+      if (!state.busy && typeof codeInput.focus === "function") {
+        setTimeout(() => { if (codeInput.isConnected && !codeInput.disabled) codeInput.focus(); }, 0);
+      }
       codeInput.addEventListener("input", () => {
         const clean = codeInput.value.replace(/\D+/g, "").slice(0, 6);
         if (codeInput.value !== clean) codeInput.value = clean;
@@ -14774,6 +14803,9 @@ module.exports = class FlightClubMarkdown extends Plugin {
       verifyBtn.disabled = Boolean(state.busy);
 
       const altRow = box.createDiv({ cls: "fc-direct-auth-alt" });
+      const resendBtn = altRow.createEl("button", { text: "Надіслати ще раз", cls: "fc-direct-auth-link", attr: { type: "button", "data-fc-direct-resend": "" } });
+      resendBtn.disabled = Boolean(state.busy);
+      resendBtn.addEventListener("click", () => void this.requestDirectAuthCode(state.identifier, state.channel || "auto"));
       const channels = Array.isArray(state.availableChannels) ? state.availableChannels : [];
       for (const ch of channels) {
         if (ch === state.channel) continue;
@@ -14853,7 +14885,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
         });
       }
       fcAppendButton(loginGrid, {
-        text: "Вставити код",
+        text: "Токен fco_",
         icon: "key",
         cls: "fc-deck-btn",
         onClick: () => this.promptManualTokenPaste(),
@@ -15473,6 +15505,14 @@ module.exports = class FlightClubMarkdown extends Plugin {
       this.pendingPair?.state || "",
       Boolean(this.pendingPair?.checking),
       this.pairMessage || "",
+      Boolean(this.directAuthOpen),
+      this.directAuth?.step || "",
+      this.directAuth?.requestId || "",
+      Boolean(this.directAuth?.busy),
+      this.directAuth?.error || "",
+      Boolean(this.directAuth?.needsUpdate),
+      this.directAuth?.channel || "",
+      this.directAuth?.destinationHint || "",
       liveMode.state,
       liveMode.label,
       file?.path || "",
@@ -15701,6 +15741,14 @@ module.exports = class FlightClubMarkdown extends Plugin {
 
     if (!host || host.bodyKey !== bodyKey) {
       const tabSwitched = host && host.lastTab !== null && host.lastTab !== activeTab;
+      let preservedMentionCard = null;
+      if (host && !tabSwitched && activeTab === "collab" && host.mentionCard && host.mentionCardFile === (file?.path || "")) {
+        preservedMentionCard = host.mentionCard;
+        preservedMentionCard.remove?.();
+      } else if (host) {
+        host.mentionCard = null;
+        host.mentionCardFile = null;
+      }
       if (host) {
         bodySlot.empty?.();
         host.bodyKey = bodyKey;
@@ -16514,10 +16562,18 @@ module.exports = class FlightClubMarkdown extends Plugin {
           if (liveHeroCollapsed) toggleLiveBtn.hidden = true;
         }
 
-        // 3) Quick @ Mentions Search Card
-        const mentionCard = bodySlot.createDiv({ cls: "fc-deck-card" });
-        mentionCard.createEl("h4", { cls: "fc-deck-title", text: "Швидкі згадки @" });
-        this.renderMentionSearch(mentionCard, { file, state: opts.mentionState });
+        // 3) Quick @ Mentions Search Card (preserved across live presence ticks to keep input focus & scroll)
+        if (preservedMentionCard) {
+          bodySlot.append(preservedMentionCard);
+        } else {
+          const mentionCard = bodySlot.createDiv({ cls: "fc-deck-card" });
+          mentionCard.createEl("h4", { cls: "fc-deck-title", text: "Швидкі згадки @" });
+          this.renderMentionSearch(mentionCard, { file, state: opts.mentionState });
+          if (host) {
+            host.mentionCard = mentionCard;
+            host.mentionCardFile = file?.path || "";
+          }
+        }
 
         // 4) Unreviewed Updates + Inline Legend Drawer
         const renderInlineLegendBar = (parentEl) => {
@@ -17124,17 +17180,27 @@ module.exports = class FlightClubMarkdown extends Plugin {
 
   promptManualTokenPaste() {
     this.dialogForm({
-      title: "Підключення за кодом",
-      description: "Скопіюйте код у розділі підключення Obsidian на сайті FlightClub.",
-      field: { label: "Код FlightClub", value: "", max: "80", secret: true },
+      title: "Підключення за токеном fco_",
+      description: "Скопіюйте довгий токен пристрою (починається з fco_…) у розділі підключення Obsidian на сайті FlightClub. 6-значний код із Telegram/WhatsApp вводьте у формі «Вхід без браузера».",
+      field: { label: "Токен пристрою (fco_…)", value: "", max: "80", secret: true },
       button: "Підключити",
       submit: async (value) => {
         if (this.pairSaving) throw new Error("Зачекайте завершення збереження підключення.");
-        const verified = await this.verifyDeviceTokenOnServer(value);
-        if (!verified.ok) throw new Error("Код недійсний або ваш акаунт не має прав редагування.");
+        const trimmed = String(value || "").trim();
+        const digitsOnly = trimmed.replace(/[\s-]+/g, "");
+        if (/^\d{6}$/.test(digitsOnly)) {
+          if (this.directAuth?.step === "code") {
+            await this.verifyDirectAuthCode(digitsOnly);
+            if (this.directAuth?.error) throw new Error(this.directAuth.error);
+            return;
+          }
+          throw new Error("Це 6-значний код входу. Введіть його у формі «Вхід без браузера» (після «Надіслати код»), а сюди вставляється лише довгий токен fco_… із сайту.");
+        }
+        const verified = await this.verifyDeviceTokenOnServer(trimmed);
+        if (!verified.ok) throw new Error(verified.error || "Токен недійсний або ваш акаунт не має прав доступу до Obsidian Vault.");
         this.pendingPair = null;
         if (this.pairTimer) clearTimeout(this.pairTimer);
-        await this.acceptDevice(value, verified.viewer);
+        await this.acceptDevice(trimmed, verified.viewer);
       },
     });
   }
