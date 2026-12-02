@@ -9,10 +9,95 @@ const { MarkdownView, Menu, Modal, Notice, Platform, Plugin, TFile, TFolder, req
 /*__FC_PLUGIN_UPDATE__*/
 /*__FC_MARKDOWN_MEDIA__*/
 /*__FC_MARKDOWN_DIFF__*/
-const PLUGIN_VERSION = "1.15.5";
+const PLUGIN_VERSION = "1.15.6";
 const SHARED_FOLDER = "FlightClub Shared/";
 const SYNC_ARCHIVE_PREFIX = "FlightClub Sync Archive";
+const SYNC_ARCHIVE_PATH_RE = /^(?:(?:інше|other)\/)?(?:00\s+)?FlightClub Sync Archive(?:\/|$)/iu;
+const PLATFORM_FOLDER_PATH_RE = /^(?:(?:інше|other)\/)?(?:00\s+)?FlightClub Platform(?:\/|$)/iu;
+const TEMPLATE_OR_ARCHIVE_RE = /(?:^|\/)(?:\.trash|(?:(?:інше|other)\/)?(?:Templates?|Шаблони))(?:\/|$)|(?:^|\/)(?:template|шаблон)[\s_-]/iu;
 const DEFAULT_HUB_CITIES = ["Київ", "Житомир", "Луцьк", "Львів"];
+
+const FC_SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+function fcSha256JsBytes(bytes) {
+  const src = bytes instanceof Uint8Array
+    ? bytes
+    : ArrayBuffer.isView(bytes)
+      ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+      : new Uint8Array(bytes || 0);
+  const bitLen = src.length * 8;
+  const padLen = ((src.length + 9 + 63) >> 6) << 6;
+  const buf = new Uint8Array(padLen);
+  buf.set(src);
+  buf[src.length] = 0x80;
+  const view = new DataView(buf.buffer);
+  view.setUint32(padLen - 8, Math.floor(bitLen / 0x100000000), false);
+  view.setUint32(padLen - 4, bitLen >>> 0, false);
+  let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+  let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+  const w = new Uint32Array(64);
+  for (let off = 0; off < padLen; off += 64) {
+    for (let i = 0; i < 16; i++) w[i] = view.getUint32(off + i * 4, false);
+    for (let i = 16; i < 64; i++) {
+      const a = w[i - 15], b = w[i - 2];
+      const s0 = ((a >>> 7) | (a << 25)) ^ ((a >>> 18) | (a << 14)) ^ (a >>> 3);
+      const s1 = ((b >>> 17) | (b << 15)) ^ ((b >>> 19) | (b << 13)) ^ (b >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+    let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+    for (let i = 0; i < 64; i++) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (h + S1 + ch + FC_SHA256_K[i] + w[i]) >>> 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) >>> 0;
+      h = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+    }
+    h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+  }
+  return [h0, h1, h2, h3, h4, h5, h6, h7].map(v => v.toString(16).padStart(8, "0")).join("");
+}
+
+async function fcSha256Hex(input) {
+  const bytes = typeof input === "string"
+    ? new TextEncoder().encode(input)
+    : input instanceof Uint8Array
+      ? input
+      : ArrayBuffer.isView(input)
+        ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength)
+        : new Uint8Array(input || 0);
+  try {
+    if (typeof crypto !== "undefined" && crypto?.subtle?.digest) {
+      const digest = await crypto.subtle.digest("SHA-256", bytes);
+      return Array.from(new Uint8Array(digest), (value) => value.toString(16).padStart(2, "0")).join("");
+    }
+  } catch {
+    // Fallback to RFC 6234 pure-JS SHA-256 on mobile WebViews where crypto.subtle is unavailable
+  }
+  return fcSha256JsBytes(bytes);
+}
+
+function fcRandomBytes(length) {
+  const bytes = new Uint8Array(length);
+  try {
+    if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+      crypto.getRandomValues(bytes);
+      return bytes;
+    }
+  } catch {}
+  for (let i = 0; i < length; i++) bytes[i] = Math.floor(Math.random() * 256);
+  return bytes;
+}
 
 function fcRandomUuid() {
   try {
@@ -20,16 +105,7 @@ function fcRandomUuid() {
       return crypto.randomUUID();
     }
   } catch {}
-  const bytes = new Uint8Array(16);
-  try {
-    if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
-      crypto.getRandomValues(bytes);
-    } else {
-      for (let i = 0; i < 16; i++) bytes[i] = Math.floor(Math.random() * 256);
-    }
-  } catch {
-    for (let i = 0; i < 16; i++) bytes[i] = Math.floor(Math.random() * 256);
-  }
+  const bytes = fcRandomBytes(16);
   bytes[6] = (bytes[6] & 0x0f) | 0x40;
   bytes[8] = (bytes[8] & 0x3f) | 0x80;
   const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
@@ -51,16 +127,17 @@ function driveOpenUrlForPath(fileId, filePath = "") {
 }
 
 function isSyncArchivePath(filePath) {
-  return typeof filePath === "string" && (
-    filePath === SYNC_ARCHIVE_PREFIX ||
-    filePath.startsWith(SYNC_ARCHIVE_PREFIX + "/")
-  );
+  return typeof filePath === "string" && SYNC_ARCHIVE_PATH_RE.test(filePath);
+}
+
+function isPlatformFolderPath(filePath) {
+  return typeof filePath === "string" && PLATFORM_FOLDER_PATH_RE.test(filePath);
 }
 
 function isTemplateOrArchivePath(filePath) {
   if (!filePath || typeof filePath !== "string") return true;
   if (isSyncArchivePath(filePath)) return true;
-  return /(?:^|\/)(?:\.trash|Templates|other\/Templates)(?:\/|$)/i.test(filePath);
+  return TEMPLATE_OR_ARCHIVE_RE.test(filePath);
 }
 
 const EQUIPMENT_STATUS_META = {
@@ -295,17 +372,11 @@ function personLookupKeys(name) {
 }
 
 function isPlatformItemPath(path) {
-  return typeof path === "string" && (
-    path.startsWith("FlightClub Platform/Майно/") ||
-    path.startsWith("FlightClub Platform/Приховані/Майно/")
-  ) && /\.md$/i.test(path);
+  return typeof path === "string" && /^(?:(?:інше|other)\/)?(?:00\s+)?FlightClub Platform\/(?:Приховані\/)?Майно\//iu.test(path) && /\.md$/i.test(path);
 }
 
 function isPlatformPersonPath(path) {
-  return typeof path === "string" && (
-    path.startsWith("FlightClub Platform/Люди/") ||
-    path.startsWith("FlightClub Platform/Приховані/Люди/")
-  ) && /\.md$/i.test(path);
+  return typeof path === "string" && /^(?:(?:інше|other)\/)?(?:00\s+)?FlightClub Platform\/(?:Приховані\/)?Люди\//iu.test(path) && /\.md$/i.test(path);
 }
 
 function badgeToneForKind(kind) {
@@ -2728,8 +2799,7 @@ function mergeMarkdownText(base, local, remote) {
 }
 
 async function contentHash(text) {
-  const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
-  return Array.from(new Uint8Array(bytes), (value) => value.toString(16).padStart(2, "0")).join("");
+  return fcSha256Hex(String(text ?? ""));
 }
 
 function parseDriveInput(raw) {
@@ -2972,9 +3042,14 @@ function readVaultConfig(raw) {
     pairedHub: typeof v.pairedHub === "string" ? v.pairedHub.slice(0, 40) : null,
     pairedCanEdit: v.pairedCanEdit === true,
     pairedCanSync: v.pairedCanSync === true,
+    pairedVolunteerScoped: v.pairedVolunteerScoped === true,
     importPhotos: v.importPhotos !== false,
     importPages: v.importPages !== false,
     driveAutoSync: v.driveAutoSync !== false,
+    quietSyncNotices: v.quietSyncNotices === true,
+    collapsedSections: v.collapsedSections && typeof v.collapsedSections === "object" && !Array.isArray(v.collapsedSections)
+      ? Object.fromEntries(Object.entries(v.collapsedSections).filter(([k, val]) => typeof k === "string" && k.length <= 40 && typeof val === "boolean"))
+      : {},
     refreshPausedByUser: v.refreshPausedByUser === true,
     refreshOnStartup: v.refreshPausedByUser === true ? false : (v.refreshPausedByUser === false ? v.refreshOnStartup !== false : true),
     livePausedByUser: v.livePausedByUser === true,
@@ -4034,9 +4109,16 @@ module.exports = class FlightClubMarkdown extends Plugin {
       if (!vault || typeof vault.getConfig !== "function" || typeof vault.setConfig !== "function") return false;
       const current = vault.getConfig("userIgnoreFilters");
       const list = Array.isArray(current) ? current.filter(v => typeof v === "string") : [];
-      const hasArchive = list.some(pattern => pattern === "FlightClub Sync Archive/" || pattern === "^FlightClub Sync Archive/" || pattern === "FlightClub Sync Archive");
-      if (hasArchive) return false;
-      vault.setConfig("userIgnoreFilters", [...list, "FlightClub Sync Archive/"]);
+      const toAdd = [];
+      if (!list.some(p => p === "FlightClub Sync Archive/" || p === "^FlightClub Sync Archive/" || p === "FlightClub Sync Archive")) {
+        toAdd.push("FlightClub Sync Archive/");
+      }
+      if ((vault.getAbstractFileByPath?.("інше") || vault.getAbstractFileByPath?.("інше/00 FlightClub Sync Archive")) &&
+          !list.some(p => p.includes("00 FlightClub Sync Archive"))) {
+        toAdd.push("інше/00 FlightClub Sync Archive/");
+      }
+      if (!toAdd.length) return false;
+      vault.setConfig("userIgnoreFilters", [...list, ...toAdd]);
       return true;
     } catch {
       return false;
@@ -6595,6 +6677,17 @@ module.exports = class FlightClubMarkdown extends Plugin {
     if (!session.busy) this.queueLiveCheck(session, session.isCanvas ? 180 : 450);
   }
 
+  resolveSyncArchiveRoot() {
+    try {
+      if (this.app?.vault?.getAbstractFileByPath?.("FlightClub Sync Archive")) return "FlightClub Sync Archive";
+      if (this.app?.vault?.getAbstractFileByPath?.("інше/00 FlightClub Sync Archive") ||
+          this.app?.vault?.getAbstractFileByPath?.("інше")) {
+        return "інше/00 FlightClub Sync Archive";
+      }
+    } catch {}
+    return "FlightClub Sync Archive";
+  }
+
   async resolveLiveConflict(choice = "compare") {
     const session = this.liveSession, remote = session?.conflict;
     if (!remote || !this.liveSessionAuthorized(session)) return;
@@ -6622,7 +6715,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
         : String(local.raw ?? "").replace(/\r\n?/g, "\n"))
       : String(local.body ?? "");
     const remoteText = String(remote.content ?? "").replace(/\r\n?/g, "\n");
-    const remoteLabel = isDrive ? "Версія з Google Drive" : "Версія з хмари (сайт)";
+    const remoteLabel = isDrive ? "Google Drive" : "Версія з хмари (сайт)";
     const canvasDiff = isCanvas && typeof FC_DRIVE_SYNC.summarizeCanvasDiff === "function"
       ? FC_DRIVE_SYNC.summarizeCanvasDiff(localComparableInitial, remoteText, session.base)
       : null;
@@ -6643,14 +6736,22 @@ module.exports = class FlightClubMarkdown extends Plugin {
       wrap.createEl("p", {
         cls: "fc-conflict-lead",
         text: isCanvas
-          ? `Дошку «${session.file?.basename || "Canvas"}» змінили одночасно у вас і в хмарі. Оберіть потрібний варіант — зайві файли не створюються.`
-          : `Документ «${session.file?.basename || "Нотатка"}» змінили одночасно у вас і в хмарі. Нижче підсвічено різницю між версіями.`,
+          ? `Дошку «${session.file?.basename || "Canvas"}» змінили одночасно у вас і в хмарі. Оберіть дію зверху:`
+          : `Документ «${session.file?.basename || "Нотатка"}» змінили одночасно у вас і в хмарі. Оберіть дію зверху або перевірте різницю нижче:`,
       });
+
+      // Place action buttons & status at the TOP so users never have to scroll past long diffs.
+      const actions = wrap.createDiv({ cls: "fc-conflict-actions fc-conflict-actions-top" });
+      const backupLabel = wrap.createEl("label", { cls: "fc-conflict-backup-opt" });
+      const backupCheckbox = backupLabel.createEl("input", { attr: { type: "checkbox", "data-fc-conflict-backup": "" } });
+      backupCheckbox.checked = false;
+      backupLabel.createSpan({ text: `Зберегти архівну копію попередньої версії у ${this.resolveSyncArchiveRoot()}` });
+      const status = wrap.createEl("p", { cls: "fc-sync-status", attr: { role: "status" } });
 
       if (isCanvas && canvasDiff) {
         const summary = wrap.createDiv({ cls: "fc-conflict-summary", attr: { "data-fc-canvas-diff-summary": "" } });
         const pills = summary.createDiv({ cls: "fc-conflict-pills" });
-        pills.createSpan({ cls: "fc-deck-badge", text: `У вас: ${canvasDiff.localCount} карток` });
+        pills.createSpan({ cls: "fc-deck-badge", text: `Локальна версія: ${canvasDiff.localCount} карток` });
         pills.createSpan({ cls: "fc-deck-badge", text: `${remoteLabel}: ${canvasDiff.remoteCount} карток` });
         if (canvasDiff.localOnly.length) pills.createSpan({ cls: "fc-deck-badge fc-deck-badge-ok", text: `+${canvasDiff.localOnly.length} лише у вас` });
         if (canvasDiff.remoteOnly.length) pills.createSpan({ cls: "fc-deck-badge fc-deck-badge-ok", text: `+${canvasDiff.remoteOnly.length} лише в хмарі` });
@@ -6683,8 +6784,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
         const rawDetails = wrap.createEl("details", { cls: "fc-conflict-raw-details", attr: { "data-fc-conflict-raw": "" } });
         rawDetails.createEl("summary", { text: "Показати повний вміст обох версій" });
         const panels = rawDetails.createDiv({ cls: "fc-sync-review-previews" });
-        for (const [label, body] of [["Моя версія", localComparableInitial], [remoteLabel, remoteText]]) {
-          const panel = panels.createDiv({ cls: "fc-sync-review-preview" });
+        for (const [label, body, sideCls] of [["Локальна версія", localComparableInitial, "is-local"], [remoteLabel, remoteText, "is-remote"]]) {
+          const panel = panels.createDiv({ cls: `fc-sync-review-preview ${sideCls}` });
           panel.createEl("h4", { text: label });
           panel.createEl("pre").createEl("code", { text: body.slice(0, MAX_NOTE) });
         }
@@ -6695,8 +6796,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
         const summary = wrap.createDiv({ cls: "fc-conflict-summary" });
         const pills = summary.createDiv({ cls: "fc-conflict-pills" });
         if (diff && !diff.identical) {
-          if (diff.addedLines > 0) pills.createSpan({ text: `+${diff.addedLines} рядків у вас`, cls: "fc-history-pill is-add" });
-          if (diff.removedLines > 0) pills.createSpan({ text: `${diff.removedLines} рядків у хмарі`, cls: "fc-history-pill is-del" });
+          if (diff.addedLines > 0) pills.createSpan({ text: `+${diff.addedLines} рядків (Локальна)`, cls: "fc-history-pill is-add" });
+          if (diff.removedLines > 0) pills.createSpan({ text: `${diff.removedLines} рядків (Drive)`, cls: "fc-history-pill is-del" });
           if (smartMerged) pills.createSpan({ text: "Можна об’єднати автоматично", cls: "fc-deck-badge fc-deck-badge-ok" });
           const box = summary.createDiv({ cls: "fc-diff-box fc-sync-diff-box" });
           const doc = box.ownerDocument;
@@ -6758,26 +6859,29 @@ module.exports = class FlightClubMarkdown extends Plugin {
         const rawDetails = wrap.createEl("details", { cls: "fc-conflict-raw-details", attr: { "data-fc-conflict-raw": "" } });
         rawDetails.createEl("summary", { text: "Показати повний текст обох версій" });
         const panels = rawDetails.createDiv({ cls: "fc-sync-review-previews" });
-        for (const [label, body] of [["Моя версія", localComparableInitial], [remoteLabel, remoteText]]) {
-          const panel = panels.createDiv({ cls: "fc-sync-review-preview" });
+        for (const [label, body, sideCls] of [["Локальна версія", localComparableInitial, "is-local"], [remoteLabel, remoteText, "is-remote"]]) {
+          const panel = panels.createDiv({ cls: `fc-sync-review-preview ${sideCls}` });
           panel.createEl("h4", { text: label });
           panel.createEl("pre").createEl("code", { text: body.slice(0, MAX_NOTE) });
         }
       }
 
-      const backupLabel = wrap.createEl("label", { cls: "fc-conflict-backup-opt" });
-      const backupCheckbox = backupLabel.createEl("input", { attr: { type: "checkbox", "data-fc-conflict-backup": "" } });
-      backupCheckbox.checked = false;
-      backupLabel.createSpan({ text: "Зберегти архівну копію попередньої версії у FlightClub Sync Archive" });
-
-      const status = wrap.createEl("p", { cls: "fc-sync-status", attr: { role: "status" } });
-      const actions = wrap.createDiv({ cls: "fc-conflict-actions" });
       const actionButtons = [];
       const setBusy = (busy) => { for (const b of actionButtons) b.disabled = busy; };
 
       const applyResolution = async (chosenMode) => {
-        if (!stillValid() || session.busy) {
-          status.setText("Серверна версія перевіряється або вже змінилася. Оновіть дані.");
+        if (session.busy) {
+          // Wait briefly if a background Live Edit poll is finishing so the button never feels dead/unclickable.
+          for (let wait = 0; wait < 15 && session.busy; wait++) {
+            await new Promise((r) => setTimeout(r, 100));
+          }
+        }
+        if (!stillValid()) {
+          status.setText("Серверна версія вже змінилася. Закрийте й відкрийте порівняння ще раз.");
+          return;
+        }
+        if (session.busy) {
+          status.setText("Сервер ще завершує запит. Спробуйте натиснути ще раз через секунду.");
           return;
         }
         setBusy(true);
@@ -6792,7 +6896,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
 
           const maybeArchivePrevious = async () => {
             if (!backupCheckbox.checked) return null;
-            const folder = "FlightClub Sync Archive/live-conflicts";
+            const folder = `${this.resolveSyncArchiveRoot()}/live-conflicts`;
             const parts = folder.split("/");
             for (let i = 1; i <= parts.length; i++) {
               const p = parts.slice(0, i).join("/");
@@ -6832,18 +6936,22 @@ module.exports = class FlightClubMarkdown extends Plugin {
                 };
               } else {
                 const change = diffToChange(remoteText, smartMerged);
-                if (!change || smartMerged.length > MAX_NOTE) throw new Error("Об’єднаний текст перевищує ліміт Live Edit.");
-                session.batch = { opId: fcRandomUuid(), baseRev: session.liveRev, revision: session.revision, content: smartMerged, change };
+                if (change && smartMerged.length <= MAX_NOTE) {
+                  session.batch = { opId: fcRandomUuid(), baseRev: session.liveRev, revision: session.revision, content: smartMerged, change };
+                } else if (smartMerged !== remoteText) {
+                  throw new Error("Об’єднаний текст перевищує ліміт Live Edit.");
+                }
               }
             } else {
               if (!await this.applyNoteContent(session.file, freshLocal, smartMerged, stillOpen)) {
                 throw new Error("Не вдалося застосувати об’єднану версію нотатки. Повторіть спробу.");
               }
               const change = diffToChange(remoteText, smartMerged);
-              if (!change || smartMerged.length > MAX_NOTE) throw new Error("Об’єднаний текст перевищує ліміт Live Edit.");
+              if (change && smartMerged.length <= MAX_NOTE) {
+                session.batch = { opId: fcRandomUuid(), revision: remote.updated_at, content: smartMerged, change };
+              }
               session.base = remoteText;
               session.revision = remote.updated_at;
-              session.batch = { opId: fcRandomUuid(), revision: remote.updated_at, content: smartMerged, change };
             }
             session.conflict = null;
             session.pendingCanvasPage = null;
@@ -6862,7 +6970,9 @@ module.exports = class FlightClubMarkdown extends Plugin {
               session.liveRev = remote.rev ?? session.liveRev;
               session.revision = remote.version ?? session.revision;
               session.sha256 = freshHash;
-              if (isCanvas) {
+              if (freshNorm === remoteText) {
+                await this.rememberDriveLiveBaseline(session.file, { fileId: session.fileId, version: session.revision, sha256: session.sha256 }, remoteText);
+              } else if (isCanvas) {
                 if (freshNorm.length > MAX_NOTE) throw new Error("Розмір Canvas перевищує ліміт Live Edit.");
                 session.batch = {
                   opId: fcRandomUuid(),
@@ -6875,13 +6985,29 @@ module.exports = class FlightClubMarkdown extends Plugin {
                 };
               } else {
                 const change = diffToChange(remoteText, freshNorm);
-                if (!change || freshNorm.length > MAX_NOTE) throw new Error("Цей текст не можна відправити через Live Edit.");
-                session.batch = { opId: fcRandomUuid(), baseRev: session.liveRev, revision: session.revision, content: freshNorm, change };
+                if (change && freshNorm.length <= MAX_NOTE) {
+                  session.batch = { opId: fcRandomUuid(), baseRev: session.liveRev, revision: session.revision, content: freshNorm, change };
+                } else {
+                  // Direct Drive save fallback if diff exceeds Live Edit range
+                  const prevBase = this.driveFiles?.get(session.file.path);
+                  if (prevBase && typeof this.driveClient?.pushSingleFile === "function") {
+                    await this.driveClient.pushSingleFile({
+                      file: session.file,
+                      baseline: { ...prevBase, version: session.revision, sha256: session.sha256, remoteSha256: session.sha256 },
+                      editorContent: freshNorm,
+                      markInternalPath: p => this.markInternalSyncWrite(p),
+                    });
+                  } else {
+                    throw new Error("Цей текст не можна відправити через Live Edit.");
+                  }
+                }
               }
             } else {
-              const change = diffToChange(remoteText, freshNorm);
-              if (!change || freshNorm.length > MAX_NOTE) throw new Error("Цей текст не можна відправити через Live Edit.");
-              session.batch = { opId: fcRandomUuid(), revision: remote.updated_at, content: freshNorm, change };
+              if (freshNorm !== remoteText) {
+                const change = diffToChange(remoteText, freshNorm);
+                if (!change || freshNorm.length > MAX_NOTE) throw new Error("Цей текст не можна відправити через Live Edit.");
+                session.batch = { opId: fcRandomUuid(), revision: remote.updated_at, content: freshNorm, change };
+              }
               session.base = remoteText;
               session.revision = remote.updated_at;
             }
@@ -6929,20 +7055,11 @@ module.exports = class FlightClubMarkdown extends Plugin {
       const localBtn = fcAppendButton(actions, {
         text: "Зберегти мою версію",
         icon: "push",
-        cls: (!hasMerge && defaultMode === "local" ? "mod-cta " : "") + "fc-deck-btn",
+        cls: (!hasMerge && defaultMode === "local" ? "mod-cta " : "") + "fc-deck-btn fc-btn-local-keep",
         attr: { "data-fc-conflict-local": "" },
         onClick: () => void applyResolution("local"),
       });
       actionButtons.push(localBtn);
-
-      const remoteBtn = fcAppendButton(actions, {
-        text: "Прийняти версію з хмари",
-        icon: "pull",
-        cls: (!hasMerge && defaultMode === "remote" ? "mod-cta " : "") + "fc-deck-btn",
-        attr: { "data-fc-conflict-remote": "", title: remoteLabel },
-        onClick: () => void applyResolution("remote"),
-      });
-      actionButtons.push(remoteBtn);
 
       if (hasMerge) {
         const mergeBtn = fcAppendButton(actions, {
@@ -6955,7 +7072,16 @@ module.exports = class FlightClubMarkdown extends Plugin {
         actionButtons.push(mergeBtn);
       }
 
-      const focusTarget = hasMerge ? actionButtons.at(-1) : (defaultMode === "remote" ? remoteBtn : localBtn);
+      const remoteBtn = fcAppendButton(actions, {
+        text: isDrive ? "Прийняти версію з хмари (Drive)" : "Прийняти версію з хмари",
+        icon: "pull",
+        cls: (!hasMerge && defaultMode === "remote" ? "mod-cta " : "") + "fc-deck-btn fc-btn-remote-keep",
+        attr: { "data-fc-conflict-remote": "", title: remoteLabel },
+        onClick: () => void applyResolution("remote"),
+      });
+      actionButtons.push(remoteBtn);
+
+      const focusTarget = defaultMode === "local" ? localBtn : defaultMode === "remote" ? remoteBtn : (hasMerge ? actionButtons[1] : localBtn);
       focusTarget?.focus?.();
     };
 
@@ -8207,11 +8333,10 @@ module.exports = class FlightClubMarkdown extends Plugin {
     this.pairStarting = true;
     this.pairMessage = null;
     try {
-      const bytes = crypto.getRandomValues(new Uint8Array(24));
+      const bytes = fcRandomBytes(24);
       const token = "fco_" + Array.from(bytes, (value) => value.toString(16).padStart(2, "0")).join("");
       const id = fcRandomUuid();
-      const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
-      const challenge = Array.from(new Uint8Array(digest), (value) => value.toString(16).padStart(2, "0")).join("");
+      const challenge = await fcSha256Hex(token);
       if (!this.alive) return;
       const target = new URL(SITE + "/m/obsidian-sync");
       target.searchParams.set("obsidian", id);
@@ -8253,14 +8378,13 @@ module.exports = class FlightClubMarkdown extends Plugin {
       this.refreshDockViews();
       return;
     }
-    this.directAuth = { ...(this.directAuth || {}), step: this.directAuth?.step || "input", identifier, busy: true, error: null };
+    this.directAuth = { ...(this.directAuth || {}), step: this.directAuth?.step || "input", identifier, busy: true, error: null, needsUpdate: false };
     this.refreshDockViews();
     try {
-      const bytes = crypto.getRandomValues(new Uint8Array(24));
+      const bytes = fcRandomBytes(24);
       const token = "fco_" + Array.from(bytes, (value) => value.toString(16).padStart(2, "0")).join("");
       const requestId = fcRandomUuid();
-      const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
-      const challenge = Array.from(new Uint8Array(digest), (value) => value.toString(16).padStart(2, "0")).join("");
+      const challenge = await fcSha256Hex(token);
       const response = await this.siteRequest({
         url: SITE + "/m/obsidian-sync?obsidian=direct-auth-v1",
         method: "POST",
@@ -8277,6 +8401,17 @@ module.exports = class FlightClubMarkdown extends Plugin {
       });
       if (!this.alive) return;
       const data = response.json || {};
+      if (response.status === 426 || data.code === "PLUGIN_UPDATE_REQUIRED") {
+        this.directAuth = {
+          step: "input",
+          identifier,
+          busy: false,
+          needsUpdate: true,
+          error: data.error || "Потрібне оновлення плагіна FlightClub перед входом.",
+        };
+        this.refreshDockViews();
+        return;
+      }
       if (response.status !== 200 || data.ok !== true) {
         this.directAuth = {
           step: "input",
@@ -8300,16 +8435,23 @@ module.exports = class FlightClubMarkdown extends Plugin {
         codeDraft: "",
         busy: false,
         error: null,
+        needsUpdate: false,
       };
       new Notice(`Код надіслано: ${this.directAuth.destinationHint}`);
       this.refreshDockViews();
-    } catch {
+    } catch (err) {
       if (!this.alive) return;
+      const isUpdate = err?.code === "PLUGIN_UPDATE_REQUIRED" || /PLUGIN_UPDATE_REQUIRED|оновлення плагіна/i.test(String(err?.message || ""));
       this.directAuth = {
         step: "input",
         identifier,
         busy: false,
-        error: "Не вдалося з’єднатися із сервером FlightClub. Перевірте інтернет.",
+        needsUpdate: isUpdate,
+        error: isUpdate
+          ? "Потрібне оновлення плагіна FlightClub. Натисніть «Оновити плагін» нижче."
+          : (err instanceof Error && err.message && err.message.length <= 200 && !/https?:\/\//i.test(err.message))
+            ? err.message
+            : "Не вдалося з’єднатися із сервером FlightClub. Перевірте інтернет або спробуйте вхід через браузер.",
       };
       this.refreshDockViews();
     }
@@ -8514,8 +8656,14 @@ module.exports = class FlightClubMarkdown extends Plugin {
       else delete this.vaultConfig.pairedCanSyncWrite;
       if ("canReadDrive" in viewer) this.vaultConfig.pairedReadDrive = viewer.canReadDrive === true;
       else delete this.vaultConfig.pairedReadDrive;
-      if ("canReadPlatform" in viewer) this.vaultConfig.pairedReadPlatform = viewer.canReadPlatform === true;
-      else delete this.vaultConfig.pairedReadPlatform;
+      this.vaultConfig.pairedVolunteerScoped = viewer.isVolunteerScoped === true;
+      if (this.vaultConfig.pairedVolunteerScoped) {
+        this.vaultConfig.pairedReadPlatform = false;
+      } else if ("canReadPlatform" in viewer) {
+        this.vaultConfig.pairedReadPlatform = viewer.canReadPlatform === true;
+      } else {
+        delete this.vaultConfig.pairedReadPlatform;
+      }
       this.accountVerified = true;
       this.accountRestricted = false;
       this.accountIsAdmax = viewer.isAdmax === true;
@@ -8585,8 +8733,14 @@ module.exports = class FlightClubMarkdown extends Plugin {
       else delete this.vaultConfig.pairedCanSyncWrite;
       if ("canReadDrive" in account.viewer) this.vaultConfig.pairedReadDrive = account.viewer.canReadDrive === true;
       else delete this.vaultConfig.pairedReadDrive;
-      if ("canReadPlatform" in account.viewer) this.vaultConfig.pairedReadPlatform = account.viewer.canReadPlatform === true;
-      else delete this.vaultConfig.pairedReadPlatform;
+      this.vaultConfig.pairedVolunteerScoped = account.viewer.isVolunteerScoped === true;
+      if (this.vaultConfig.pairedVolunteerScoped) {
+        this.vaultConfig.pairedReadPlatform = false;
+      } else if ("canReadPlatform" in account.viewer) {
+        this.vaultConfig.pairedReadPlatform = account.viewer.canReadPlatform === true;
+      } else {
+        delete this.vaultConfig.pairedReadPlatform;
+      }
       if (this.vaultConfig.pairedCanEdit) this.attachLiveSessionToActiveNote(this.app?.workspace?.getActiveFile?.());
       else if (this.liveSession) this.stopLiveSession();
       void this.fetchWorkspaceActivity?.(true);
@@ -8744,8 +8898,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
   isPathInDriveRoot(filePath) {
     if (!filePath || typeof filePath !== "string") return false;
     const cfgDir = String(this.app?.vault?.configDir || ".obsidian").replace(/\/+$/, "");
-    if (filePath.startsWith("FlightClub Sync Archive/") || filePath === "FlightClub Sync Archive" ||
-        filePath.startsWith("FlightClub Platform/") || filePath === "FlightClub Platform" ||
+    if (isSyncArchivePath(filePath) ||
+        isPlatformFolderPath(filePath) ||
         filePath.startsWith("FlightClub Shared/") || filePath === "FlightClub Shared" ||
         (cfgDir && (filePath.startsWith(cfgDir + "/") || filePath === cfgDir)) ||
         filePath.startsWith(".obsidian/") || filePath === ".obsidian" ||
@@ -9693,6 +9847,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
             editorName: entry.editorName || null,
             status: entry.status,
             reason: entry.reason || null,
+            remoteVersion: entry.remoteVersion ?? null,
           });
           if (entry.status !== "moved_local" && entry.status !== "archived_delete") {
             const baseAction = entry.reason === "remote_new" ? "Новий документ у Drive" : "Оновлено документ у Drive";
@@ -9837,9 +9992,11 @@ module.exports = class FlightClubMarkdown extends Plugin {
         !automatic && result.skipped ? `${result.skipped} пропущено` : null,
       ].filter(Boolean);
       update(`Drive: ${parts.join(" · ")}${result.partial ? " · список частковий" : ""}.`);
-      const platformAllowed = typeof this.vaultConfig.pairedReadPlatform === "boolean"
-        ? this.vaultConfig.pairedReadPlatform
-        : (result.canEdit && this.vaultConfig.pairedCanEdit);
+      const platformAllowed = this.vaultConfig.pairedVolunteerScoped
+        ? false
+        : typeof this.vaultConfig.pairedReadPlatform === "boolean"
+          ? this.vaultConfig.pairedReadPlatform
+          : (result.canEdit && this.vaultConfig.pairedCanEdit);
       if (includePlatform && platformAllowed) {
         const driveStatus = this.driveDownloadStatus;
         try {
@@ -9877,16 +10034,28 @@ module.exports = class FlightClubMarkdown extends Plugin {
           update(this.syncResultNote);
         }
       }
-      if (automatic && remoteUpdates.length > 0 && typeof Notice === "function") {
-        const first = remoteUpdates[0];
-        const shortName = String(first.path || "").split("/").pop() || first.path;
-        if (remoteUpdates.length === 1) {
+      if (automatic && remoteUpdates.length > 0 && !this.vaultConfig.quietSyncNotices && typeof Notice === "function") {
+        this._notifiedRemoteVersions ??= new Map();
+        const freshUpdates = remoteUpdates.filter(item => {
+          const verKey = String(item.remoteVersion || item.status || "");
+          if (verKey && this._notifiedRemoteVersions.get(item.path) === verKey) return false;
+          if (verKey) this._notifiedRemoteVersions.set(item.path, verKey);
+          return true;
+        });
+        if (this._notifiedRemoteVersions.size > 400) {
+          this._notifiedRemoteVersions = new Map([...this._notifiedRemoteVersions.entries()].slice(-200));
+        }
+        if (freshUpdates.length === 1) {
+          const first = freshUpdates[0];
+          const shortName = String(first.path || "").split("/").pop() || first.path;
           new Notice(`Оновлено з FlightClub Drive: ${shortName}${first.editorName ? ` (${first.editorName})` : ""}`);
-        } else {
-          const second = remoteUpdates[1];
+        } else if (freshUpdates.length > 1) {
+          const first = freshUpdates[0];
+          const second = freshUpdates[1];
+          const shortName = String(first.path || "").split("/").pop() || first.path;
           const secondName = String(second.path || "").split("/").pop() || second.path;
-          const more = remoteUpdates.length > 2 ? ` +${remoteUpdates.length - 2}` : "";
-          new Notice(`Оновлено ${remoteUpdates.length} нотаток із FlightClub Drive: ${shortName}, ${secondName}${more}`);
+          const more = freshUpdates.length > 2 ? ` +${freshUpdates.length - 2}` : "";
+          new Notice(`Оновлено ${freshUpdates.length} нотаток із FlightClub Drive: ${shortName}, ${secondName}${more}`);
         }
       }
       const platSynced = (platformResult?.saved || 0);
@@ -10087,6 +10256,92 @@ module.exports = class FlightClubMarkdown extends Plugin {
         tabButtons.set(value, tabBtn);
       }
 
+      const batchBar = root.createDiv({ cls: "fc-sync-review-batchbar", attr: { "data-fc-review-batchbar": "" } });
+      const selectAllLbl = batchBar.createEl("label", { cls: "fc-sync-review-selectall" });
+      const selectAllCb = selectAllLbl.createEl("input", { attr: { type: "checkbox", "data-fc-review-select-all": "" } });
+      const selectAllText = selectAllLbl.createSpan({ text: "Обрати всі (0)" });
+      const batchActionsWrap = batchBar.createDiv({ cls: "fc-sync-review-batch-actions" });
+      const batchUploadBtn = batchActionsWrap.createEl("button", {
+        text: "Завантажити локальну версію (0)",
+        cls: "fc-btn-local-keep",
+        attr: { type: "button", "data-fc-batch-upload": "" },
+      });
+      const batchDownloadBtn = batchActionsWrap.createEl("button", {
+        text: "Завантажити з Google Drive (0)",
+        cls: "fc-btn-remote-keep",
+        attr: { type: "button", "data-fc-batch-download": "" },
+      });
+      batchUploadBtn.disabled = true;
+      batchDownloadBtn.disabled = true;
+      const selectedEntries = new Set();
+
+      const updateBatchBar = () => {
+        const selectable = visible.filter(e => !["ambiguous_path", "path_collision", "duplicate_binding", "unsupported"].includes(e.reason));
+        const checkedCount = selectable.filter(e => selectedEntries.has(e)).length;
+        selectAllCb.checked = selectable.length > 0 && checkedCount === selectable.length;
+        selectAllCb.indeterminate = checkedCount > 0 && checkedCount < selectable.length;
+        selectAllText.setText(checkedCount > 0 ? `Обрано: ${checkedCount} із ${selectable.length}` : `Обрати всі (${selectable.length})`);
+        batchUploadBtn.setText(`Завантажити локальну версію (${checkedCount})`);
+        batchDownloadBtn.setText(`Завантажити з Google Drive (${checkedCount})`);
+        const canWrite = Boolean(this.vaultConfig?.pairedCanEdit || this.accountIsAdmax);
+        batchUploadBtn.disabled = busy || checkedCount === 0 || !canWrite || Boolean(this.driveDownloading || this.publishingDrive);
+        batchDownloadBtn.disabled = busy || checkedCount === 0 || Boolean(this.driveDownloading || this.publishingDrive);
+      };
+
+      const runBatchDirection = async (direction) => {
+        const targets = visible.filter(e => selectedEntries.has(e) && !["ambiguous_path", "path_collision", "duplicate_binding", "unsupported"].includes(e.reason));
+        if (!targets.length || !current() || busy) return;
+        busy = true;
+        this.reviewSyncBusy = true;
+        select.disabled = search.disabled = more.disabled = refresh.disabled = true;
+        updateBatchBar();
+        let okCount = 0, failCount = 0;
+        try {
+          for (let i = 0; i < targets.length; i++) {
+            if (!current()) break;
+            const entry = targets[i];
+            summary.setText(`Застосовуємо (${i + 1}/${targets.length}): ${entry.path.split("/").at(-1)}…`);
+            try {
+              const snap = await this.driveClient.inspect(entry, path => this.driveFiles.get(path));
+              if (!current()) break;
+              if (direction === "upload" && !snap.canUpload) { failCount++; continue; }
+              await this.driveClient.resolveReview(snap.id, direction);
+              if (!sameAccount()) break;
+              entry.resolved = true;
+              entry.status = "saved";
+              entry.reason = null;
+              selectedEntries.delete(entry);
+              okCount++;
+            } catch {
+              failCount++;
+            }
+          }
+          if (sameAccount()) await this.persist().catch(() => {});
+          this.queuePublishCheck();
+          new Notice(failCount > 0
+            ? `Застосовано: ${okCount} · Пропущено/помилки: ${failCount}`
+            : `Застосовано до ${okCount} файлів.`);
+        } finally {
+          busy = false;
+          this.reviewSyncBusy = false;
+          select.disabled = search.disabled = more.disabled = refresh.disabled = false;
+          if (open) { draw(); updateBatchBar(); }
+        }
+      };
+
+      selectAllCb.addEventListener("change", () => {
+        if (busy) return;
+        const selectable = visible.filter(e => !["ambiguous_path", "path_collision", "duplicate_binding", "unsupported"].includes(e.reason));
+        if (selectAllCb.checked) {
+          for (const e of selectable) selectedEntries.add(e);
+        } else {
+          for (const e of selectable) selectedEntries.delete(e);
+        }
+        draw();
+      });
+      batchUploadBtn.addEventListener("click", () => void runBatchDirection("upload"));
+      batchDownloadBtn.addEventListener("click", () => void runBatchDirection("download"));
+
       const layout=root.createDiv({cls:"fc-sync-review-layout"});
       const list=layout.createEl("ul",{cls:"fc-sync-review-list",attr:{"aria-label":"Файли синхронізації"}});
       const detail=layout.createDiv({cls:"fc-sync-review-detail"});
@@ -10274,6 +10529,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
           });
           restoreDelBtn.disabled = Boolean(this.driveDownloading || this.publishingDrive);
           restoreDelBtn.addEventListener("click", () => {
+            this.pendingDriveDeletes = [];
+            this.syncActivity = (this.syncActivity || []).filter(e => e?.reason !== "bulk_trash_confirm");
             modal.close();
             void this.startVaultDownload(undefined, { pushLocal: false, showResults: true });
           });
@@ -10323,31 +10580,11 @@ module.exports = class FlightClubMarkdown extends Plugin {
           if (component !== this) { component.load(); previewComponent=component; }
           status.setText(snapshot.remote === snapshot.local
             ? "✓ Локальний файл і версія на Google Drive повністю збігаються."
-            : "Порівняння версій (До / Після). Червоне — прибрано, зелене — додано у вашому Vault.");
+            : "Оберіть дію зверху. Зелене — локальна версія, помаранчеве — версія Google Drive.");
 
-          if (snapshot.local !== null && snapshot.remote !== null) {
-            const diffSec = detail.createDiv({ cls: "fc-sync-diff-section" });
-            renderUnifiedDiff(diffSec, "Google Drive / сайт (До)", "Ваш Obsidian Vault (Після)", snapshot.remote, snapshot.local);
-          }
-          const previews=detail.createDiv({cls:"fc-sync-review-previews"});
-          for (const [label,text,bytes,missing] of [["💻 У цьому Vault (Після)",snapshot.local,snapshot.localBytes,snapshot.hasLocal === false],["☁️ На Google Drive / сайті (До)",snapshot.remote,snapshot.remoteBytes,false]]) {
-            const panel=previews.createDiv({cls:"fc-sync-review-preview"});
-            panel.createEl("h4",{text:label});
-            if (missing) { panel.createEl("p",{text:"Файлу ще немає в цьому Vault."}); continue; }
-            panel.createEl("small",{text:new Intl.NumberFormat("uk-UA").format(bytes)+" байт"});
-            if (text === null) { panel.createEl("p",{text:"Вкладення. Для перегляду можна зберегти серверну копію."}); continue; }
-            const source=panel.createEl("details");
-            source.createEl("summary",{text:snapshot.kind === "canvas" ? "Дані Canvas" : "Текст Markdown"});
-            source.createEl("pre").createEl("code",{text:text.slice(0,120_000)});
-            if (text.length > 120_000) panel.createEl("p",{text:"Попередній перегляд скорочено. Синхронізація використовує весь файл."});
-            if (snapshot.kind !== "canvas" && obsidian.MarkdownRenderer?.render) {
-              const rendered=panel.createDiv({cls:"markdown-rendered"});
-              await obsidian.MarkdownRenderer.render(this.app,text.slice(0,120_000),rendered,entry.path,component);
-              if (!current() || generation !== epoch) { rendered.empty(); return; }
-            } else source.open=true;
-          }
+          // Place action buttons & confirmation at the TOP of the detail pane before long diffs/previews!
           if (snapshot.uploadError) detail.createEl("p",{text:snapshot.uploadError,cls:"fc-sync-review-note"});
-          const actions=detail.createDiv({cls:"fc-sync-review-actions"});
+          const actions=detail.createDiv({cls:"fc-sync-review-actions fc-sync-review-actions-top"});
           const confirmation=detail.createDiv({cls:"fc-sync-review-confirm"});
           const fileIsLive=()=>this.liveSession?.file?.path === entry.path && this.liveSessionAuthorized(this.liveSession);
           const recommendedDirection = (entry.status === "conflict" || entry.status === "archived_conflict")
@@ -10355,10 +10592,39 @@ module.exports = class FlightClubMarkdown extends Plugin {
             : entry.status === "dirty"
               ? "upload"
               : null;
-          const addAction=(direction,label,explanation,enabled)=>{
+          const canAutoMerge = Boolean(
+            snapshot.hasLocal !== false &&
+            typeof snapshot.local === "string" &&
+            typeof snapshot.remote === "string" &&
+            snapshot.local !== snapshot.remote &&
+            entry.channel !== "platform"
+          );
+          const computeSmartMerge = () => {
+            if (!canAutoMerge) return null;
+            if (snapshot.kind === "canvas" && typeof FC_DRIVE_SYNC?.mergeCanvasBestEffort === "function") {
+              return FC_DRIVE_SYNC.mergeCanvasBestEffort(snapshot.remote, snapshot.local, snapshot.remote, { prefer: "local" });
+            }
+            const localNorm = String(snapshot.local).replace(/\r\n?/g, "\n");
+            const remoteNorm = String(snapshot.remote).replace(/\r\n?/g, "\n");
+            // Safe non-destructive combine: keep local frontmatter + combine unique sections/lines cleanly
+            const diff = FC_MARKDOWN_DIFF.diffMarkdownLines(remoteNorm, localNorm, { context: 100000 });
+            if (diff && Array.isArray(diff.blocks)) {
+              const mergedLines = [];
+              for (const b of diff.blocks) {
+                if (b.type === "collapsed" && Array.isArray(b.lines)) {
+                  for (const l of b.lines) mergedLines.push(l.text ?? "");
+                } else {
+                  mergedLines.push(b.text ?? "");
+                }
+              }
+              return mergedLines.join("\n");
+            }
+            return localNorm + "\n\n---\n\n" + remoteNorm;
+          };
+          const addAction=(direction,label,explanation,enabled,extraCls="")=>{
             const button=actions.createEl("button",{
               text:label,
-              ...(direction === recommendedDirection ? { cls: "mod-cta" } : {}),
+              cls:[direction === recommendedDirection ? "mod-cta" : "", extraCls].filter(Boolean).join(" ") || undefined,
               attr:{type:"button"},
             });
             button.disabled=!enabled || this.driveDownloading || this.publishingDrive || (direction !== "copy" && fileIsLive());
@@ -10382,7 +10648,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
                 confirm.disabled=cancel.disabled=true;
                 status.setText("Синхронізуємо вибрану версію…");
                 try {
-                  const result=await this.driveClient.resolveReview(snapshot.id,direction);
+                  const mergeOpts = direction === "merge" ? { mergedText: computeSmartMerge() } : undefined;
+                  const result=await this.driveClient.resolveReview(snapshot.id,direction,mergeOpts);
                   if (!sameAccount()) return;
                   await this.persist();
                   if (!sameAccount()) return;
@@ -10396,9 +10663,11 @@ module.exports = class FlightClubMarkdown extends Plugin {
                     entry.resolved=true;
                     entry.status="saved";
                     entry.reason=null;
+                    selectedEntries.delete(entry);
                   }
                   confirmation.empty();
                   status.setText(result.copied ? "Серверну копію збережено · "+result.path
+                    : result.merged ? (result.uploaded ? "Обидві версії об’єднано й відправлено в Google Drive." : "Обидві версії об’єднано локально.") + (result.backup ? " Попередня копія · "+result.backup : "")
                     : result.uploaded ? "Зміни відправлено на сайт." : "Версію сайту прийнято."+ (result.backup ? " Попередня копія · "+result.backup : ""));
                   this.queuePublishCheck();
                 } catch(error) {
@@ -10413,13 +10682,41 @@ module.exports = class FlightClubMarkdown extends Plugin {
             });
           };
           if (fileIsLive()) detail.createEl("p",{text:"Призупиніть Live Edit цієї нотатки, щоб змінити її через звіт Drive."});
-          addAction("download","Прийняти версію сайту",snapshot.hasLocal === false ? "Файл буде додано до цього Vault." : "Локальний файл буде оновлено версією з Drive. Попередня локальна копія збережеться в архіві.",snapshot.canDownload ?? snapshot.remote !== null);
           addAction("upload","Відправити локальні зміни",entry.channel === "platform"
             ? "На сайт буде відправлено лише назву й опис. Поточні права та версію запису перевірить сервер."
-            : "На Google Drive буде відправлено показану локальну версію з Obsidian.",snapshot.canUpload);
-          addAction("copy","Зберегти окрему серверну копію","Обидві версії збережуться. Копія з Drive з’явиться у FlightClub Sync Archive.",true);
-          const reload=detail.createEl("button",{text:"↻ Оновити порівняння",attr:{type:"button"}});
+            : "На Google Drive буде завантажено вашу локальну версію з Obsidian.",snapshot.canUpload,"fc-btn-local-keep");
+          if (canAutoMerge) {
+            addAction("merge","Об’єднати","Обидві версії буде об’єднано без втрати рядків (попередня копія збережеться в архіві).",true);
+          }
+          addAction("download","Прийняти версію сайту",snapshot.hasLocal === false ? "Файл буде додано до цього Vault із Google Drive." : "Локальний файл буде оновлено версією з Google Drive. Попередня локальна копія збережеться в архіві.",snapshot.canDownload ?? snapshot.remote !== null,"fc-btn-remote-keep");
+          addAction("copy","Зберегти окрему серверну копію",`Обидві версії збережуться. Копія з Drive з’явиться у ${this.resolveSyncArchiveRoot()}.`,true);
+          const reload=actions.createEl("button",{text:"↻ Оновити",attr:{type:"button"}});
           reload.addEventListener("click",()=>{if(!busy)void show(entry);});
+
+          if (snapshot.local !== null && snapshot.remote !== null) {
+            const diffSec = detail.createDiv({ cls: "fc-sync-diff-section" });
+            renderUnifiedDiff(diffSec, "Google Drive (помаранчеве)", "Локальна версія (зелене)", snapshot.remote, snapshot.local);
+          }
+          const previews=detail.createDiv({cls:"fc-sync-review-previews"});
+          for (const [label,text,bytes,missing,sideCls] of [
+            ["Локальна версія",snapshot.local,snapshot.localBytes,snapshot.hasLocal === false,"is-local"],
+            ["Google Drive",snapshot.remote,snapshot.remoteBytes,false,"is-remote"],
+          ]) {
+            const panel=previews.createDiv({cls:`fc-sync-review-preview ${sideCls}`});
+            panel.createEl("h4",{text:label});
+            if (missing) { panel.createEl("p",{text:"Файлу ще немає в цьому Vault."}); continue; }
+            panel.createEl("small",{text:new Intl.NumberFormat("uk-UA").format(bytes)+" байт"});
+            if (text === null) { panel.createEl("p",{text:"Вкладення. Для перегляду можна зберегти серверну копію."}); continue; }
+            const source=panel.createEl("details");
+            source.createEl("summary",{text:snapshot.kind === "canvas" ? "Дані Canvas" : "Текст Markdown"});
+            source.createEl("pre").createEl("code",{text:text.slice(0,120_000)});
+            if (text.length > 120_000) panel.createEl("p",{text:"Попередній перегляд скорочено. Синхронізація використовує весь файл."});
+            if (snapshot.kind !== "canvas" && obsidian.MarkdownRenderer?.render) {
+              const rendered=panel.createDiv({cls:"markdown-rendered"});
+              await obsidian.MarkdownRenderer.render(this.app,text.slice(0,120_000),rendered,entry.path,component);
+              if (!current() || generation !== epoch) { rendered.empty(); return; }
+            } else source.open=true;
+          }
         } catch(error) {
           if(current() && generation===epoch)status.setText(error.message||"Не вдалося прочитати версію сайту.");
         }
@@ -10430,7 +10727,21 @@ module.exports = class FlightClubMarkdown extends Plugin {
         for(const entry of visible.slice(shown,shown+40)){
           const row=list.createEl("li");
           const badge = statusBadgeMeta[entry.status] || [entry.status, "is-quiet"];
-          const button=row.createEl("button",{text:(entry.resolved ? "✓ " : "") + entry.path,cls:"fc-sync-review-row-btn",attr:{type:"button"}});
+          const rowTop = row.createDiv({ cls: "fc-sync-review-row-top" });
+          const canSelect = !["ambiguous_path", "path_collision", "duplicate_binding", "unsupported"].includes(entry.reason);
+          if (canSelect) {
+            const cb = rowTop.createEl("input", {
+              cls: "fc-sync-review-row-cb",
+              attr: { type: "checkbox", "aria-label": `Обрати ${entry.path}` },
+            });
+            cb.checked = selectedEntries.has(entry);
+            cb.addEventListener("change", () => {
+              if (cb.checked) selectedEntries.add(entry);
+              else selectedEntries.delete(entry);
+              updateBatchBar();
+            });
+          }
+          const button=rowTop.createEl("button",{text:(entry.resolved ? "✓ " : "") + entry.path,cls:"fc-sync-review-row-btn",attr:{type:"button"}});
           const metaRow = row.createDiv({ cls: "fc-sync-review-row-meta" });
           metaRow.createSpan({ text: badge[0], cls: "fc-sync-status-pill " + badge[1] });
           if (entry.reason && entry.reason !== "unsupported") row.createEl("small", { text: reasons[entry.reason] || entry.reason });
@@ -10456,6 +10767,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
         visible = baseList.filter(entry => matchesFilter(entry, selectedStatus) &&
           entry.path.toLocaleLowerCase("uk").includes(query.toLocaleLowerCase("uk")));
         shown=0;list.empty();buttons.clear();append();
+        updateBatchBar();
         summary.setText(`Показано: ${visible.length} із ${baseList.length}`);
         if(!visible.length)list.createEl("li",{cls:"fc-sync-review-empty",text:"У цій категорії файлів немає."});
       };
@@ -14511,6 +14823,15 @@ module.exports = class FlightClubMarkdown extends Plugin {
     }
     if (state.error) {
       box.createEl("p", { cls: "fc-direct-auth-error", text: state.error, attr: { role: "alert" } });
+      if (state.needsUpdate) {
+        fcAppendButton(box, {
+          text: this.updatingPlugin ? "Оновлюємо…" : "Оновити плагін FlightClub",
+          icon: "sync",
+          cls: "mod-cta fc-deck-btn fc-span-full",
+          attr: { "data-fc-direct-update": "" },
+          onClick: () => void this.runManualPluginUpdate?.(),
+        });
+      }
     }
   }
 
@@ -14961,6 +15282,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
     for (const [key, title] of [
       ["driveAutoSync", "Автоматичний двосторонній сінк з Google Drive"],
       ["refreshOnStartup", "Синхронізувати при запуску Obsidian"],
+      ["quietSyncNotices", "Приглушити спливаючі сповіщення фонової синхронізації"],
       ["importPages", "Імпортувати доступні сторінки бази знань /m/"],
       ["importPhotos", "Завантажувати фото майна"],
     ]) {
@@ -15338,7 +15660,9 @@ module.exports = class FlightClubMarkdown extends Plugin {
         this.folderSyncScope(),
         Boolean(this.vaultConfig.pairedCanSync),
         Boolean(this.vaultConfig.pairedCanEdit),
+        Boolean(this.vaultConfig.pairedVolunteerScoped),
         Boolean(this.vaultConfig.driveAutoSync !== false),
+        JSON.stringify(this.vaultConfig.collapsedSections || {}),
         this.vaultConfig.vaultRootId || "",
         this.vaultConfig.vaultRootName || "",
         this.vaultConfig.localVaultRoot || "",
@@ -15424,12 +15748,37 @@ module.exports = class FlightClubMarkdown extends Plugin {
         const canWriteDrive = Boolean(this.vaultConfig?.pairedCanEdit || this.accountIsAdmax);
         const isSyncBlocked = !hasToken || Boolean(this.driveDownloading || this.reviewSyncBusy || this.updatingPlugin || this.updater?.blocked());
 
+        const isSecCollapsed = (key) => Boolean(this.vaultConfig?.collapsedSections?.[key]);
+        const addCollapseToggle = (headEl, key, bodyEl) => {
+          const collapsed = isSecCollapsed(key);
+          const btn = headEl.createEl("button", {
+            text: collapsed ? "▸" : "▾",
+            cls: "fc-collapse-chip fc-collapse-lg",
+            attr: {
+              type: "button",
+              "data-fc-collapse": key,
+              "aria-expanded": String(!collapsed),
+              title: collapsed ? "Розгорнути розділ" : "Згорнути розділ",
+            },
+          });
+          if (bodyEl && collapsed) bodyEl.hidden = true;
+          btn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            this.vaultConfig.collapsedSections = { ...(this.vaultConfig.collapsedSections || {}), [key]: !isSecCollapsed(key) };
+            void this.persist().catch(() => {});
+            this.refreshDockViews(true);
+          });
+          return collapsed;
+        };
+
+        const syncCollapsed = isSecCollapsed("sync-main");
         const syncCard = bodySlot.createDiv({
-          cls: "fc-deck-card fc-sync-card fc-sync-dock",
-          attr: { "data-fc-sync-dock": "tab" },
+          cls: "fc-deck-card fc-sync-card fc-sync-dock" + (syncCollapsed ? " is-collapsed" : ""),
+          attr: { "data-fc-sync-dock": "tab", "data-collapsed": String(syncCollapsed) },
         });
-        const syncHead = syncCard.createDiv({ cls: "fc-deck-header" });
+        const syncHead = syncCard.createDiv({ cls: "fc-deck-header fc-deck-header-collapsible" });
         syncHead.createEl("h4", { cls: "fc-deck-title", text: "Синхронізація з Вольтом" });
+        const syncHeadRight = syncHead.createDiv({ cls: "fc-deck-header-actions" });
         const badgeCls = showSyncProgress
           ? "fc-deck-badge fc-deck-badge-ok"
           : hasDesync || syncIssueCountAll > 0
@@ -15446,9 +15795,19 @@ module.exports = class FlightClubMarkdown extends Plugin {
                 : this.drivePreview
                   ? `${trackedTotal || this.drivePreview.available} ф.${idleTime ? ` · ${idleTime}` : ""}`
                   : "Готово";
-        syncHead.createSpan({ cls: badgeCls, text: badgeLabel });
+        syncHeadRight.createSpan({ cls: badgeCls, text: badgeLabel });
+        const syncBody = syncCard.createDiv({ cls: "fc-section-collapsible-body" });
+        addCollapseToggle(syncHeadRight, "sync-main", syncBody);
 
-        const dotRow = syncCard.createDiv({ cls: "fc-sync-status-row" });
+        if (this.vaultConfig?.pairedVolunteerScoped) {
+          syncBody.createEl("div", {
+            cls: "fc-volunteer-pill",
+            text: `Волонтер · обрані SOP (${this.drivePreview?.available ?? trackedTotal} ф.)${canWriteDrive ? " · редагування дозволено" : " · лише читання"}`,
+            attr: { "data-fc-volunteer-banner": "" },
+          });
+        }
+
+        const dotRow = syncBody.createDiv({ cls: "fc-sync-status-row" });
         dotRow.createSpan({
           cls: "fc-status-dot-ind" + (showSyncProgress ? " is-busy" : (hasDesync || conflictIssueCountAll > 0) ? " is-warn" : ""),
           attr: { "aria-hidden": "true" },
@@ -15461,24 +15820,26 @@ module.exports = class FlightClubMarkdown extends Plugin {
               ? "Підключіть акаунт FlightClub, щоб працювати із синхронізацією."
               : needsInitialImport
                 ? `Знайдено ${this.drivePreview.available} файлів у хмарі — готово до імпорту.`
-                : this.driveDownloadStatus || "Зв’язок з Вольтом активний.",
+                : this.vaultConfig?.pairedVolunteerScoped && (this.drivePreview?.available === 0)
+                  ? "ADMAX ще не призначив SOP для ролі «Волонтер»."
+                  : this.driveDownloadStatus || "Зв’язок з Вольтом активний.",
           attr: { role: "status", "data-fc-download-status": "" },
         });
 
         if (this.drivePreview?.source?.name) {
           const source = this.drivePreview.source;
-          syncCard.createEl("p", {
+          syncBody.createEl("p", {
             cls: "fc-sync-route-line",
             text: `Google Drive «${source.name}» → ${source.localRoot ? `«${source.localRoot}» у цьому Vault` : "корінь цього Vault"}`,
           });
         } else if (this.vaultConfig?.vaultRootName) {
-          syncCard.createEl("p", {
+          syncBody.createEl("p", {
             cls: "fc-sync-route-line",
             text: `Google Drive «${this.vaultConfig.vaultRootName}» → ${this.vaultConfig.localVaultRoot ? `«${this.vaultConfig.localVaultRoot}»` : "корінь Vault"}`,
           });
         }
 
-        const progress = syncCard.createEl("progress", {
+        const progress = syncBody.createEl("progress", {
           cls: "fc-import-progress",
           attr: { "data-fc-import-progress": "", "aria-label": this.importProgress?.stage || "Синхронізація Drive" },
         });
@@ -15488,7 +15849,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
           progress.value = this.importProgress.current;
         }
         if (showSyncProgress && this.activeSyncPath) {
-          const activeSyncBtn = syncCard.createEl("button", {
+          const activeSyncBtn = syncBody.createEl("button", {
             cls: "fc-active-sync-link",
             attr: { type: "button", "data-fc-active-sync-link": "", "data-path": this.activeSyncPath, title: `Відкрити в Obsidian: ${this.activeSyncPath}` },
           });
@@ -15501,9 +15862,9 @@ module.exports = class FlightClubMarkdown extends Plugin {
           activeSyncBtn.addEventListener("click", () => this.openAndRevealFile(this.activeSyncPath));
         }
 
-        if (hasToken && !showSyncProgress && (bulkTrashBlockedAll.length > 0 || pendingDelAll > 10) && canWriteDrive) {
+        if (hasToken && !showSyncProgress && (bulkTrashBlockedAll.length > 0 || pendingDelAll > 10) && canWriteDrive && !this.vaultConfig?.pairedVolunteerScoped) {
           const delCount = Math.max(pendingDelAll, bulkTrashBlockedAll.length);
-          const bulkBanner = syncCard.createDiv({ cls: "fc-bulk-trash-banner", attr: { "data-fc-bulk-trash-banner": "" } });
+          const bulkBanner = syncBody.createDiv({ cls: "fc-bulk-trash-banner", attr: { "data-fc-bulk-trash-banner": "" } });
           bulkBanner.createEl("div", { cls: "fc-bulk-trash-title", text: `Видалено локально ${delCount} файлів (понад 10)` });
           bulkBanner.createEl("p", {
             cls: "fc-bulk-trash-desc",
@@ -15533,14 +15894,18 @@ module.exports = class FlightClubMarkdown extends Plugin {
             icon: "pull",
             cls: "fc-deck-btn",
             attr: { "data-fc-restore-bulk-trash": "" },
-            onClick: () => void this.startVaultDownload(undefined, { pushLocal: false, showResults: true }),
+            onClick: () => {
+              this.pendingDriveDeletes = [];
+              this.syncActivity = (this.syncActivity || []).filter(e => e?.reason !== "bulk_trash_confirm");
+              void this.startVaultDownload(undefined, { pushLocal: false, showResults: true });
+            },
           });
           restoreTrashBtn.disabled = isSyncBlocked;
         }
 
         if (hasToken && !showSyncProgress && Array.isArray(this.lastDuplicateCopies) && this.lastDuplicateCopies.length > 0) {
           const dupCount = this.lastDuplicateCopies.length;
-          const dupBanner = syncCard.createDiv({ cls: "fc-dup-banner", attr: { "data-fc-dup-banner": "" } });
+          const dupBanner = syncBody.createDiv({ cls: "fc-dup-banner", attr: { "data-fc-dup-banner": "" } });
           dupBanner.createEl("div", { cls: "fc-dup-title", text: `Локальні дублікати Drive · ${dupCount}` });
           dupBanner.createEl("p", {
             cls: "fc-dup-desc",
@@ -15556,8 +15921,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
           dupBtn.disabled = isSyncBlocked;
         }
 
-        if (hasToken && structSummaryAll.hasChanges && canWriteDrive) {
-          const structBanner = syncCard.createEl("details", {
+        if (hasToken && structSummaryAll.hasChanges && canWriteDrive && !this.vaultConfig?.pairedVolunteerScoped) {
+          const structBanner = syncBody.createEl("details", {
             cls: "fc-structure-banner fc-dock-disclosure",
             attr: { "data-fc-structure-banner": "", ...(host?.structureExpanded ? { open: "" } : {}) },
           });
@@ -15603,7 +15968,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
           fcBalanceGrid(structActions);
         }
 
-        const primaryRow = syncCard.createDiv({ cls: "fc-sync-direction-grid" });
+        const primaryRow = syncBody.createDiv({ cls: "fc-sync-direction-grid" });
         if (needsInitialImport) {
           const importBtn = fcAppendButton(primaryRow, {
             text: this.driveDownloading ? "Імпортуємо…" : "Імпортувати з Drive",
@@ -15667,7 +16032,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
           });
           checkBtn.disabled = !hasToken || Boolean(this.driveDownloading || this.previewingDrive);
         }
-        if (canWriteDrive) {
+        if (canWriteDrive && !this.vaultConfig?.pairedVolunteerScoped) {
           const folderBtn = fcAppendButton(primaryRow, {
             text: "Перейменувати папку",
             icon: "folder",
@@ -15680,7 +16045,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
         fcBalanceGrid(primaryRow);
 
         if (file && !platform && !isArchiveActive && (driveBase || inDriveRoot)) {
-          const noteSyncRow = syncCard.createDiv({ cls: "fc-sync-direction-grid" });
+          const noteSyncRow = syncBody.createDiv({ cls: "fc-sync-direction-grid" });
           if (driveBase) {
             const pullOne = fcAppendButton(noteSyncRow, {
               text: this.driveDownloading ? "Оновлення…" : `Підтягнути: ${file.basename}`,
@@ -15707,7 +16072,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
         // Pending changes list BEFORE sending + Conflict/Dirty shortcuts
         const pendingItems = this.collectPendingSyncEntries(structSummaryAll);
         if (hasToken && !showSyncProgress && (conflictIssueCountAll > 0 || pendingPushCount > 0)) {
-          const attentionBar = syncCard.createDiv({ cls: "fc-sync-attention-bar", attr: { "data-fc-sync-attention": "" } });
+          const attentionBar = syncBody.createDiv({ cls: "fc-sync-attention-bar", attr: { "data-fc-sync-attention": "" } });
           if (conflictIssueCountAll > 0) {
             fcAppendButton(attentionBar, {
               text: `Конфлікти / архів · ${conflictIssueCountAll}`,
@@ -15728,15 +16093,18 @@ module.exports = class FlightClubMarkdown extends Plugin {
         }
 
         if (pendingItems.length > 0) {
-          const pendCard = bodySlot.createDiv({ cls: "fc-deck-card", attr: { "data-fc-pending-changes": "" } });
-          const pHead = pendCard.createDiv({ cls: "fc-deck-header" });
+          const pendCollapsed = isSecCollapsed("sync-pending");
+          const pendCard = bodySlot.createDiv({ cls: "fc-deck-card" + (pendCollapsed ? " is-collapsed" : ""), attr: { "data-fc-pending-changes": "", "data-collapsed": String(pendCollapsed) } });
+          const pHead = pendCard.createDiv({ cls: "fc-deck-header fc-deck-header-collapsible" });
           pHead.createEl("h4", { cls: "fc-deck-title", text: `Локальні та хмарні зміни (${pendingItems.length})` });
-          fcAppendButton(pHead, {
+          const pHeadRight = pHead.createDiv({ cls: "fc-deck-header-actions" });
+          fcAppendButton(pHeadRight, {
             text: "Детальніше",
             cls: "fc-text-btn",
             onClick: () => this.openSyncResults("drive", pendingItems[0].reviewStatus === "conflict" ? "conflict" : "dirty"),
           });
           const ul = pendCard.createEl("ul", { cls: "fc-pending-changes-list" });
+          addCollapseToggle(pHeadRight, "sync-pending", ul);
           for (const item of pendingItems.slice(0, 6)) {
             const li = ul.createEl("li", { cls: "fc-pending-change-item", attr: { "data-tone": item.tone } });
             const info = li.createDiv({ cls: "fc-pending-change-info" });
@@ -15754,11 +16122,15 @@ module.exports = class FlightClubMarkdown extends Plugin {
         }
 
         if (!this.driveDownloading && this.syncTotals?.drive) {
-          const metricsCard = bodySlot.createDiv({ cls: "fc-deck-card" });
-          metricsCard.createEl("h4", { cls: "fc-deck-title", text: "Стан синхронізації" });
-          this.renderSyncMetrics(metricsCard);
+          const metricsCollapsed = isSecCollapsed("sync-metrics");
+          const metricsCard = bodySlot.createDiv({ cls: "fc-deck-card" + (metricsCollapsed ? " is-collapsed" : ""), attr: { "data-collapsed": String(metricsCollapsed) } });
+          const mHead = metricsCard.createDiv({ cls: "fc-deck-header fc-deck-header-collapsible" });
+          mHead.createEl("h4", { cls: "fc-deck-title", text: "Стан синхронізації" });
+          const mBody = metricsCard.createDiv({ cls: "fc-section-collapsible-body" });
+          addCollapseToggle(mHead, "sync-metrics", mBody);
+          this.renderSyncMetrics(mBody);
           if (Array.isArray(this.recentSyncedEntries) && this.recentSyncedEntries.length > 0) {
-            const feed = metricsCard.createDiv({ cls: "fc-sync-recent-feed" });
+            const feed = mBody.createDiv({ cls: "fc-sync-recent-feed" });
             feed.createSpan({ text: "Останні файли:", cls: "fc-sync-recent-label" });
             const feedList = feed.createDiv({ cls: "fc-sync-recent-chips" });
             for (const rec of this.recentSyncedEntries.slice(0, 4)) {
@@ -15776,9 +16148,14 @@ module.exports = class FlightClubMarkdown extends Plugin {
         const checkpoints = this.getSyncCheckpoints();
         const backups = this.driveLastSummary?.backups || [];
         if (checkpoints.length > 0 || backups.length > 0 || hasToken) {
-          const cpCard = bodySlot.createDiv({ cls: "fc-deck-card" });
+          const cpCollapsed = isSecCollapsed("sync-checkpoints");
+          const cpCard = bodySlot.createDiv({ cls: "fc-deck-card" + (cpCollapsed ? " is-collapsed" : ""), attr: { "data-collapsed": String(cpCollapsed) } });
+          const cpHead = cpCard.createDiv({ cls: "fc-deck-header fc-deck-header-collapsible" });
+          cpHead.createEl("h4", { cls: "fc-deck-title", text: "Чекпоїнти та звіти" });
+          const cpBody = cpCard.createDiv({ cls: "fc-section-collapsible-body" });
+          addCollapseToggle(cpHead, "sync-checkpoints", cpBody);
           if (checkpoints.length > 0) {
-            const cpStrip = cpCard.createDiv({ cls: "fc-checkpoint-strip", attr: { "data-fc-sync-checkpoints": "" } });
+            const cpStrip = cpBody.createDiv({ cls: "fc-checkpoint-strip", attr: { "data-fc-sync-checkpoints": "" } });
             cpStrip.createSpan({ cls: "fc-checkpoint-label", text: "Чекпоїнти синхронізації" });
             const cpList = cpStrip.createDiv({ cls: "fc-checkpoint-list" });
             for (const cp of checkpoints) {
@@ -15796,7 +16173,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
             }
           }
           if (backups.length > 0) {
-            const backupDetails = cpCard.createEl("details", { cls: "fc-secondary-actions" });
+            const backupDetails = cpBody.createEl("details", { cls: "fc-secondary-actions" });
             backupDetails.createEl("summary", { text: `Архів конфліктів / видалень (${backups.length})` });
             const bList = backupDetails.createDiv({ cls: "fc-backup-list" });
             for (const item of backups.slice(0, 12)) {
@@ -15823,7 +16200,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
               });
             }
           }
-          const footBtns = cpCard.createDiv({ cls: "fc-deck-grid" });
+          const footBtns = cpBody.createDiv({ cls: "fc-deck-grid" });
           fcAppendButton(footBtns, {
             text: "Налаштування акаунта й папок",
             icon: "sliders",

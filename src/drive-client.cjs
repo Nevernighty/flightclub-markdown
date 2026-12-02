@@ -37,6 +37,12 @@ function extractEmbeddedDriveIdFromText(rawText) {
 function shouldUnescapeCalloutsOnPath(localPath) {
   return !/(?:^|\/)05 sop\/(?!SOP ДЛЯ НЕЙРОМЕРЕЖ)/i.test(String(localPath || ""));
 }
+const TEMPLATE_PATH_RE = /(?:^|\/)(?:(?:інше|other)\/)?(?:Templates?|Шаблони)(?:\/|$)/iu;
+const TEMPLATE_FILE_RE = /(?:^|\/)(?:template|шаблон)[\s_-]/iu;
+function isTemplateFilePath(localPath) {
+  const p = String(localPath || "");
+  return TEMPLATE_PATH_RE.test(p) || TEMPLATE_FILE_RE.test(p);
+}
 const ID = /^[A-Za-z0-9_-]{3,200}$/;
 const VERSION = /^\d{1,30}$/;
 const SHA = /^[0-9a-f]{64}$/;
@@ -47,7 +53,7 @@ const TEXT_KINDS = new Set(["markdown", "canvas", "text"]);
 const TEXT_EXTS = new Set(["md", "markdown", "canvas", "base", "txt", "yaml", "yml", "json", "csv"]);
 const BINARY_EXTS = new Set(["png", "jpg", "jpeg", "webp", "gif", "avif", "svg", "pdf", "mp3", "wav", "ogg", "m4a"]);
 const EXCLUDED = /\.(?:js|cjs|mjs|html?|css|exe|dll|ps1|bat|cmd|sh|lnk|desktop)$/i;
-const RESERVED_LOCAL_ROOT = /^(?:FlightClub Shared|FlightClub Platform|FlightClub Sync Archive|\.obsidian|\.trash|\.git|\.makemd|\.space)(?:\/|$)/i;
+const RESERVED_LOCAL_ROOT = /^(?:(?:(?:інше|other)\/)?(?:00\s+)?(?:FlightClub Shared|FlightClub Platform|FlightClub Sync Archive)|\.obsidian|\.trash|\.git|\.makemd|\.space)(?:\/|$)/iu;
 const IGNORED_LOCAL_FILE = /(?:^|\/)(?:\.DS_Store|Thumbs\.db|desktop\.ini|~\$[^/]+|[^/]+\.(?:tmp|part|crdownload|bak))$/i;
 
 const MD5_SHIFTS = [
@@ -261,9 +267,84 @@ function syncError(code) {
   return Object.assign(new Error(reasons[code] ?? "Drive Vault тимчасово недоступний. Повторіть перевірку."), { code });
 }
 
+const SHA256_K_DC = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+function sha256JsFallback(bytes) {
+  const src = bytes instanceof Uint8Array
+    ? bytes
+    : ArrayBuffer.isView(bytes)
+      ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+      : new Uint8Array(bytes || 0);
+  const bitLen = src.length * 8;
+  const padLen = ((src.length + 9 + 63) >> 6) << 6;
+  const buf = new Uint8Array(padLen);
+  buf.set(src);
+  buf[src.length] = 0x80;
+  const view = new DataView(buf.buffer);
+  view.setUint32(padLen - 8, Math.floor(bitLen / 0x100000000), false);
+  view.setUint32(padLen - 4, bitLen >>> 0, false);
+  let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+  let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+  const w = new Uint32Array(64);
+  for (let off = 0; off < padLen; off += 64) {
+    for (let i = 0; i < 16; i++) w[i] = view.getUint32(off + i * 4, false);
+    for (let i = 16; i < 64; i++) {
+      const a = w[i - 15], b = w[i - 2];
+      const s0 = ((a >>> 7) | (a << 25)) ^ ((a >>> 18) | (a << 14)) ^ (a >>> 3);
+      const s1 = ((b >>> 17) | (b << 15)) ^ ((b >>> 19) | (b << 13)) ^ (b >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+    let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+    for (let i = 0; i < 64; i++) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (h + S1 + ch + SHA256_K_DC[i] + w[i]) >>> 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) >>> 0;
+      h = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+    }
+    h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+  }
+  return [h0, h1, h2, h3, h4, h5, h6, h7].map(v => v.toString(16).padStart(8, "0")).join("");
+}
+
+function safeRandomUuid() {
+  try {
+    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") return crypto.randomUUID();
+  } catch {}
+  const b = new Uint8Array(16);
+  try {
+    if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") crypto.getRandomValues(b);
+    else for (let i = 0; i < 16; i++) b[i] = Math.floor(Math.random() * 256);
+  } catch {
+    for (let i = 0; i < 16; i++) b[i] = Math.floor(Math.random() * 256);
+  }
+  b[6] = (b[6] & 0x0f) | 0x40;
+  b[8] = (b[8] & 0x3f) | 0x80;
+  const h = Array.from(b, x => x.toString(16).padStart(2, "0")).join("");
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
+
 async function hashBytes(bytes) {
-  const digest = await crypto.subtle.digest("SHA-256", bytes);
-  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
+  try {
+    if (typeof crypto !== "undefined" && crypto?.subtle?.digest) {
+      const digest = await crypto.subtle.digest("SHA-256", bytes);
+      return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
+    }
+  } catch {
+    // Fallback on mobile WebViews without crypto.subtle
+  }
+  return sha256JsFallback(bytes);
 }
 
 function copyable(file) {
@@ -417,8 +498,10 @@ function summarizePlatformNoteUpdate(oldText, newText, kind = "item", parseYaml)
 }
 
 function platformNotePath(path,kind) {
-  const parent = kind === "item" ? ["FlightClub Platform/Майно/","FlightClub Platform/Приховані/Майно/"]
-    : [kind === "user" ? "FlightClub Platform/Люди/" : "FlightClub Platform/Події/"];
+  const bases = ["FlightClub Platform/", "інше/00 FlightClub Platform/", "00 FlightClub Platform/", "other/00 FlightClub Platform/"];
+  const suffixes = kind === "item" ? ["Майно/", "Приховані/Майно/"]
+    : [kind === "user" ? "Люди/" : "Події/"];
+  const parent = bases.flatMap(b => suffixes.map(s => b + s));
   return validPath(path) && parent.some(prefix=>path.startsWith(prefix) && !path.slice(prefix.length).includes("/") && /\.md$/i.test(path));
 }
 
@@ -453,6 +536,30 @@ function platformBinding(path, frontmatter, baseline) {
 
 function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentity, remember, parseYaml, summarizeTextUpdate, getLocalRoot = () => "" }) {
   const vault = app.vault;
+  const archiveRootDir = () => {
+    try {
+      if (vault?.getAbstractFileByPath?.("FlightClub Sync Archive")) return "FlightClub Sync Archive";
+      if (vault?.getAbstractFileByPath?.("інше/00 FlightClub Sync Archive") || vault?.getAbstractFileByPath?.("інше")) {
+        return "інше/00 FlightClub Sync Archive";
+      }
+    } catch {}
+    return "FlightClub Sync Archive";
+  };
+  const platformRootDir = () => {
+    try {
+      if (vault?.getAbstractFileByPath?.("FlightClub Platform")) return "FlightClub Platform";
+      if (vault?.getAbstractFileByPath?.("інше/00 FlightClub Platform") || vault?.getAbstractFileByPath?.("інше")) {
+        return "інше/00 FlightClub Platform";
+      }
+    } catch {}
+    return "FlightClub Platform";
+  };
+  const localizePlatformPath = (serverPath) => {
+    const p = String(serverPath || "");
+    if (!p.startsWith("FlightClub Platform/")) return p;
+    const base = platformRootDir();
+    return base === "FlightClub Platform" ? p : base + p.slice("FlightClub Platform".length);
+  };
   const baseTextCache = new Map();
   const cacheBaseText = (fileId, path, text) => {
     if (!fileId || extOf(path) !== "base" || typeof text !== "string" || text.length > 262_144) return;
@@ -496,8 +603,8 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
   async function manifest(identity) {
     const initial = await call(identity, {});
     if (!Array.isArray(initial.tree?.items) || !ID.test(initial.rootId) || !initial.bindingRevision) throw syncError("SYNC_UNAVAILABLE");
-    if (!initial.tree.items.length && initial.tree.policyExcluded > 0) throw syncError("INDEX_OR_ACCESS");
-    if (initial.tree.complete) return { ...initial, files: initial.tree.items };
+    if (!initial.tree.items.length && initial.tree.policyExcluded > 0 && !initial.volunteerScoped) throw syncError("INDEX_OR_ACCESS");
+    if (initial.tree.complete || initial.volunteerScoped) return { ...initial, files: initial.tree.items };
     const files = [], seenIds = new Set(), folders = [initial.rootId], visited = new Set();
     let partial = false;
     for (const item of initial.tree.items) {
@@ -1080,7 +1187,10 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
             }
           }
           let { page } = await platformRequest(identity, { kind, id });
-          if (typeof page?.path === "string") activityPath = page.path;
+          if (typeof page?.path === "string") {
+            page = { ...page, path: localizePlatformPath(page.path) };
+            activityPath = page.path;
+          }
           if (fatal || !shouldContinue()) break;
           if (repeated.has(kind+":"+id)) { record("conflict","duplicate_binding"); continue; }
           if (page?.id !== id || page.kind !== kind || !platformNotePath(page.path,kind) || !SHA.test(page.revision)) {
@@ -1404,10 +1514,10 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     return true;
   }
 
-  async function resolveReview(id,direction) {
+  async function resolveReview(id,direction,options={}) {
     if (resolving) throw new Error("Зачекайте завершення поточної синхронізації.");
     const snapshot=reviews.get(id);
-    if (!snapshot || !["download","upload","copy"].includes(direction)) throw new Error("Порівняння застаріло. Відкрийте його знову.");
+    if (!snapshot || !["download","upload","copy","merge"].includes(direction)) throw new Error("Порівняння застаріло. Відкрийте його знову.");
     const {identity,entry,remote,file}=snapshot;
     sameIdentity(identity);
     resolving=true;
@@ -1421,13 +1531,51 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
       }
       sameIdentity(identity);
       if (direction === "copy") {
-        const folder="FlightClub Sync Archive/"+crypto.randomUUID();
+        const folder=archiveRootDir()+"/"+safeRandomUuid();
         await reviewFolder(identity,folder);
         sameIdentity(identity);
         const path=folder+"/"+entry.path.split("/").at(-1);
         await vault.createBinary(path,remote.bytes.buffer.slice(remote.bytes.byteOffset,remote.bytes.byteOffset+remote.bytes.byteLength));
         sameIdentity(identity);
         return {copied:true,path};
+      }
+      if (direction === "merge") {
+        const mergedText = typeof options?.mergedText === "string" ? options.mergedText : null;
+        if (!file || mergedText === null || remote.text === null || typeof vault.process !== "function") {
+          throw new Error("Автоматичне об’єднання недоступне для цього файлу.");
+        }
+        const folder=archiveRootDir()+"/"+safeRandomUuid();
+        await reviewFolder(identity,folder);
+        sameIdentity(identity);
+        const backup=folder+"/"+entry.path.split("/").at(-1);
+        await vault.createBinary(backup,snapshot.localBytes.buffer.slice(snapshot.localBytes.byteOffset,snapshot.localBytes.byteOffset+snapshot.localBytes.byteLength));
+        sameIdentity(identity);
+        await vault.process(file,currentText=>{
+          sameIdentity(identity);
+          if (currentText !== snapshot.localText || !reviewEditorUnchanged(snapshot)) throw syncError("REVISION_CONFLICT");
+          return mergedText;
+        });
+        const mergedBytes = new TextEncoder().encode(mergedText);
+        const mergedHash = await hashBytes(mergedBytes);
+        let uploaded = false;
+        if (entry.channel !== "platform" && remote.baseline?.canEdit) {
+          const response = await publish({
+            content: mergedText,
+            sha256: mergedHash,
+            format: remote.baseline.kind === "canvas" ? "canvas" : "text",
+          }, remote.baseline, safeRandomUuid());
+          if (!response.stillCurrent || response.contentSha256 !== mergedHash || !VERSION.test(response.revision?.version)) {
+            throw syncError("REVISION_CONFLICT");
+          }
+          sameIdentity(identity);
+          remember(entry.path, { ...remote.baseline, version: response.revision.version, sha256: mergedHash, remoteSha256: mergedHash });
+          uploaded = true;
+        } else {
+          sameIdentity(identity);
+          remember(entry.path, { ...remote.baseline, sha256: mergedHash });
+        }
+        reviews.delete(id);
+        return { merged: true, uploaded, path: entry.path, backup };
       }
       if (direction === "upload") {
         if (!file || remote.text === null || !remote.baseline.canEdit ||
@@ -1456,7 +1604,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
       }
       let backup=null;
       if (file) {
-        const folder="FlightClub Sync Archive/"+crypto.randomUUID();
+        const folder=archiveRootDir()+"/"+safeRandomUuid();
         await reviewFolder(identity,folder);
         sameIdentity(identity);
         backup=folder+"/"+entry.path.split("/").at(-1);
@@ -1537,7 +1685,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
       };
     }
     function applyMdProps(localPath, text, fileId, { fallbackText = null } = {}) {
-      if (!isMdPath(localPath) || !ID.test(String(fileId || ""))) {
+      if (!isMdPath(localPath) || !ID.test(String(fileId || "")) || isTemplateFilePath(localPath)) {
         return { text, changed: false, healedFromGoogleDocs: false };
       }
       const unescapeBodyCallouts = shouldUnescapeCalloutsOnPath(localPath);
@@ -1669,7 +1817,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
       duplicateLocalCopies: 0,
       unchanged: 0, fastSkipped: 0, dirty: 0, deferred: 0, conflicts: 0, skipped: 0,
       available: remoteFiles.length, partial: Boolean(listing.partial),
-      canEdit: Boolean(listing.canEdit), bindingRevision: listing.bindingRevision,
+      canEdit: Boolean(listing.canEdit), volunteerScoped: Boolean(listing.volunteerScoped), bindingRevision: listing.bindingRevision,
       rootId: typeof listing.rootId === "string" && ID.test(listing.rootId) ? listing.rootId : null,
       source: driveSource(listing, prefix),
       prefix, backups: [], duplicateCopies: [], pendingStructure: { folderOps: [], fileMoves: [], total: 0 },
@@ -1753,8 +1901,9 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     async function writeArchiveBackup(relPath, bytesBuffer, category = "conflicts") {
       const stamp = new Date().toISOString().replace(/[:.]/g, "-") + "-" + Math.random().toString(36).slice(2, 6);
       const cleanRel = String(relPath || "note.md").split("/").filter(seg => seg && seg !== "." && seg !== "..").join("/");
-      const candidate = `FlightClub Sync Archive/${category}/${stamp}/${cleanRel}`;
-      const backupPath = candidate.length <= 230 ? candidate : `FlightClub Sync Archive/${category}/${stamp}-${cleanRel.split("/").at(-1).slice(-100)}`;
+      const archiveBase = archiveRootDir();
+      const candidate = `${archiveBase}/${category}/${stamp}/${cleanRel}`;
+      const backupPath = candidate.length <= 230 ? candidate : `${archiveBase}/${category}/${stamp}-${cleanRel.split("/").at(-1).slice(-100)}`;
       await ensureFolder(backupPath.split("/").slice(0, -1).join("/"));
       sameIdentity(identity);
       markInternalPath(backupPath);
@@ -2054,7 +2203,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
       } else if (opKind === "create_folder" && op.path) {
         const relNew = stripPrefix(op.path);
         const targetFolder = vault.getAbstractFileByPath(op.path);
-        const FORBIDDEN_FOLDER_RE = /^(?:FlightClub Platform|FlightClub Shared|FlightClub Sync Archive|Майно|Люди|Події|Приховані)(?:\/|$)/i;
+        const FORBIDDEN_FOLDER_RE = /^(?:(?:(?:інше|other)\/)?(?:00\s+)?(?:FlightClub Platform|FlightClub Shared|FlightClub Sync Archive)|Майно|Люди|Події|Приховані)(?:\/|$)/iu;
         if (!relNew || !validPath(relNew) || !(targetFolder instanceof TFolder) || isReservedSystemPath(op.path) || FORBIDDEN_FOLDER_RE.test(relNew)) {
           removeFolderOp(op);
           continue;
@@ -2500,9 +2649,18 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     }
 
     // 3) Reconcile Drive files with O(1) stat fast-skip for unchanged files (only delta files are read/hashed/synced!).
-    const deleteByFileId = bindingTransition
-      ? new Map()
-      : new Map((Array.isArray(pendingDeletes) ? pendingDeletes : []).filter(d => d?.fileId).map(d => [d.fileId, d]));
+    const deleteByFileId = new Map();
+    if (!bindingTransition) {
+      for (const d of (Array.isArray(pendingDeletes) ? pendingDeletes : [])) {
+        if (!d?.fileId) continue;
+        // Prune deletes for files that are already gone from Google Drive so bulk-delete warnings never loop.
+        if (!remoteById.has(d.fileId)) {
+          consumeDelete(d.fileId);
+          continue;
+        }
+        deleteByFileId.set(d.fileId, d);
+      }
+    }
     const deltaFiles = [];
     for (const file of files) {
       if (deferredStructureIds.has(file.id)) {
@@ -2738,6 +2896,29 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
               continue;
             }
             if (await archiveIfUnrepairableDocsMd(remote, file, localPath, localNormText, known)) {
+              continue;
+            }
+            // Suppress no-op metadata/version bumps where normalized content (after properties) is already identical locally.
+            let identicalRemoteContent = remote.sha256 === localHash;
+            if (!identicalRemoteContent && isTextKind(file.kind) && localNormText !== null) {
+              try {
+                const remoteRawText = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(remote.data);
+                const remoteNext = isMdPath(localPath)
+                  ? applyMdProps(localPath, remoteRawText, file.id, { fallbackText: localNormText }).text
+                  : remoteRawText;
+                if (remoteNext.replace(/\r\n?/g, "\n") === localNormText) {
+                  identicalRemoteContent = true;
+                }
+              } catch {}
+            }
+            if (identicalRemoteContent) {
+              remember(localPath, {
+                userId: identity.userId, fileId: file.id, bindingRevision: listing.bindingRevision,
+                version: String(remote.revision.version), sha256: localHash, remoteSha256: remote.sha256, kind: file.kind,
+                canEdit: Boolean(listing.canEdit), sourcePath: file.path, propsVersion: 3, ...statMeta(existing),
+              });
+              counts.unchanged++;
+              emit("unchanged", file, localPath, { reason: "remote_metadata_only" });
               continue;
             }
             const synced = await writeSyncedFile(localPath, remote.data, isTextKind(file.kind), file.id, { fallbackText: localNormText });
@@ -3067,7 +3248,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
 
     // 5) New local files inside localVaultRoot -> upload to Google Drive (bounded concurrency + progress).
     if (pushLocal && listing.canEdit && !bindingTransition) {
-      const FORBIDDEN_DRIVE_DIR_RE = /^(?:FlightClub Platform|FlightClub Shared|FlightClub Sync Archive|Майно|Люди|Події|Приховані)(?:\/|$)/i;
+      const FORBIDDEN_DRIVE_DIR_RE = /^(?:(?:(?:інше|other)\/)?(?:00\s+)?(?:FlightClub Platform|FlightClub Shared|FlightClub Sync Archive)|Майно|Люди|Події|Приховані)(?:\/|$)/iu;
       const isPlatformNoteText = text => {
         if (typeof text !== "string") return false;
         if (/<!--\s*fc:(?:generated|read-only)\s*-->/i.test(text)) return true;
@@ -3255,7 +3436,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
       let decodedText = null;
       if (format !== "binary") {
         decodedText = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(rawBytes);
-        if (isMd && ID.test(baseline.fileId)) {
+        if (isMd && ID.test(baseline.fileId) && !isTemplateFilePath(file.path)) {
           const nextText = upsertYamlProperties(decodedText, buildPatch(baseline.fileId), {
             parseYaml,
             unescapeBodyCallouts: shouldUnescapeCalloutsOnPath(file.path),
@@ -3357,7 +3538,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     let finalVersion = String(created.revision?.version || "1");
     let finalSha = created.contentSha256 || localHash;
     let finalRemoteSha = finalSha;
-    if (fid && isMd && decodedText !== null) {
+    if (fid && isMd && decodedText !== null && !isTemplateFilePath(file.path)) {
       const nextText = upsertYamlProperties(decodedText, buildPatch(fid), {
         parseYaml,
         unescapeBodyCallouts: shouldUnescapeCalloutsOnPath(file.path),
@@ -3417,7 +3598,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     if (textFile) {
       const rawRemoteText = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(remoteBuf);
       finalText = rawRemoteText;
-      if (isMd && ID.test(baseline.fileId)) {
+      if (isMd && ID.test(baseline.fileId) && !isTemplateFilePath(file.path)) {
         const fm = splitFrontmatter(rawRemoteText);
         let fmParsed = null;
         if (fm.hasFrontmatter && fm.yaml.trim() && typeof parseYaml === "function") {
@@ -3476,8 +3657,9 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     if (archiveLocal && localHash !== baseline.sha256) {
       const stamp = new Date().toISOString().replace(/[:.]/g, "-") + "-" + Math.random().toString(36).slice(2, 6);
       const cleanRel = String(baseline.sourcePath || file.path).split("/").filter(seg => seg && seg !== "." && seg !== "..").join("/");
-      const candidate = `FlightClub Sync Archive/manual-pull/${stamp}/${cleanRel}`;
-      backupPath = candidate.length <= 230 ? candidate : `FlightClub Sync Archive/manual-pull/${stamp}-${cleanRel.split("/").at(-1).slice(-100)}`;
+      const archiveBase = archiveRootDir();
+      const candidate = `${archiveBase}/manual-pull/${stamp}/${cleanRel}`;
+      backupPath = candidate.length <= 230 ? candidate : `${archiveBase}/manual-pull/${stamp}-${cleanRel.split("/").at(-1).slice(-100)}`;
       const parts = backupPath.split("/").slice(0, -1);
       for (let i = 1; i <= parts.length; i++) {
         const p = parts.slice(0, i).join("/");
@@ -3523,8 +3705,9 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
         if (dupHash !== canonHash) {
           const stamp = new Date().toISOString().replace(/[:.]/g, "-") + "-" + Math.random().toString(36).slice(2, 6);
           const cleanRel = String(dupPath).split("/").filter(seg => seg && seg !== "." && seg !== "..").join("/");
-          const candidate = `FlightClub Sync Archive/duplicates/${stamp}/${cleanRel}`;
-          const backupPath = candidate.length <= 230 ? candidate : `FlightClub Sync Archive/duplicates/${stamp}-${cleanRel.split("/").at(-1).slice(-100)}`;
+          const archiveBase = archiveRootDir();
+          const candidate = `${archiveBase}/duplicates/${stamp}/${cleanRel}`;
+          const backupPath = candidate.length <= 230 ? candidate : `${archiveBase}/duplicates/${stamp}-${cleanRel.split("/").at(-1).slice(-100)}`;
           const parts = backupPath.split("/").slice(0, -1);
           for (let i = 1; i <= parts.length; i++) {
             const p = parts.slice(0, i).join("/");

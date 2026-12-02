@@ -5,7 +5,7 @@ const GRAPH_MODES = {
   timeline: "Дати",
   topics: "Теми",
 };
-const GRAPH_EXCLUSIONS = '-path:"FlightClub Sync Archive" -path:"FlightClub Platform/Приховані"';
+const GRAPH_EXCLUSIONS = '-path:"FlightClub Sync Archive" -path:"інше/00 FlightClub Sync Archive" -path:"FlightClub Platform/Приховані" -path:"інше/00 FlightClub Platform/Приховані"';
 const GRAPH_COLORS = [0x38bdf8, 0x34d399, 0xf59e0b, 0xa78bfa, 0xf472b6, 0x2dd4bf, 0xfb7185, 0x94a3b8];
 const GRAPH_TAG = /^[\p{L}\p{N}_/-]{1,100}$/u;
 const GRAPH_MONTH = /^\d{4}-(?:0[1-9]|1[0-2])$/;
