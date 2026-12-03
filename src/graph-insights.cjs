@@ -391,7 +391,7 @@ function buildObsidianZoneCanvas(model, { detailed = false, showcase = false, sh
   return { nodes: [...groups, ...notes], edges };
 }
 
-function renderGraphInsights(plugin, container, { expanded = false, initialMode, onNavigate } = {}) {
+function renderGraphInsights(plugin, container, { expanded = false, initialMode, initialLayout, hoverParent = null, onNavigate } = {}) {
   const wrap = container.createDiv({ cls: expanded ? "fc-insights" : "fc-insights is-compact" });
   const savedMode = initialMode ?? plugin.zoneGraphMode;
   const startMode = Object.hasOwn(GRAPH_MODES, savedMode) ? savedMode : "domains";
@@ -402,6 +402,8 @@ function renderGraphInsights(plugin, container, { expanded = false, initialMode,
           expanded: true,
           isTabView: true,
           initialMode: startMode,
+          initialLayout: initialLayout || null,
+          hoverParent,
           onCloseModal: onNavigate,
           showNativeActions: true,
         })
