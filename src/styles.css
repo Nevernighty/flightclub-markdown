@@ -6923,16 +6923,20 @@ body .fc-zgraph-tag-pill.is-project-pin {
 .fc-zgraph-gantt-row .fc-zgraph-gantt-track {
   min-height: var(--fc-gantt-row-h, 48px);
 }
-.fc-zgraph-gantt-row .fc-zgraph-gantt-bar {
+body .fc-zgraph-gantt-row .fc-zgraph-gantt-bar.fc-zgraph-gantt-bar {
   top: 50%;
   transform: translateY(-50%);
   height: max(22px, min(32px, calc(var(--fc-gantt-row-h, 48px) - 16px)));
+  min-height: 22px;
   display: flex;
   align-items: center;
   padding: 0 12px;
+  box-sizing: border-box;
 }
+body .fc-zgraph-gantt-row .fc-zgraph-gantt-bar.fc-zgraph-gantt-bar:hover,
 body .fc-zgraph-gantt-bar.fc-zgraph-gantt-bar:hover {
-  transform: translateY(calc(-50% - 1px));
+  transform: translateY(-50%);
+  border-color: #ffffff;
 }
 .fc-gantt-handle {
   width: 10px;
@@ -7001,10 +7005,28 @@ body .fc-zgraph-gantt-tasks-btn.fc-zgraph-gantt-tasks-btn.is-expanded {
 .fc-zgraph-gantt-task-row,
 .fc-zgraph-gantt-task-add-row {
   display: grid;
-  grid-template-columns: 260px var(--fc-gantt-track-w, 1200px);
+  grid-template-columns: 230px minmax(0, 1fr);
   min-height: 32px;
   border-bottom: 1px solid rgba(255, 255, 255, 0.05);
   background: rgba(255, 255, 255, 0.015);
+}
+.fc-gantt-quick-task-cell {
+  gap: 5px;
+}
+.fc-gantt-quick-task-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 24px;
+  padding: 2px 7px;
+  border-radius: 3px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: var(--background-primary);
+  color: var(--text-normal);
+  font-size: 11.5px;
+}
+.fc-gantt-quick-task-input:focus {
+  border-color: #ED2939;
+  outline: none;
 }
 .fc-zgraph-gantt-task-row.is-done { opacity: 0.55; }
 .fc-zgraph-gantt-task-cell {
@@ -7012,37 +7034,39 @@ body .fc-zgraph-gantt-tasks-btn.fc-zgraph-gantt-tasks-btn.is-expanded {
   left: 0;
   z-index: 3;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
-  padding: 4px 10px 4px 26px;
+  gap: 4px 6px;
+  padding: 5px 10px 5px 22px;
   border-right: 1px solid rgba(255, 255, 255, 0.08);
   background: var(--background-primary);
   min-width: 0;
 }
 .fc-gantt-task-text {
-  flex: 1 1 auto;
+  flex: 1 1 135px;
   min-width: 0;
   font-size: 12px;
+  line-height: 1.3;
   color: var(--text-normal);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
   cursor: pointer;
 }
 .fc-zgraph-gantt-task-row.is-done .fc-gantt-task-text { text-decoration: line-through; }
 .fc-gantt-task-assignee {
   flex-shrink: 0;
-  max-width: 72px;
+  max-width: 110px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--text-muted);
-  font-family: var(--font-monospace);
+  font-family: var(--font-interface);
 }
 .fc-gantt-task-due {
   flex-shrink: 0;
-  font-size: 10.5px;
+  margin-left: auto;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
   color: var(--text-muted);
   font-family: var(--font-monospace);
 }
@@ -7150,11 +7174,71 @@ body .fc-gantt-add-task-inline.fc-gantt-add-task-inline:hover {
 .fc-cal-grid.is-week .fc-cal-cell { min-height: 360px; }
 .fc-cal-cell.is-outside { opacity: 0.42; }
 .fc-cal-cell.is-today { background: rgba(237, 41, 57, 0.06); }
+.fc-cal-day-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
 .fc-cal-day-num {
   font-family: var(--font-monospace);
   font-size: 11.5px;
   font-weight: 600;
   color: var(--text-muted);
+}
+body .fc-cal-day-add.fc-cal-day-add {
+  width: 20px;
+  height: 20px;
+  min-height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 13px;
+  line-height: 1;
+  opacity: 0;
+  cursor: pointer;
+  box-shadow: none;
+}
+.fc-cal-cell:hover .fc-cal-day-add,
+body .fc-cal-day-add.fc-cal-day-add:focus-visible {
+  opacity: 1;
+}
+body .fc-cal-day-add.fc-cal-day-add:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text-normal);
+}
+.fc-cal-task-line {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  min-width: 0;
+}
+body .fc-cal-task-open.fc-cal-task-open {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0;
+  min-height: 0;
+  height: auto;
+  border: 0;
+  background: transparent;
+  color: var(--text-normal);
+  font-size: 11.5px;
+  font-weight: 500;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow: none;
+}
+.fc-cal-item.is-done {
+  opacity: 0.52;
+}
+.fc-cal-item.is-done .fc-cal-task-open {
+  text-decoration: line-through;
 }
 .fc-cal-cell.is-today .fc-cal-day-num { color: #ED2939; }
 .fc-cal-items {
@@ -7264,6 +7348,88 @@ body .fc-cal-item.fc-cal-item:hover { background: rgba(255, 255, 255, 0.1); }
   font-size: 13.5px;
   line-height: 1.4;
   color: var(--text-normal);
+}
+body .fc-task-prio-btn-dot.fc-task-prio-btn-dot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  min-height: 18px;
+  margin-top: 2px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  cursor: pointer;
+  box-shadow: none;
+  flex-shrink: 0;
+}
+body .fc-task-prio-btn-dot.fc-task-prio-btn-dot:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+body .fc-task-row-text-btn.fc-task-row-text-btn {
+  padding: 0;
+  min-height: 0;
+  height: auto;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  box-shadow: none;
+}
+body .fc-task-row-text-btn.fc-task-row-text-btn:hover {
+  color: #ffffff;
+}
+.fc-task-inline-select,
+.fc-task-inline-date {
+  height: 24px;
+  padding: 1px 6px;
+  border-radius: 3px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text-muted);
+  font-size: 11.5px;
+}
+.fc-task-inline-date {
+  font-family: var(--font-monospace);
+}
+.fc-task-inline-date.is-overdue {
+  border-color: rgba(237, 41, 57, 0.45);
+  color: #FCA5A5;
+}
+.fc-tasks-quick-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 16px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.02);
+}
+.fc-tasks-quick-note {
+  max-width: 220px;
+  height: 30px;
+  padding: 2px 8px;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: var(--background-primary);
+  color: var(--text-normal);
+  font-size: 12px;
+}
+.fc-tasks-quick-input {
+  flex: 1 1 220px;
+  min-width: 160px;
+  height: 30px;
+  padding: 4px 10px;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: var(--background-primary);
+  color: var(--text-normal);
+  font-size: 12.5px;
+}
+.fc-task-note-search {
+  margin-bottom: 4px;
 }
 .fc-task-row-meta {
   display: flex;

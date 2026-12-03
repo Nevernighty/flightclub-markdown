@@ -9,7 +9,7 @@ const { MarkdownView, Menu, Modal, Notice, Platform, Plugin, TFile, TFolder, req
 /*__FC_PLUGIN_UPDATE__*/
 /*__FC_MARKDOWN_MEDIA__*/
 /*__FC_MARKDOWN_DIFF__*/
-const PLUGIN_VERSION = "1.17.1";
+const PLUGIN_VERSION = "1.17.2";
 const SHARED_FOLDER = "FlightClub Shared/";
 const SYNC_ARCHIVE_PREFIX = "FlightClub Sync Archive";
 const SYNC_ARCHIVE_PATH_RE = /^(?:(?:інше|other)\/)?(?:00\s+)?FlightClub Sync Archive(?:\/|$)/iu;
@@ -3390,6 +3390,22 @@ class FlightClubDockView extends BaseItemView {
   }
 }
 
+const FC_MD_TASK_LINE_RE = /^(\s*(?:>\s*)*(?:[-*+]|\d+[.)])\s+)\[([ xXхХ])\](\s+)(.+)$/;
+
+function fcBuildMarkdownTaskLine({ prefix = "- ", done = false, text = "", assignee = "", dueDate = "", dueTime = "", priority = "medium", extraTail = "" } = {}) {
+  const cleanPrefix = prefix.endsWith(" ") ? prefix : `${prefix} `;
+  const mark = done ? "x" : " ";
+  const cleanText = String(text || "").replace(/[\r\n]+/g, " ").replace(/\s+/g, " ").trim();
+  const parts = [`${cleanPrefix}[${mark}] ${cleanText}`];
+  if (assignee && String(assignee).trim()) parts.push(`[assignee:: ${String(assignee).trim()}]`);
+  if (dueDate && /^\d{4}-\d{2}-\d{2}$/.test(dueDate)) {
+    parts.push(`[due:: ${dueDate}${dueTime && /^\d{2}:\d{2}$/.test(dueTime) ? " " + dueTime : ""}]`);
+  }
+  if (priority === "high" || priority === "low") parts.push(`[priority:: ${priority}]`);
+  if (extraTail && String(extraTail).trim()) parts.push(String(extraTail).trim());
+  return parts.join(" ");
+}
+
 function fcParseMarkdownTasks(content, filePath = "", projectTitle = "") {
   const lines = String(content || "").replace(/\r\n?/g, "\n").split("\n");
   const tasks = [];
@@ -3408,23 +3424,44 @@ function fcParseMarkdownTasks(content, filePath = "", projectTitle = "") {
       continue;
     }
     if (inFence) continue;
-    const m = /^(\s*[-*+]\s+)\[([ xX])\]\s+(.+)$/.exec(raw);
+    const m = FC_MD_TASK_LINE_RE.exec(raw);
     if (!m) continue;
-    const done = m[2].toLowerCase() === "x";
-    let body = m[3].trim();
+    const done = /^[xXхХ]$/.test(m[2]);
+    let body = m[4].trim();
     let assignee = "";
+    let assigneeUserId = "";
     let dueDate = "";
     let dueTime = "";
     let priority = "medium";
+    let blockRefTail = "";
+
+    const blockRefMatch = /(\s+\^[\p{L}\p{N}_-]+)\s*$/u.exec(body);
+    if (blockRefMatch) {
+      blockRefTail = blockRefMatch[1].trim();
+      body = body.slice(0, -blockRefMatch[0].length).trim();
+    }
 
     const assigneeField = /\[assignee::\s*([^\]]+)\]/i.exec(body);
     if (assigneeField) {
-      assignee = assigneeField[1].replace(/^\[\[|\]\]$/g, "").split("|").pop().trim();
+      const rawAsg = assigneeField[1].trim();
+      const userTok = /^\[\[user:([0-9a-f-]{36})\|([^\]]+)\]\]$/i.exec(rawAsg);
+      if (userTok) {
+        assigneeUserId = userTok[1].toLowerCase();
+        assignee = userTok[2].trim();
+      } else {
+        assignee = rawAsg.replace(/^\[\[|\]\]$/g, "").split("|").pop().trim();
+      }
       body = body.replace(assigneeField[0], " ");
     } else {
-      const atMention = /(?:^|\s)@([\p{L}\p{N}._-]{2,40}(?:\s+[\p{L}\p{N}._-]{2,40})?)/u.exec(body);
-      if (atMention && !/^\d{4}-\d{2}-\d{2}/.test(atMention[1])) {
-        assignee = atMention[1].trim();
+      const userTokenHit = /\[\[user:([0-9a-f-]{36})\|([^\]]+)\]\]/i.exec(body);
+      if (userTokenHit) {
+        assigneeUserId = userTokenHit[1].toLowerCase();
+        assignee = userTokenHit[2].trim();
+      } else {
+        const atMention = /(?:^|\s)@([\p{L}][\p{L}\p{N}._-]{1,39}(?:\s+[\p{L}][\p{L}._-]{1,39})?)/u.exec(body);
+        if (atMention) {
+          assignee = atMention[1].trim();
+        }
       }
     }
 
@@ -3434,16 +3471,29 @@ function fcParseMarkdownTasks(content, filePath = "", projectTitle = "") {
       dueTime = dueField[2] || "";
       body = body.replace(dueField[0], " ");
     } else {
-      const emojiDue = /(?:📅|🗓️?)\s*(\d{4}-\d{2}-\d{2})(?:\s+(\d{2}:\d{2}))?/u.exec(body);
-      if (emojiDue) {
-        dueDate = emojiDue[1];
-        dueTime = emojiDue[2] || "";
-        body = body.replace(emojiDue[0], " ");
+      const dueUkField = /\[due::\s*(\d{2})\.(\d{2})\.(20\d{2})(?:\s+(\d{2}:\d{2}))?\]/i.exec(body);
+      if (dueUkField) {
+        dueDate = `${dueUkField[3]}-${dueUkField[2]}-${dueUkField[1]}`;
+        dueTime = dueUkField[4] || "";
+        body = body.replace(dueUkField[0], " ");
       } else {
-        const plainDue = /\b(20\d{2}-\d{2}-\d{2})(?:\s+(\d{2}:\d{2}))?\b/.exec(body);
-        if (plainDue) {
-          dueDate = plainDue[1];
-          dueTime = plainDue[2] || "";
+        const emojiDue = /(?:📅|🗓️?)\s*(\d{4}-\d{2}-\d{2})(?:\s+(\d{2}:\d{2}))?/u.exec(body);
+        if (emojiDue) {
+          dueDate = emojiDue[1];
+          dueTime = emojiDue[2] || "";
+          body = body.replace(emojiDue[0], " ");
+        } else {
+          const plainDue = /\b(20\d{2}-\d{2}-\d{2})(?:\s+(\d{2}:\d{2}))?\b/.exec(body);
+          if (plainDue) {
+            dueDate = plainDue[1];
+            dueTime = plainDue[2] || "";
+          } else {
+            const ukPlainDue = /\b(\d{2})\.(\d{2})\.(20\d{2})(?:\s+(\d{2}:\d{2}))?\b/.exec(body);
+            if (ukPlainDue && +ukPlainDue[2] >= 1 && +ukPlainDue[2] <= 12 && +ukPlainDue[1] >= 1 && +ukPlainDue[1] <= 31) {
+              dueDate = `${ukPlainDue[3]}-${ukPlainDue[2]}-${ukPlainDue[1]}`;
+              dueTime = ukPlainDue[4] || "";
+            }
+          }
         }
       }
     }
@@ -3472,14 +3522,17 @@ function fcParseMarkdownTasks(content, filePath = "", projectTitle = "") {
       filePath,
       projectTitle,
       line: i,
+      prefix: m[1],
       done,
-      text: body || m[3].trim(),
+      text: body || m[4].trim(),
       raw: raw,
       assignee,
+      assigneeUserId,
       dueDate,
       dueTime,
       dueMs: Number.isFinite(dueMs) ? dueMs : null,
       priority,
+      blockRefTail,
     });
   }
   return tasks;
@@ -4128,6 +4181,49 @@ module.exports = class FlightClubMarkdown extends Plugin {
       name: "Відкрити блокнот (00 блокнот)",
       callback: () => void this.openNotebookFile(),
     });
+    this.addCommand({
+      id: "add-markdown-task",
+      name: "Додати задачу [ ] у нотатку Markdown",
+      hotkeys: [{ modifiers: ["Alt", "Shift"], key: "T" }],
+      callback: () => {
+        const view = typeof MarkdownView === "function" ? this.app?.workspace?.getActiveViewOfType?.(MarkdownView) : null;
+        const file = view?.file || this.activeNote?.() || null;
+        const sel = view?.editor?.getSelection?.()?.trim?.() || "";
+        this.openQuickTaskModal({
+          defaultProjectPath: file?.path || "",
+          initialText: sel,
+          editor: view?.editor || null,
+        });
+      },
+    });
+    this.addCommand({
+      id: "open-my-tasks-view",
+      name: "Відкрити задачі FlightClub ([ ] у Markdown)",
+      callback: () => void this.activateZoneGraphView("domains", { layout: "tasks" }),
+    });
+    if (typeof this.app?.workspace?.on === "function") {
+      try {
+        this.registerEvent(
+          this.app.workspace.on("editor-menu", (menu, editor, info) => {
+            const file = info?.file ?? this.activeNote?.();
+            if (!file || !/\.md$/i.test(file.path || "")) return;
+            const sel = editor?.getSelection?.()?.trim?.() || "";
+            menu.addItem((item) =>
+              item
+                .setTitle("Додати задачу [ ]")
+                .setIcon("check-square")
+                .onClick(() =>
+                  this.openQuickTaskModal({
+                    defaultProjectPath: file.path,
+                    initialText: sel,
+                    editor,
+                  }),
+                ),
+            );
+          }),
+        );
+      } catch {}
+    }
     this.addCommand({
       id: "manage-team-plugins",
       name: "ADMAX: Налаштувати спільні плагіни команди",
@@ -13962,9 +14058,11 @@ module.exports = class FlightClubMarkdown extends Plugin {
   notifyGraphViewsVaultChanged() {
     if (typeof clearTimeout === "function") clearTimeout(this._graphAutoRefreshTimer);
     if (typeof setTimeout !== "function") return;
-    this._graphAutoRefreshTimer = setTimeout(() => {
+    this._graphAutoRefreshTimer = setTimeout(async () => {
       if (!this.alive) return;
       try {
+        await this.refreshVaultTasksCache?.();
+        if (!this.alive) return;
         const leaves = this.app?.workspace?.getLeavesOfType?.(ZONE_GRAPH_VIEW_TYPE) || [];
         for (const leaf of leaves) {
           leaf?.view?.graphController?.rebuild?.({ preserveViewport: true });
@@ -13975,13 +14073,14 @@ module.exports = class FlightClubMarkdown extends Plugin {
           }
         }
       } catch {}
-    }, 240);
+    }, 200);
   }
 
   async refreshVaultTasksCache(files = null) {
     if (!this.app?.vault) return false;
     if (!this._noteTasksCache) this._noteTasksCache = new Map();
-    const list = Array.isArray(files)
+    const isPartial = Array.isArray(files);
+    const list = isPartial
       ? files
       : (typeof this.app.vault.getMarkdownFiles === "function" ? this.app.vault.getMarkdownFiles() : []);
     const readFn = typeof this.app.vault.cachedRead === "function"
@@ -13998,7 +14097,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       seen.add(f.path);
       const mtime = Number(f?.stat?.mtime || 0);
       const cached = this._noteTasksCache.get(f.path);
-      if (cached && mtime > 0 && cached.mtime === mtime) continue;
+      if (!isPartial && cached && mtime > 0 && cached.mtime === mtime) continue;
       try {
         const text = await readFn(f);
         const basename = f.basename || f.path.split("/").pop()?.replace(/\.md$/i, "") || f.path;
@@ -14009,8 +14108,10 @@ module.exports = class FlightClubMarkdown extends Plugin {
         if (prevSig !== nextSig) changed = true;
       } catch { /* ignore unreadable file */ }
     }
-    for (const key of [...this._noteTasksCache.keys()]) {
-      if (!seen.has(key)) { this._noteTasksCache.delete(key); changed = true; }
+    if (!isPartial) {
+      for (const key of [...this._noteTasksCache.keys()]) {
+        if (!seen.has(key)) { this._noteTasksCache.delete(key); changed = true; }
+      }
     }
     return changed;
   }
@@ -14023,8 +14124,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
       if (lineIdx < 0 || lineIdx >= lines.length) return raw;
       const target = lines[lineIdx];
       const updated = nextDone
-        ? target.replace(/^(\s*[-*+]\s+)\[[ ]\]/, "$1[x]")
-        : target.replace(/^(\s*[-*+]\s+)\[[xX]\]/, "$1[ ]");
+        ? target.replace(/^(\s*(?:>\s*)*(?:[-*+]|\d+[.)])\s+)\[[ ]\]/, "$1[x]")
+        : target.replace(/^(\s*(?:>\s*)*(?:[-*+]|\d+[.)])\s+)\[[xXхХ]\]/, "$1[ ]");
       if (updated === target) return raw;
       lines[lineIdx] = updated;
       return lines.join("\n");
@@ -14039,6 +14140,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
         return false;
       }
       this._noteTasksCache?.delete?.(filePath);
+      await this.refreshVaultTasksCache?.([file]);
       if (this.isPathInDriveRoot?.(file.path)) {
         this.dirtyDriveFiles ??= new Set();
         this.dirtyDriveFiles.add(file.path);
@@ -14048,6 +14150,368 @@ module.exports = class FlightClubMarkdown extends Plugin {
     } catch {
       return false;
     }
+  }
+
+  async updateMarkdownTaskLine(filePath, lineIdx, patch = {}) {
+    const file = this.app?.vault?.getAbstractFileByPath?.(filePath);
+    if (!file || (typeof TFile === "function" && !(file instanceof TFile))) return { ok: false };
+    let updatedTaskText = "";
+    const mutate = (raw) => {
+      const lines = String(raw || "").split(/\r?\n/);
+      if (lineIdx < 0 || lineIdx >= lines.length) return raw;
+      const curParsed = fcParseMarkdownTasks(lines[lineIdx], filePath, "")[0];
+      if (!curParsed) return raw;
+      const nextDone = typeof patch.done === "boolean" ? patch.done : curParsed.done;
+      const nextText = typeof patch.text === "string" && patch.text.trim() ? patch.text.trim() : curParsed.text;
+      const nextAssignee = typeof patch.assignee === "string" ? patch.assignee.trim() : curParsed.assignee;
+      const nextDueDate = typeof patch.dueDate === "string" ? patch.dueDate.trim() : curParsed.dueDate;
+      const nextDueTime = typeof patch.dueTime === "string" ? patch.dueTime.trim() : curParsed.dueTime;
+      const nextPriority = typeof patch.priority === "string" ? patch.priority : curParsed.priority;
+      updatedTaskText = nextText;
+      lines[lineIdx] = fcBuildMarkdownTaskLine({
+        prefix: curParsed.prefix || "- ",
+        done: nextDone,
+        text: nextText,
+        assignee: nextAssignee,
+        dueDate: nextDueDate,
+        dueTime: nextDueTime,
+        priority: nextPriority,
+        extraTail: curParsed.blockRefTail || "",
+      });
+      return lines.join("\n");
+    };
+    try {
+      if (typeof this.app?.vault?.process === "function") {
+        await this.app.vault.process(file, mutate);
+      } else if (typeof this.app?.vault?.read === "function" && typeof this.app?.vault?.modify === "function") {
+        const cur = await this.app.vault.read(file);
+        await this.app.vault.modify(file, mutate(cur));
+      } else {
+        return { ok: false };
+      }
+      this._noteTasksCache?.delete?.(filePath);
+      await this.refreshVaultTasksCache?.([file]);
+      if (this.isPathInDriveRoot?.(file.path)) {
+        this.dirtyDriveFiles ??= new Set();
+        this.dirtyDriveFiles.add(file.path);
+        this.scheduleDriveSync?.(file.path);
+      }
+      if (patch.notify && patch.assigneeUserId && this.vaultConfig?.taskNotifyEnabled !== false) {
+        await this.sendTaskAssignmentNotification({
+          assigneeUserId: patch.assigneeUserId,
+          taskText: updatedTaskText || patch.text || "Задача",
+          projectTitle: file.basename || filePath.split("/").pop()?.replace(/\.md$/i, "") || "",
+          projectPath: file.path,
+          dueDate: patch.dueDate || "",
+          priority: patch.priority || "medium",
+        });
+      }
+      this.notifyGraphViewsVaultChanged?.();
+      return { ok: true };
+    } catch {
+      return { ok: false };
+    }
+  }
+
+  getObsidianTaskAssignees() {
+    const list = Array.isArray(this.obsidianActiveUsers) ? [...this.obsidianActiveUsers] : [];
+    const myName = String(this.vaultConfig?.pairedUser || "").trim();
+    const myId = this.vaultConfig?.pairedUserId || "";
+    if (myName && !list.some((u) => (myId && u.id === myId) || u.name.toLowerCase() === myName.toLowerCase())) {
+      list.unshift({ id: myId || "", name: myName, avatarUrl: this.accountAvatarUrl || null, roleLabel: this.vaultConfig?.pairedRole || "Команда" });
+    }
+    return list;
+  }
+
+  listTaskTargetNotes(preferredPool = null) {
+    const activePath = this.activeNote?.()?.path || "";
+    const rawList = Array.isArray(preferredPool) && preferredPool.length
+      ? preferredPool.filter((n) => n && n.path && /\.md$/i.test(n.path))
+      : (typeof this.app?.vault?.getMarkdownFiles === "function"
+          ? this.app.vault.getMarkdownFiles()
+              .filter((f) => f?.path && !isSyncArchivePath(f.path) && !/(?:^|\/)(?:\.trash|Templates?|Шаблони|03 google drive import)\//i.test(f.path))
+              .map((f) => {
+                const cache = this.app?.metadataCache?.getFileCache?.(f) || null;
+                const tags = extractObsidianNoteTags(f, cache?.frontmatter || null, cache, false);
+                return {
+                  path: f.path,
+                  title: f.basename || f.path.split("/").pop()?.replace(/\.md$/i, "") || f.path,
+                  tags,
+                };
+              })
+          : []);
+    return [...rawList].sort((a, b) => {
+      if (a.path === activePath && b.path !== activePath) return -1;
+      if (b.path === activePath && a.path !== activePath) return 1;
+      const aNb = /00\s*блокнот/iu.test(a.title || a.path);
+      const bNb = /00\s*блокнот/iu.test(b.title || b.path);
+      if (aNb !== bNb) return aNb ? -1 : 1;
+      const aProj = Array.isArray(a.tags) && a.tags.includes("project");
+      const bProj = Array.isArray(b.tags) && b.tags.includes("project");
+      if (aProj !== bProj) return aProj ? -1 : 1;
+      return String(a.title || a.path).localeCompare(String(b.title || b.path), "uk");
+    });
+  }
+
+  openQuickTaskModal({ defaultProjectPath = "", defaultAssignee = "", defaultDueIso = "", initialText = "", editor = null, notesPool = null, onSaved = null } = {}) {
+    const plugin = this;
+    const allNotes = plugin.listTaskTargetNotes(notesPool);
+    const activePath = defaultProjectPath || plugin.activeNote?.()?.path || allNotes[0]?.path || "";
+    const obsidianUsers = plugin.getObsidianTaskAssignees();
+    void plugin.loadObsidianActiveUsers?.().then(() => {});
+    plugin.dialog?.close();
+    const modal = new Modal(plugin.app);
+    plugin.dialog = modal;
+    modal.onOpen = () => {
+      modal.titleEl?.setText?.("Нова задача [ ]");
+      const root = modal.contentEl.createDiv({ cls: "fc-task-create-modal", attr: { "data-fc-create-task-modal": "" } });
+
+      const textF = root.createEl("label", { cls: "fc-deck-field" });
+      textF.createSpan({ text: "Задача (- [ ])" });
+      const textIn = textF.createEl("input", {
+        attr: { type: "text", placeholder: "Що потрібно зробити…", "data-fc-task-text": "" },
+      });
+      if (initialText) textIn.value = initialText;
+
+      const metaGrid = root.createDiv({ cls: "fc-task-meta-grid" });
+      const projF = metaGrid.createDiv({ cls: "fc-deck-field" });
+      projF.createSpan({ text: "Нотатка або проєкт (.md)" });
+      const noteFilterIn = projF.createEl("input", {
+        cls: "fc-task-note-search",
+        attr: { type: "search", placeholder: "Пошук нотатки або проєкту…", "data-fc-task-note-filter": "" },
+      });
+      const projSel = projF.createEl("select", { attr: { "data-fc-task-project": "" } });
+      let selectedNotePath = activePath;
+      const populateNotes = (q = "") => {
+        const prev = projSel.value || selectedNotePath;
+        projSel.empty?.();
+        const needle = q.trim().toLocaleLowerCase("uk");
+        const matches = allNotes.filter((n) => !needle || `${n.title} ${n.path}`.toLocaleLowerCase("uk").includes(needle));
+        for (const n of matches.slice(0, 250)) {
+          const isProj = Array.isArray(n.tags) && n.tags.includes("project");
+          const folderShort = n.path.includes("/") ? n.path.slice(0, n.path.lastIndexOf("/")).split("/").pop() : "";
+          const label = isProj
+            ? `${n.title} · #project`
+            : folderShort
+              ? `${n.title} · ${folderShort}`
+              : n.title;
+          const opt = projSel.createEl("option", { text: label, attr: { value: n.path } });
+          if (n.path === prev) opt.selected = true;
+        }
+        if (projSel.value) selectedNotePath = projSel.value;
+      };
+      populateNotes("");
+      projSel.addEventListener("change", () => { selectedNotePath = projSel.value; });
+      noteFilterIn.addEventListener("input", () => populateNotes(noteFilterIn.value));
+
+      const asgF = metaGrid.createEl("label", { cls: "fc-deck-field" });
+      asgF.createSpan({ text: "Виконавець (команда Obsidian)" });
+      const asgSel = asgF.createEl("select", { attr: { "data-fc-task-assignee": "" } });
+      asgSel.createEl("option", { text: "Без виконавця", attr: { value: "" } });
+      for (const u of obsidianUsers) {
+        const opt = asgSel.createEl("option", {
+          text: u.roleLabel ? `${u.name} · ${u.roleLabel}` : u.name,
+          attr: { value: u.name, "data-user-id": u.id || "" },
+        });
+        if (defaultAssignee && u.name.toLowerCase() === defaultAssignee.toLowerCase()) opt.selected = true;
+      }
+
+      let insertAtCursorMode = Boolean(editor && activePath && selectedNotePath === activePath);
+      let cursorCb = null;
+      if (editor && activePath) {
+        const modeRow = root.createEl("label", { cls: "fc-settings-check-row" });
+        cursorCb = modeRow.createEl("input", { attr: { type: "checkbox", "data-fc-task-at-cursor": "" } });
+        cursorCb.checked = insertAtCursorMode;
+        modeRow.createSpan({ text: "Вставити - [ ] прямо на місці курсора у відкритій нотатці" });
+      }
+
+      const prioWrap = root.createDiv({ cls: "fc-task-prio-row" });
+      prioWrap.createSpan({ text: "Пріоритет", cls: "fc-deck-field-lbl" });
+      let selectedPriority = "medium";
+      const prioBtns = new Map();
+      const prioGrp = prioWrap.createDiv({ cls: "fc-task-prio-group", attr: { role: "group", "aria-label": "Пріоритет" } });
+      for (const [pKey, pLbl] of [["low", "Низький"], ["medium", "Середній"], ["high", "Високий"]]) {
+        const pb = prioGrp.createEl("button", {
+          text: pLbl,
+          cls: `fc-task-prio-btn is-${pKey}` + (selectedPriority === pKey ? " is-active" : ""),
+          attr: { type: "button", "data-fc-task-prio": pKey, "aria-pressed": String(selectedPriority === pKey) },
+        });
+        pb.addEventListener("click", () => {
+          selectedPriority = pKey;
+          for (const [k, b] of prioBtns) {
+            b.classList.toggle("is-active", k === pKey);
+            b.setAttribute("aria-pressed", String(k === pKey));
+          }
+        });
+        prioBtns.set(pKey, pb);
+      }
+
+      const dueBox = root.createDiv({ cls: "fc-task-due-picker", attr: { "data-fc-task-due-picker": "" } });
+      const todayDate = new Date();
+      const fmtIso = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+      const todayIso = fmtIso(todayDate);
+      const tomorrowDate = new Date(todayDate.getTime() + 86_400_000);
+      const tomorrowIso = fmtIso(tomorrowDate);
+      let selectedDueIso = /^\d{4}-\d{2}-\d{2}$/.test(defaultDueIso) ? defaultDueIso : "";
+      let pickerMonth = selectedDueIso
+        ? new Date(Number(selectedDueIso.slice(0, 4)), Number(selectedDueIso.slice(5, 7)) - 1, 1)
+        : new Date(todayDate.getFullYear(), todayDate.getMonth(), 1);
+
+      const dueHeader = dueBox.createDiv({ cls: "fc-task-due-head" });
+      dueHeader.createSpan({ text: "Дедлайн", cls: "fc-deck-field-lbl" });
+      const quickDue = dueHeader.createDiv({ cls: "fc-task-due-quick" });
+      const dueReadout = dueHeader.createSpan({
+        text: selectedDueIso ? `${selectedDueIso.slice(8, 10)}.${selectedDueIso.slice(5, 7)}.${selectedDueIso.slice(0, 4)}` : "Без дати",
+        cls: "fc-task-due-readout",
+      });
+      const timeIn = dueHeader.createEl("input", {
+        cls: "fc-task-time-input",
+        attr: { type: "time", "aria-label": "Час", title: "Час (необов’язково)", "data-fc-task-due-time": "" },
+      });
+      const dueGridHost = dueBox.createDiv({ cls: "fc-task-mini-cal" });
+
+      const setDue = (iso) => {
+        selectedDueIso = iso;
+        dueReadout.setText(iso ? `${iso.slice(8, 10)}.${iso.slice(5, 7)}.${iso.slice(0, 4)}` : "Без дати");
+        renderMiniCal();
+      };
+      const mkQuick = (lbl, iso) => {
+        const qb = quickDue.createEl("button", { text: lbl, cls: "fc-zgraph-mini-pill", attr: { type: "button", "data-fc-due-quick": iso || "none" } });
+        qb.addEventListener("click", () => setDue(iso));
+      };
+      mkQuick("Сьогодні", todayIso);
+      mkQuick("Завтра", tomorrowIso);
+      mkQuick("Очистити", "");
+
+      function renderMiniCal() {
+        dueGridHost.empty?.();
+        const nav = dueGridHost.createDiv({ cls: "fc-task-mini-cal-nav" });
+        const prevB = nav.createEl("button", { text: "‹", cls: "fc-zgraph-mini-pill", attr: { type: "button", "aria-label": "Попередній місяць" } });
+        nav.createSpan({
+          text: new Intl.DateTimeFormat("uk-UA", { month: "long", year: "numeric" }).format(pickerMonth),
+          cls: "fc-task-mini-cal-title",
+        });
+        const nextB = nav.createEl("button", { text: "›", cls: "fc-zgraph-mini-pill", attr: { type: "button", "aria-label": "Наступний місяць" } });
+        prevB.addEventListener("click", () => { pickerMonth = new Date(pickerMonth.getFullYear(), pickerMonth.getMonth() - 1, 1); renderMiniCal(); });
+        nextB.addEventListener("click", () => { pickerMonth = new Date(pickerMonth.getFullYear(), pickerMonth.getMonth() + 1, 1); renderMiniCal(); });
+
+        const wdRow = dueGridHost.createDiv({ cls: "fc-task-mini-cal-grid is-head" });
+        for (const wd of ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Нд"]) wdRow.createSpan({ text: wd, cls: "fc-task-mini-cal-wd" });
+
+        const cells = dueGridHost.createDiv({ cls: "fc-task-mini-cal-grid" });
+        const y = pickerMonth.getFullYear();
+        const m = pickerMonth.getMonth();
+        const firstDow = (new Date(y, m, 1).getDay() + 6) % 7;
+        const daysInMonth = new Date(y, m + 1, 0).getDate();
+        for (let i = 0; i < firstDow; i++) cells.createSpan({ cls: "fc-task-mini-cal-blank" });
+        for (let day = 1; day <= daysInMonth; day++) {
+          const iso = `${y}-${String(m + 1).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+          const cb = cells.createEl("button", {
+            text: String(day),
+            cls: "fc-task-mini-cal-day" + (iso === selectedDueIso ? " is-selected" : "") + (iso === todayIso ? " is-today" : ""),
+            attr: { type: "button", "data-fc-due-day": iso },
+          });
+          cb.addEventListener("click", () => setDue(iso));
+        }
+      }
+      renderMiniCal();
+
+      const qStart = plugin.vaultConfig?.taskNotifyQuietStart ?? 22;
+      const qEnd = plugin.vaultConfig?.taskNotifyQuietEnd ?? 9;
+      const notifyRow = root.createEl("label", { cls: "fc-settings-check-row fc-task-notify-row" });
+      const notifyCb = notifyRow.createEl("input", { attr: { type: "checkbox", "data-fc-task-notify": "" } });
+      notifyCb.checked = plugin.vaultConfig?.taskNotifyEnabled !== false;
+      notifyRow.createSpan({
+        text: `Сповістити виконавця у WhatsApp (тихі години ${String(qStart).padStart(2, "0")}:00 → ${String(qEnd).padStart(2, "0")}:00 Київ, дайджест)`,
+      });
+
+      const actions = root.createDiv({ cls: "fc-conflict-actions" });
+      const createBtn = actions.createEl("button", {
+        text: "Додати задачу",
+        cls: "mod-cta fc-deck-btn",
+        attr: { type: "button", "data-fc-task-submit": "" },
+      });
+      const cancelBtn = actions.createEl("button", { text: "Скасувати", cls: "fc-deck-btn", attr: { type: "button" } });
+      cancelBtn.addEventListener("click", () => modal.close());
+
+      const doAdd = async () => {
+        const txt = textIn.value.trim();
+        const targetPath = projSel.value;
+        if (!txt) { new Notice("Введіть текст задачі."); textIn.focus?.(); return; }
+        if (!targetPath) { new Notice("Оберіть нотатку для задачі."); return; }
+        createBtn.disabled = true;
+        const selOpt = asgSel.selectedOptions?.[0];
+        const assigneeName = asgSel.value.trim();
+        const assigneeUserId = selOpt?.getAttribute?.("data-user-id") || "";
+        try {
+          if (cursorCb?.checked && editor && targetPath === activePath && typeof editor.replaceSelection === "function") {
+            const formatted = fcBuildMarkdownTaskLine({
+              prefix: "- ",
+              done: false,
+              text: txt,
+              assignee: assigneeName,
+              dueDate: selectedDueIso,
+              dueTime: timeIn.value || "",
+              priority: selectedPriority,
+            });
+            const curCursor = editor.getCursor?.();
+            const curLineTxt = curCursor && typeof editor.getLine === "function" ? editor.getLine(curCursor.line) : "";
+            const prefixNewline = curLineTxt && curLineTxt.trim() && !editor.getSelection?.() ? "\n" : "";
+            editor.replaceSelection(`${prefixNewline}${formatted}\n`);
+            if (notifyCb.checked && assigneeUserId && plugin.vaultConfig?.taskNotifyEnabled !== false) {
+              await plugin.sendTaskAssignmentNotification({
+                assigneeUserId,
+                taskText: txt,
+                projectTitle: targetPath.split("/").pop()?.replace(/\.md$/i, "") || "",
+                projectPath: targetPath,
+                dueDate: selectedDueIso ? `${selectedDueIso}${timeIn.value ? " " + timeIn.value : ""}` : "",
+                priority: selectedPriority,
+              });
+            }
+            new Notice("Задачу [ ] вставлено у нотатку.");
+            modal.close();
+            plugin.notifyGraphViewsVaultChanged?.();
+            onSaved?.();
+            return;
+          }
+          const res = await plugin.appendMarkdownTask(targetPath, {
+            text: txt,
+            assignee: assigneeName,
+            assigneeUserId,
+            dueDate: selectedDueIso,
+            dueTime: timeIn.value || "",
+            priority: selectedPriority,
+            notify: notifyCb.checked && Boolean(assigneeUserId),
+          });
+          if (!res.ok) {
+            new Notice(res.error || "Не вдалося додати задачу.");
+            createBtn.disabled = false;
+            return;
+          }
+          if (res.notifyResult?.queued) {
+            new Notice(res.notifyResult.quietDeferred
+              ? "Задачу додано. WhatsApp-сповіщення доставиться вранці після тихих годин."
+              : res.notifyResult.coalesced
+                ? "Задачу додано у спільний WhatsApp-дайджест виконавця."
+                : "Задачу додано та заплановано WhatsApp-сповіщення.");
+          } else {
+            new Notice("Задачу [ ] додано у нотатку.");
+          }
+          modal.close();
+          await plugin.refreshVaultTasksCache?.();
+          plugin.notifyGraphViewsVaultChanged?.();
+          onSaved?.();
+        } catch {
+          createBtn.disabled = false;
+          new Notice("Помилка при додаванні задачі.");
+        }
+      };
+      createBtn.addEventListener("click", () => void doAdd());
+      textIn.addEventListener("keydown", (ev) => { if (ev.key === "Enter") { ev.preventDefault(); void doAdd(); } });
+      textIn.focus?.();
+    };
+    modal.onClose = () => { if (plugin.dialog === modal) plugin.dialog = null; modal.contentEl?.empty?.(); };
+    modal.open();
   }
 
   async sendTaskAssignmentNotification({ assigneeUserId, taskText, projectTitle = "", projectPath = "", dueDate = "", priority = "medium" }) {
@@ -14574,6 +15038,15 @@ module.exports = class FlightClubMarkdown extends Plugin {
       }
       const cachedTasksEntry = this._noteTasksCache?.get?.(f.path);
       const noteTasks = Array.isArray(cachedTasksEntry?.tasks) ? cachedTasksEntry.tasks : [];
+      let effStartMs = timelineSpan.startMs;
+      let effEndMs = timelineSpan.endMs;
+      if (!Number.isFinite(effStartMs) && noteTasks.length) {
+        const datedTaskMs = noteTasks.map((t) => t.dueMs).filter((ms) => Number.isFinite(ms));
+        if (datedTaskMs.length) {
+          effStartMs = Math.min(...datedTaskMs);
+          effEndMs = Math.max(...datedTaskMs);
+        }
+      }
 
       rawRecords.push({
         id: f.path,
@@ -14590,8 +15063,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
         statusLabel: statusMeta ? `${statusMeta.dot} ${statusMeta.label}` : "",
         dateInfo,
         dateLabel: dateInfo ? `${dateInfo.source}: ${dateInfo.label}` : "",
-        startMs: timelineSpan.startMs,
-        endMs: timelineSpan.endMs,
+        startMs: effStartMs,
+        endMs: effEndMs,
         redlineMs: timelineSpan.redlineMs,
         projectStartIso: timelineSpan.projectStartIso,
         projectDeadlineIso: timelineSpan.projectDeadlineIso,
@@ -15613,8 +16086,9 @@ module.exports = class FlightClubMarkdown extends Plugin {
       return new Date(Date.UTC(n.getUTCFullYear(), n.getUTCMonth(), 1));
     })();
     let calendarMode = "month";
+    let calShowDone = false;
     let tasksShowDone = false;
-    let tasksScopeAll = false;
+    let tasksScopeMode = "auto";
     let tasksPriorityFilter = "all";
     let activeAssigneeFilter = "";
     const forces = { center: 0.45, repel: 1.0, link: 1.0, distance: 85 };
@@ -16443,199 +16917,16 @@ module.exports = class FlightClubMarkdown extends Plugin {
       modal.open();
     };
 
-    const openCreateTaskModal = ({ defaultProjectPath = "", defaultAssignee = "" } = {}) => {
-      const notes = (model?.rawRecords || []).filter((n) => n && n.path && /\.md$/i.test(n.path));
-      const projectNotes = notes.filter((n) => (n.tags || []).includes("project") || n.path === defaultProjectPath);
-      const selectableNotes = projectNotes.length ? projectNotes : notes;
-      const obsidianUsers = getObsidianAssigneeOptions();
-      plugin.dialog?.close();
-      const modal = new Modal(plugin.app);
-      plugin.dialog = modal;
-      modal.onOpen = () => {
-        modal.titleEl?.setText?.("Нова задача");
-        const root = modal.contentEl.createDiv({ cls: "fc-task-create-modal", attr: { "data-fc-create-task-modal": "" } });
-
-        const textF = root.createEl("label", { cls: "fc-deck-field" });
-        textF.createSpan({ text: "Задача" });
-        const textIn = textF.createEl("input", {
-          attr: { type: "text", placeholder: "Що потрібно зробити…", "data-fc-task-text": "" },
-        });
-
-        const metaGrid = root.createDiv({ cls: "fc-task-meta-grid" });
-        const projF = metaGrid.createEl("label", { cls: "fc-deck-field" });
-        projF.createSpan({ text: "Проєкт / нотатка" });
-        const projSel = projF.createEl("select", { attr: { "data-fc-task-project": "" } });
-        for (const n of selectableNotes.slice(0, 200)) {
-          const opt = projSel.createEl("option", { text: n.title, attr: { value: n.path } });
-          if (n.path === defaultProjectPath) opt.selected = true;
-        }
-
-        const asgF = metaGrid.createEl("label", { cls: "fc-deck-field" });
-        asgF.createSpan({ text: "Виконавець (команда Obsidian)" });
-        const asgSel = asgF.createEl("select", { attr: { "data-fc-task-assignee": "" } });
-        asgSel.createEl("option", { text: "Без виконавця", attr: { value: "" } });
-        for (const u of obsidianUsers) {
-          const opt = asgSel.createEl("option", {
-            text: u.roleLabel ? `${u.name} · ${u.roleLabel}` : u.name,
-            attr: { value: u.name, "data-user-id": u.id || "" },
-          });
-          if (defaultAssignee && u.name.toLowerCase() === defaultAssignee.toLowerCase()) opt.selected = true;
-        }
-
-        // Priority selector
-        const prioWrap = root.createDiv({ cls: "fc-task-prio-row" });
-        prioWrap.createSpan({ text: "Пріоритет", cls: "fc-deck-field-lbl" });
-        let selectedPriority = "medium";
-        const prioBtns = new Map();
-        const prioGrp = prioWrap.createDiv({ cls: "fc-task-prio-group", attr: { role: "group", "aria-label": "Пріоритет" } });
-        for (const [pKey, pLbl] of [["low", "Низький"], ["medium", "Середній"], ["high", "Високий"]]) {
-          const pb = prioGrp.createEl("button", {
-            text: pLbl,
-            cls: `fc-task-prio-btn is-${pKey}` + (selectedPriority === pKey ? " is-active" : ""),
-            attr: { type: "button", "data-fc-task-prio": pKey, "aria-pressed": String(selectedPriority === pKey) },
-          });
-          pb.addEventListener("click", () => {
-            selectedPriority = pKey;
-            for (const [k, b] of prioBtns) {
-              b.classList.toggle("is-active", k === pKey);
-              b.setAttribute("aria-pressed", String(k === pKey));
-            }
-          });
-          prioBtns.set(pKey, pb);
-        }
-
-        // Clean Calendar Due Date Picker (Today / Tomorrow / Month Grid + optional time)
-        const dueBox = root.createDiv({ cls: "fc-task-due-picker", attr: { "data-fc-task-due-picker": "" } });
-        const todayDate = new Date();
-        const fmtIso = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-        const todayIso = fmtIso(todayDate);
-        const tomorrowDate = new Date(todayDate.getTime() + 86_400_000);
-        const tomorrowIso = fmtIso(tomorrowDate);
-        let selectedDueIso = "";
-        let pickerMonth = new Date(todayDate.getFullYear(), todayDate.getMonth(), 1);
-
-        const dueHeader = dueBox.createDiv({ cls: "fc-task-due-head" });
-        dueHeader.createSpan({ text: "Дедлайн (due date)", cls: "fc-deck-field-lbl" });
-        const quickDue = dueHeader.createDiv({ cls: "fc-task-due-quick" });
-        const dueReadout = dueHeader.createSpan({ text: "Без дати", cls: "fc-task-due-readout" });
-        const timeIn = dueHeader.createEl("input", {
-          cls: "fc-task-time-input",
-          attr: { type: "time", "aria-label": "Час", title: "Час (необов’язково)", "data-fc-task-due-time": "" },
-        });
-        const dueGridHost = dueBox.createDiv({ cls: "fc-task-mini-cal" });
-
-        const setDue = (iso) => {
-          selectedDueIso = iso;
-          dueReadout.setText(iso ? `${iso.slice(8, 10)}.${iso.slice(5, 7)}.${iso.slice(0, 4)}` : "Без дати");
-          renderMiniCal();
-        };
-        const mkQuick = (lbl, iso) => {
-          const qb = quickDue.createEl("button", { text: lbl, cls: "fc-zgraph-mini-pill", attr: { type: "button", "data-fc-due-quick": iso || "none" } });
-          qb.addEventListener("click", () => setDue(iso));
-        };
-        mkQuick("Сьогодні", todayIso);
-        mkQuick("Завтра", tomorrowIso);
-        mkQuick("Очистити", "");
-
-        const renderMiniCal = () => {
-          dueGridHost.empty?.();
-          const nav = dueGridHost.createDiv({ cls: "fc-task-mini-cal-nav" });
-          const prevB = nav.createEl("button", { text: "‹", cls: "fc-zgraph-mini-pill", attr: { type: "button", "aria-label": "Попередній місяць" } });
-          const mLabel = nav.createSpan({
-            text: new Intl.DateTimeFormat("uk-UA", { month: "long", year: "numeric" }).format(pickerMonth),
-            cls: "fc-task-mini-cal-title",
-          });
-          const nextB = nav.createEl("button", { text: "›", cls: "fc-zgraph-mini-pill", attr: { type: "button", "aria-label": "Наступний місяць" } });
-          prevB.addEventListener("click", () => { pickerMonth = new Date(pickerMonth.getFullYear(), pickerMonth.getMonth() - 1, 1); renderMiniCal(); });
-          nextB.addEventListener("click", () => { pickerMonth = new Date(pickerMonth.getFullYear(), pickerMonth.getMonth() + 1, 1); renderMiniCal(); });
-
-          const wdRow = dueGridHost.createDiv({ cls: "fc-task-mini-cal-grid is-head" });
-          for (const wd of ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Нд"]) wdRow.createSpan({ text: wd, cls: "fc-task-mini-cal-wd" });
-
-          const cells = dueGridHost.createDiv({ cls: "fc-task-mini-cal-grid" });
-          const y = pickerMonth.getFullYear();
-          const m = pickerMonth.getMonth();
-          const firstDow = (new Date(y, m, 1).getDay() + 6) % 7;
-          const daysInMonth = new Date(y, m + 1, 0).getDate();
-          for (let i = 0; i < firstDow; i++) cells.createSpan({ cls: "fc-task-mini-cal-blank" });
-          for (let day = 1; day <= daysInMonth; day++) {
-            const iso = `${y}-${String(m + 1).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
-            const cb = cells.createEl("button", {
-              text: String(day),
-              cls: "fc-task-mini-cal-day" + (iso === selectedDueIso ? " is-selected" : "") + (iso === todayIso ? " is-today" : ""),
-              attr: { type: "button", "data-fc-due-day": iso },
-            });
-            cb.addEventListener("click", () => setDue(iso));
-          }
-        };
-        renderMiniCal();
-
-        // WhatsApp Notification checkbox with quiet-hours info
-        const qStart = plugin.vaultConfig?.taskNotifyQuietStart ?? 22;
-        const qEnd = plugin.vaultConfig?.taskNotifyQuietEnd ?? 9;
-        const notifyRow = root.createEl("label", { cls: "fc-settings-check-row fc-task-notify-row" });
-        const notifyCb = notifyRow.createEl("input", { attr: { type: "checkbox", "data-fc-task-notify": "" } });
-        notifyCb.checked = plugin.vaultConfig?.taskNotifyEnabled !== false;
-        notifyRow.createSpan({
-          text: `Сповістити виконавця у WhatsApp (тихі години ${String(qStart).padStart(2, "0")}:00 → ${String(qEnd).padStart(2, "0")}:00 Київ, групування дайджестом)`,
-        });
-
-        const actions = root.createDiv({ cls: "fc-conflict-actions" });
-        const createBtn = actions.createEl("button", {
-          text: "Додати задачу",
-          cls: "mod-cta fc-deck-btn",
-          attr: { type: "button", "data-fc-task-submit": "" },
-        });
-        const cancelBtn = actions.createEl("button", { text: "Скасувати", cls: "fc-deck-btn", attr: { type: "button" } });
-        cancelBtn.addEventListener("click", () => modal.close());
-
-        const doAdd = async () => {
-          const txt = textIn.value.trim();
-          const targetPath = projSel.value;
-          if (!txt) { new Notice("Введіть текст задачі."); textIn.focus?.(); return; }
-          if (!targetPath) { new Notice("Оберіть проєкт для задачі."); return; }
-          createBtn.disabled = true;
-          const selOpt = asgSel.selectedOptions?.[0];
-          const assigneeName = asgSel.value.trim();
-          const assigneeUserId = selOpt?.getAttribute?.("data-user-id") || "";
-          try {
-            const res = await plugin.appendMarkdownTask(targetPath, {
-              text: txt,
-              assignee: assigneeName,
-              assigneeUserId,
-              dueDate: selectedDueIso,
-              dueTime: timeIn.value || "",
-              priority: selectedPriority,
-              notify: notifyCb.checked && Boolean(assigneeUserId),
-            });
-            if (!res.ok) {
-              new Notice(res.error || "Не вдалося додати задачу.");
-              createBtn.disabled = false;
-              return;
-            }
-            if (res.notifyResult?.queued) {
-              new Notice(res.notifyResult.quietDeferred
-                ? "Задачу додано. WhatsApp-сповіщення доставиться вранці після тихих годин."
-                : res.notifyResult.coalesced
-                  ? "Задачу додано у спільний WhatsApp-дайджест виконавця."
-                  : "Задачу додано та заплановано WhatsApp-сповіщення.");
-            } else {
-              new Notice("Задачу додано у проєкт.");
-            }
-            modal.close();
-            await plugin.refreshVaultTasksCache?.();
-            if (!destroyed) rebuild({ preserveViewport: true });
-          } catch {
-            createBtn.disabled = false;
-            new Notice("Помилка при додаванні задачі.");
-          }
-        };
-        createBtn.addEventListener("click", () => void doAdd());
-        textIn.addEventListener("keydown", (ev) => { if (ev.key === "Enter") { ev.preventDefault(); void doAdd(); } });
-        textIn.focus?.();
-      };
-      modal.onClose = () => { if (plugin.dialog === modal) plugin.dialog = null; modal.contentEl?.empty?.(); };
-      modal.open();
+    const openCreateTaskModal = ({ defaultProjectPath = "", defaultAssignee = "", defaultDueIso = "" } = {}) => {
+      plugin.openQuickTaskModal({
+        defaultProjectPath,
+        defaultAssignee,
+        defaultDueIso,
+        notesPool: model?.rawRecords || null,
+        onSaved: () => {
+          if (!destroyed) rebuild({ preserveViewport: true });
+        },
+      });
     };
 
     newProjectBtn.addEventListener("click", () => openCreateProjectModal());
@@ -17227,11 +17518,35 @@ module.exports = class FlightClubMarkdown extends Plugin {
             }
           }
           const addSubRow = grid.createDiv({ cls: "fc-zgraph-gantt-task-add-row" });
-          const addSubCell = addSubRow.createDiv({ cls: "fc-zgraph-gantt-task-cell" });
+          const addSubCell = addSubRow.createDiv({ cls: "fc-zgraph-gantt-task-cell fc-gantt-quick-task-cell" });
+          const quickTaskIn = addSubCell.createEl("input", {
+            cls: "fc-gantt-quick-task-input",
+            attr: {
+              type: "text",
+              placeholder: "- [ ] Додати задачу…",
+              "aria-label": "Швидко додати задачу у нотатку",
+              "data-fc-gantt-quick-task-input": note.path,
+            },
+          });
+          quickTaskIn.addEventListener("keydown", async (ev) => {
+            if (ev.key !== "Enter") return;
+            ev.preventDefault();
+            const val = quickTaskIn.value.trim();
+            if (!val) return;
+            quickTaskIn.disabled = true;
+            const res = await plugin.appendMarkdownTask(note.path, { text: val, notify: false });
+            if (res.ok) {
+              await plugin.refreshVaultTasksCache?.();
+              if (!destroyed) rebuild({ preserveViewport: true });
+            } else {
+              quickTaskIn.disabled = false;
+              new Notice(res.error || "Не вдалося додати задачу.");
+            }
+          });
           const addTaskBtn = addSubCell.createEl("button", {
-            text: "+ Додати задачу",
+            text: "+",
             cls: "fc-gantt-add-task-inline",
-            attr: { type: "button", "data-fc-gantt-add-task": note.path },
+            attr: { type: "button", "data-fc-gantt-add-task": note.path, title: "Додати задачу з виконавцем і дедлайном" },
           });
           addTaskBtn.addEventListener("click", () => openCreateTaskModal({ defaultProjectPath: note.path }));
           const addSubTrack = addSubRow.createDiv({ cls: "fc-zgraph-gantt-track" });
@@ -17306,15 +17621,18 @@ module.exports = class FlightClubMarkdown extends Plugin {
         const laneTrack = laneRow.createDiv({ cls: "fc-zgraph-gantt-track" });
         appendGuidesToTrack(laneTrack);
         if (hasNotes && Number.isFinite(zMin) && Number.isFinite(zMax)) {
+          const laneW = wPct(zMin, zMax);
           const laneBar = laneTrack.createDiv({
             cls: "fc-zgraph-gantt-lane-bar",
             attr: { title: `${z.label}: ${fmtSpan(zMin, zMax)}` },
           });
           if (laneBar.style) {
             laneBar.style.left = `${xPct(zMin).toFixed(3)}%`;
-            laneBar.style.width = `${wPct(zMin, zMax).toFixed(3)}%`;
+            laneBar.style.width = `${laneW.toFixed(3)}%`;
           }
-          laneBar.createSpan({ text: fmtSpan(zMin, zMax), cls: "fc-zgraph-gantt-lane-span" });
+          if (laneW >= 7.5) {
+            laneBar.createSpan({ text: fmtSpan(zMin, zMax), cls: "fc-zgraph-gantt-lane-span" });
+          }
         }
 
         if (collapsed || !hasNotes) continue;
@@ -17390,8 +17708,9 @@ module.exports = class FlightClubMarkdown extends Plugin {
         uBox.createDiv({ text: `Нотатки без дати (${undated.length})`, cls: "fc-zgraph-gantt-undated-title" });
         const uGrid = uBox.createDiv({ cls: "fc-zgraph-gantt-undated-grid" });
         for (const u of undated.slice(0, 60)) {
+          const uTasksCount = Array.isArray(u.tasks) ? u.tasks.filter((t) => !t.done).length : 0;
           const chip = uGrid.createEl("button", {
-            text: u.title,
+            text: uTasksCount > 0 ? `${u.title} · ${uTasksCount} задач` : u.title,
             cls: "fc-zgraph-gantt-undated-chip" + (selectedNodeId === u.id ? " is-selected" : ""),
             attr: { type: "button", title: u.path },
           });
@@ -17410,7 +17729,9 @@ module.exports = class FlightClubMarkdown extends Plugin {
       if (!model || physicsLayout !== "calendar") return;
       calendarEl.empty?.();
       const filteredNotes = getFilteredNotes();
+      const needle = query.trim().toLocaleLowerCase("uk");
       const zoneColorMap = new Map(model.zones.map((z) => [z.id, z.color]));
+      const noteMap = new Map((model.rawRecords || []).map((r) => [r.path, r]));
       const y = calendarMonthCursor.getUTCFullYear();
       const m = calendarMonthCursor.getUTCMonth();
       const monthLabel = new Intl.DateTimeFormat("uk-UA", { month: "long", year: "numeric", timeZone: "UTC" }).format(calendarMonthCursor);
@@ -17440,7 +17761,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
         renderCalendarView();
       });
 
-      const modeGrp = head.createDiv({ cls: "fc-zgraph-gantt-zoom-group" });
+      const rightHead = head.createDiv({ cls: "fc-tasks-head-right" });
+      const modeGrp = rightHead.createDiv({ cls: "fc-zgraph-gantt-zoom-group" });
       for (const [mk, ml] of [["month", "Місяць"], ["week", "Тиждень"]]) {
         const mb = modeGrp.createEl("button", {
           text: ml,
@@ -17454,9 +17776,23 @@ module.exports = class FlightClubMarkdown extends Plugin {
           renderCalendarView();
         });
       }
+      const calDoneBtn = rightHead.createEl("button", {
+        text: calShowDone ? "Сховати виконані" : "Показати виконані",
+        cls: "fc-zgraph-gantt-ctrl-btn" + (calShowDone ? " is-active" : ""),
+        attr: { type: "button", "data-fc-cal-show-done": "" },
+      });
+      calDoneBtn.addEventListener("click", () => { calShowDone = !calShowDone; renderCalendarView(); });
 
-      // Build day -> items index (projects by deadline/start, events, and dated tasks)
+      const calAddTaskBtn = rightHead.createEl("button", {
+        text: "+ Нова задача",
+        cls: "fc-zgraph-gantt-ctrl-btn fc-zgraph-new-project-btn",
+        attr: { type: "button", "data-fc-cal-add-task": "" },
+      });
+      calAddTaskBtn.addEventListener("click", () => openCreateTaskModal({ defaultDueIso: new Date().toISOString().slice(0, 10) }));
+
+      // Build day -> items index (projects/events from filteredNotes + ALL dated Markdown [ ] tasks across Vault!)
       const byDay = new Map();
+      const seenTaskIds = new Set();
       const pushDay = (iso, item) => {
         if (!iso || !/^\d{4}-\d{2}-\d{2}$/.test(iso)) return;
         if (!byDay.has(iso)) byDay.set(iso, []);
@@ -17483,18 +17819,22 @@ module.exports = class FlightClubMarkdown extends Plugin {
             note: n,
           });
         }
-        for (const t of n.tasks || []) {
-          if (t.dueDate && !t.done) {
-            pushDay(t.dueDate, {
-              kind: "task",
-              title: t.text,
-              path: n.path,
-              color: t.priority === "high" ? "#ED2939" : t.priority === "low" ? "#34D399" : "#F59E0B",
-              task: t,
-              note: n,
-            });
-          }
-        }
+      }
+      // Include dated Markdown [ ] tasks from ANY note in the Vault (daily notes, SOPs, блокнот, projects)
+      for (const t of getAllVaultTasks()) {
+        if (!t.dueDate || seenTaskIds.has(t.id)) continue;
+        if (!calShowDone && t.done) continue;
+        if (activeZone && t.zoneId !== activeZone) continue;
+        if (needle && !`${t.text} ${t.projectTitle} ${t.assignee}`.toLocaleLowerCase("uk").includes(needle)) continue;
+        seenTaskIds.add(t.id);
+        pushDay(t.dueDate, {
+          kind: "task",
+          title: t.text,
+          path: t.projectPath || t.filePath,
+          color: t.priority === "high" ? "#ED2939" : t.priority === "low" ? "#34D399" : "#F59E0B",
+          task: t,
+          note: noteMap.get(t.projectPath || t.filePath) || null,
+        });
       }
 
       const wdRow = calendarEl.createDiv({ cls: "fc-cal-weekdays" });
@@ -17524,10 +17864,57 @@ module.exports = class FlightClubMarkdown extends Plugin {
           cls: "fc-cal-cell" + (!cell.inMonth ? " is-outside" : "") + (cell.iso === todayIso ? " is-today" : ""),
           attr: { "data-fc-cal-day": cell.iso },
         });
-        cellEl.createDiv({ text: String(cell.date.getUTCDate()), cls: "fc-cal-day-num" });
+        const dayHead = cellEl.createDiv({ cls: "fc-cal-day-head" });
+        dayHead.createSpan({ text: String(cell.date.getUTCDate()), cls: "fc-cal-day-num" });
+        const dayAddBtn = dayHead.createEl("button", {
+          text: "+",
+          cls: "fc-cal-day-add",
+          attr: { type: "button", "data-fc-cal-add-day": cell.iso, title: `Додати задачу на ${cell.iso}` },
+        });
+        dayAddBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          openCreateTaskModal({ defaultDueIso: cell.iso });
+        });
         const items = byDay.get(cell.iso) || [];
         const itemsWrap = cellEl.createDiv({ cls: "fc-cal-items" });
-        for (const it of items.slice(0, calendarMode === "week" ? 12 : 4)) {
+        for (const it of items.slice(0, calendarMode === "week" ? 14 : 5)) {
+          if (it.kind === "task" && it.task) {
+            const taskPill = itemsWrap.createDiv({
+              cls: "fc-cal-item is-task" + (it.task.done ? " is-done" : ""),
+              attr: { "data-fc-cal-item": it.path, title: `${it.title} (${it.path})` },
+            });
+            taskPill.style?.setProperty?.("--fc-z-color", it.color);
+            bindHoverPreview(taskPill, it.path);
+            const taskRowLine = taskPill.createDiv({ cls: "fc-cal-task-line" });
+            const cb = taskRowLine.createEl("input", {
+              cls: "fc-task-cb",
+              attr: { type: "checkbox", "data-fc-cal-task-cb": it.task.id, "aria-label": it.title },
+            });
+            cb.checked = Boolean(it.task.done);
+            cb.addEventListener("click", (ev) => ev.stopPropagation());
+            cb.addEventListener("change", async () => {
+              const ok = await plugin.toggleMarkdownTaskLine(it.task.filePath, it.task.line, cb.checked);
+              if (ok) {
+                it.task.done = cb.checked;
+                if (!destroyed) rebuild({ preserveViewport: true });
+              } else {
+                cb.checked = !cb.checked;
+              }
+            });
+            const openBtn = taskRowLine.createEl("button", {
+              text: it.title,
+              cls: "fc-cal-task-open",
+              attr: { type: "button" },
+            });
+            openBtn.addEventListener("click", () => void openVaultPath(it.path));
+            if (it.task.assignee || it.note?.title) {
+              taskPill.createSpan({
+                text: [it.task.assignee, it.note?.title].filter(Boolean).join(" · "),
+                cls: "fc-cal-item-meta",
+              });
+            }
+            continue;
+          }
           const pill = itemsWrap.createEl("button", {
             cls: `fc-cal-item is-${it.kind}`,
             attr: { type: "button", "data-fc-cal-item": it.path, title: `${it.title} (${it.path})` },
@@ -17546,8 +17933,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
           }
           pill.addEventListener("click", () => void openVaultPath(it.path));
         }
-        if (items.length > (calendarMode === "week" ? 12 : 4)) {
-          itemsWrap.createDiv({ text: `+${items.length - (calendarMode === "week" ? 12 : 4)} ще`, cls: "fc-cal-more" });
+        if (items.length > (calendarMode === "week" ? 14 : 5)) {
+          itemsWrap.createDiv({ text: `+${items.length - (calendarMode === "week" ? 14 : 5)} ще`, cls: "fc-cal-more" });
         }
       }
     };
@@ -17555,6 +17942,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
     const renderTaskItemRow = (host, task) => {
       const todayIso = new Date().toISOString().slice(0, 10);
       const isOverdue = Boolean(!task.done && task.dueDate && task.dueDate < todayIso);
+      const obsidianUsers = getObsidianAssigneeOptions();
       const row = host.createDiv({
         cls: "fc-task-list-row" + (task.done ? " is-done" : "") + (isOverdue ? " is-overdue" : ""),
         attr: { "data-fc-task-row": task.id },
@@ -17568,15 +17956,35 @@ module.exports = class FlightClubMarkdown extends Plugin {
         const ok = await plugin.toggleMarkdownTaskLine(task.filePath, task.line, cb.checked);
         if (ok) {
           task.done = cb.checked;
-          await plugin.refreshVaultTasksCache?.();
           if (!destroyed) rebuild({ preserveViewport: true });
         } else {
           cb.checked = !cb.checked;
         }
       });
-      row.createSpan({ cls: `fc-task-prio-dot is-${task.priority || "medium"}`, attr: { title: `Пріоритет: ${task.priority}` } });
+      const prioCycleBtn = row.createEl("button", {
+        cls: "fc-task-prio-btn-dot",
+        attr: {
+          type: "button",
+          "data-fc-task-prio-cycle": task.id,
+          title: `Пріоритет: ${task.priority || "medium"} (клік — змінити)`,
+        },
+      });
+      prioCycleBtn.createSpan({ cls: `fc-task-prio-dot is-${task.priority || "medium"}` });
+      prioCycleBtn.addEventListener("click", async () => {
+        const order = ["low", "medium", "high"];
+        const nextP = order[(order.indexOf(task.priority || "medium") + 1) % order.length];
+        const res = await plugin.updateMarkdownTaskLine(task.filePath, task.line, { priority: nextP });
+        if (res.ok && !destroyed) rebuild({ preserveViewport: true });
+      });
+
       const body = row.createDiv({ cls: "fc-task-row-body" });
-      body.createSpan({ text: task.text, cls: "fc-task-row-text" });
+      const titleBtn = body.createEl("button", {
+        text: task.text,
+        cls: "fc-task-row-text fc-task-row-text-btn",
+        attr: { type: "button", title: `Відкрити нотатку: ${task.projectPath}` },
+      });
+      titleBtn.addEventListener("click", () => void openVaultPath(task.projectPath));
+
       const meta = body.createDiv({ cls: "fc-task-row-meta" });
       const projBtn = meta.createEl("button", {
         text: task.projectTitle,
@@ -17585,51 +17993,122 @@ module.exports = class FlightClubMarkdown extends Plugin {
       });
       bindHoverPreview(projBtn, task.projectPath);
       projBtn.addEventListener("click", () => void openVaultPath(task.projectPath));
-      if (task.assignee) meta.createSpan({ text: task.assignee, cls: "fc-task-meta-chip" });
-      if (task.dueDate) {
-        meta.createSpan({
-          text: `${task.dueDate.slice(8, 10)}.${task.dueDate.slice(5, 7)}${task.dueTime ? " " + task.dueTime : ""}`,
-          cls: "fc-task-meta-chip fc-task-due-chip" + (isOverdue ? " is-overdue" : ""),
+
+      const asgSel = meta.createEl("select", {
+        cls: "fc-task-inline-select",
+        attr: { "data-fc-task-inline-assignee": task.id, "aria-label": "Виконавець задачі" },
+      });
+      asgSel.createEl("option", { text: "Без виконавця", attr: { value: "" } });
+      let matchedAsg = false;
+      for (const u of obsidianUsers) {
+        const opt = asgSel.createEl("option", {
+          text: u.name,
+          attr: { value: u.name, "data-user-id": u.id || "" },
         });
+        if (task.assignee && u.name.toLowerCase() === task.assignee.toLowerCase()) {
+          opt.selected = true;
+          opt.setAttribute("selected", "");
+          matchedAsg = true;
+        }
       }
+      if (task.assignee && !matchedAsg) {
+        const customOpt = asgSel.createEl("option", { text: task.assignee, attr: { value: task.assignee, selected: "" } });
+        customOpt.selected = true;
+      }
+      asgSel.addEventListener("change", async () => {
+        const selOpt = asgSel.selectedOptions?.[0];
+        const nextAsg = asgSel.value.trim();
+        const nextUid = selOpt?.getAttribute?.("data-user-id") || "";
+        const res = await plugin.updateMarkdownTaskLine(task.filePath, task.line, {
+          assignee: nextAsg,
+          assigneeUserId: nextUid,
+          dueDate: task.dueDate,
+          priority: task.priority,
+          notify: Boolean(nextAsg && nextUid),
+        });
+        if (res.ok && !destroyed) rebuild({ preserveViewport: true });
+      });
+
+      const dueIn = meta.createEl("input", {
+        cls: "fc-task-inline-date" + (isOverdue ? " is-overdue" : ""),
+        attr: { type: "date", value: task.dueDate || "", "data-fc-task-inline-due": task.id, "aria-label": "Дедлайн задачі" },
+      });
+      dueIn.value = task.dueDate || "";
+      dueIn.addEventListener("change", async () => {
+        const res = await plugin.updateMarkdownTaskLine(task.filePath, task.line, { dueDate: dueIn.value || "" });
+        if (res.ok && !destroyed) rebuild({ preserveViewport: true });
+      });
     };
 
     const renderMyTasksView = () => {
       if (!model || physicsLayout !== "tasks") return;
       tasksEl.empty?.();
       const myName = String(plugin.vaultConfig?.pairedUser || "").trim();
+      const myId = String(plugin.vaultConfig?.pairedUserId || "").trim().toLowerCase();
       const myNameLower = myName.toLowerCase();
       const myFirst = myNameLower.split(/\s+/)[0] || "";
       const needle = query.trim().toLocaleLowerCase("uk");
 
-      const allTasks = getAllVaultTasks();
-      const matchesMe = (t) => {
-        if (tasksScopeAll || !myNameLower) return true;
+      const allTasksRaw = getAllVaultTasks().filter((t) => {
+        if (!tasksShowDone && t.done) return false;
+        if (activeZone && t.zoneId !== activeZone) return false;
+        if (tasksPriorityFilter !== "all" && t.priority !== tasksPriorityFilter) return false;
+        if (needle && !`${t.text} ${t.projectTitle} ${t.assignee}`.toLocaleLowerCase("uk").includes(needle)) return false;
+        return true;
+      });
+
+      const isMine = (t) => {
+        if (myId && t.assigneeUserId && t.assigneeUserId === myId) return true;
+        if (!myNameLower) return false;
         const a = String(t.assignee || "").toLowerCase();
         if (!a) return false;
         return a === myNameLower || a.includes(myNameLower) || (myFirst.length >= 3 && a.includes(myFirst));
       };
-      const filtered = allTasks.filter((t) => {
-        if (!tasksShowDone && t.done) return false;
-        if (activeZone && t.zoneId !== activeZone) return false;
-        if (!matchesMe(t)) return false;
-        if (tasksPriorityFilter !== "all" && t.priority !== tasksPriorityFilter) return false;
-        if (needle && !`${t.text} ${t.projectTitle} ${t.assignee}`.toLocaleLowerCase("uk").includes(needle)) return false;
-        return true;
-      }).sort((a, b) => Number(a.done) - Number(b.done) || (a.dueDate || "9999").localeCompare(b.dueDate || "9999"));
+
+      const mineTasks = allTasksRaw.filter(isMine);
+      const unassignedTasks = allTasksRaw.filter((t) => !String(t.assignee || "").trim());
+      // Auto-select scope: if user has assigned tasks, show mine; otherwise show all Markdown [ ] tasks so it never looks empty!
+      const effectiveScope = tasksScopeMode === "auto"
+        ? (mineTasks.length > 0 ? "mine" : "all")
+        : tasksScopeMode;
+
+      const filtered = (effectiveScope === "mine"
+        ? mineTasks
+        : effectiveScope === "unassigned"
+          ? unassignedTasks
+          : allTasksRaw
+      ).slice().sort((a, b) => Number(a.done) - Number(b.done) || (a.dueDate || "9999").localeCompare(b.dueDate || "9999"));
 
       const head = tasksEl.createDiv({ cls: "fc-tasks-head" });
       const leftInfo = head.createDiv({ cls: "fc-tasks-head-left" });
-      leftInfo.createSpan({ text: tasksScopeAll ? "Усі задачі Vault" : (myName ? `Мої задачі · ${myName}` : "Мої задачі"), cls: "fc-tasks-title" });
+      leftInfo.createSpan({
+        text: effectiveScope === "mine"
+          ? (myName ? `Мої задачі · ${myName}` : "Мої задачі")
+          : effectiveScope === "unassigned"
+            ? "Задачі без виконавця"
+            : "Усі задачі [ ] у Markdown",
+        cls: "fc-tasks-title",
+      });
       leftInfo.createSpan({ text: `${filtered.length}`, cls: "fc-zgraph-gantt-lane-cnt" });
 
       const rightCtrl = head.createDiv({ cls: "fc-tasks-head-right" });
-      const scopeBtn = rightCtrl.createEl("button", {
-        text: tasksScopeAll ? "Лише мої" : "Усі задачі Vault",
-        cls: "fc-zgraph-gantt-ctrl-btn" + (tasksScopeAll ? " is-active" : ""),
-        attr: { type: "button", "data-fc-tasks-scope": "" },
-      });
-      scopeBtn.addEventListener("click", () => { tasksScopeAll = !tasksScopeAll; renderMyTasksView(); });
+      const scopeGrp = rightCtrl.createDiv({ cls: "fc-zgraph-gantt-zoom-group", attr: { role: "group", "aria-label": "Обсяг задач" } });
+      for (const [sk, sl] of [
+        ["all", `Усі [ ] (${allTasksRaw.length})`],
+        ["mine", `Мої (${mineTasks.length})`],
+        ["unassigned", `Без виконавця (${unassignedTasks.length})`],
+      ]) {
+        const sb = scopeGrp.createEl("button", {
+          text: sl,
+          cls: "fc-zgraph-gantt-ctrl-btn" + (effectiveScope === sk ? " is-active" : ""),
+          attr: {
+            type: "button",
+            "data-fc-tasks-scope-mode": sk,
+            ...(sk === "all" ? { "data-fc-tasks-scope": "" } : {}),
+          },
+        });
+        sb.addEventListener("click", () => { tasksScopeMode = sk; renderMyTasksView(); });
+      }
 
       const prioGrp = rightCtrl.createDiv({ cls: "fc-zgraph-gantt-zoom-group" });
       for (const [pk, pl] of [["all", "Усі"], ["high", "Високий"], ["medium", "Середній"], ["low", "Низький"]]) {
@@ -17655,12 +18134,61 @@ module.exports = class FlightClubMarkdown extends Plugin {
       });
       addBtn.addEventListener("click", () => openCreateTaskModal({ defaultAssignee: myName }));
 
+      // Inline Quick-Add - [ ] Bar directly inside Мої задачі
+      const targetNotes = plugin.listTaskTargetNotes(model?.rawRecords || null);
+      if (targetNotes.length) {
+        const quickBar = tasksEl.createDiv({ cls: "fc-tasks-quick-bar", attr: { "data-fc-tasks-quick-bar": "" } });
+        const qNoteSel = quickBar.createEl("select", {
+          cls: "fc-tasks-quick-note",
+          attr: { "data-fc-tasks-quick-note": "", "aria-label": "Нотатка для задачі" },
+        });
+        for (const n of targetNotes.slice(0, 120)) {
+          qNoteSel.createEl("option", { text: n.title, attr: { value: n.path } });
+        }
+        const qTextIn = quickBar.createEl("input", {
+          cls: "fc-tasks-quick-input",
+          attr: { type: "text", placeholder: "Швидко додати - [ ] задачу у вибрану нотатку (Enter)…", "data-fc-tasks-quick-text": "" },
+        });
+        const qDueIn = quickBar.createEl("input", {
+          cls: "fc-task-inline-date",
+          attr: { type: "date", "data-fc-tasks-quick-due": "", "aria-label": "Дедлайн" },
+        });
+        const qSubmit = quickBar.createEl("button", {
+          text: "Додати [ ]",
+          cls: "fc-zgraph-gantt-ctrl-btn fc-zgraph-new-project-btn",
+          attr: { type: "button", "data-fc-tasks-quick-submit": "" },
+        });
+        const submitQuick = async () => {
+          const val = qTextIn.value.trim();
+          const notePath = qNoteSel.value;
+          if (!val || !notePath) return;
+          qSubmit.disabled = true;
+          const res = await plugin.appendMarkdownTask(notePath, {
+            text: val,
+            assignee: effectiveScope === "mine" ? myName : "",
+            assigneeUserId: effectiveScope === "mine" ? myId : "",
+            dueDate: qDueIn.value || "",
+            priority: tasksPriorityFilter !== "all" ? tasksPriorityFilter : "medium",
+            notify: false,
+          });
+          if (res.ok) {
+            await plugin.refreshVaultTasksCache?.();
+            if (!destroyed) rebuild({ preserveViewport: true });
+          } else {
+            qSubmit.disabled = false;
+            new Notice(res.error || "Не вдалося додати задачу.");
+          }
+        };
+        qSubmit.addEventListener("click", () => void submitQuick());
+        qTextIn.addEventListener("keydown", (ev) => { if (ev.key === "Enter") { ev.preventDefault(); void submitQuick(); } });
+      }
+
       const listWrap = tasksEl.createDiv({ cls: "fc-tasks-list" });
       if (!filtered.length) {
         listWrap.createDiv({
-          text: tasksScopeAll
-            ? "У Vault поки немає активних задач за цим фільтром."
-            : "На вас поки немає призначених задач. Додайте задачу або перемкніть на «Усі задачі Vault».",
+          text: effectiveScope === "all"
+            ? "У нотатках Markdown поки немає чекбоксів - [ ] за цим фільтром. Додайте задачу вище."
+            : "У цій вкладці поки немає задач. Перемкніть на «Усі [ ]» або додайте нову задачу вище.",
           cls: "fc-zgraph-gantt-empty",
         });
         return;
@@ -17688,7 +18216,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
         const low = asg.toLowerCase();
         let matchedKey = groups.has(low) ? low : null;
         if (!matchedKey) {
-          for (const [k, g] of groups.entries()) {
+          for (const [k] of groups.entries()) {
             const first = k.split(/\s+/)[0];
             if (k.includes(low) || low.includes(k) || (first.length >= 3 && low.includes(first))) {
               matchedKey = k;
@@ -17723,6 +18251,18 @@ module.exports = class FlightClubMarkdown extends Plugin {
           renderAssigneesView();
         });
       }
+      if (unassigned.tasks.length) {
+        const uChip = chipsWrap.createEl("button", {
+          cls: "fc-zgraph-zone-pill" + (activeAssigneeFilter === "__unassigned__" ? " is-active" : ""),
+          attr: { type: "button", "data-fc-assignee-chip": "__unassigned__" },
+        });
+        uChip.createSpan({ text: "Без виконавця" });
+        uChip.createSpan({ text: String(unassigned.tasks.length), cls: "fc-zgraph-zone-cnt" });
+        uChip.addEventListener("click", () => {
+          activeAssigneeFilter = activeAssigneeFilter === "__unassigned__" ? "" : "__unassigned__";
+          renderAssigneesView();
+        });
+      }
 
       const rightCtrl = head.createDiv({ cls: "fc-tasks-head-right" });
       const doneBtn = rightCtrl.createEl("button", {
@@ -17737,14 +18277,16 @@ module.exports = class FlightClubMarkdown extends Plugin {
         attr: { type: "button", "data-fc-assignees-add": "" },
       });
       addBtn.addEventListener("click", () => {
-        const curG = activeAssigneeFilter ? groups.get(activeAssigneeFilter) : null;
+        const curG = activeAssigneeFilter && activeAssigneeFilter !== "__unassigned__" ? groups.get(activeAssigneeFilter) : null;
         openCreateTaskModal({ defaultAssignee: curG?.name || "" });
       });
 
       const body = assigneesEl.createDiv({ cls: "fc-assignees-list" });
-      const visibleGroups = activeAssigneeFilter
-        ? (groups.has(activeAssigneeFilter) ? [groups.get(activeAssigneeFilter)] : [])
-        : [...groups.values(), ...(unassigned.tasks.length ? [unassigned] : [])];
+      const visibleGroups = activeAssigneeFilter === "__unassigned__"
+        ? [unassigned]
+        : activeAssigneeFilter
+          ? (groups.has(activeAssigneeFilter) ? [groups.get(activeAssigneeFilter)] : [])
+          : [...groups.values(), ...(unassigned.tasks.length ? [unassigned] : [])];
 
       if (!visibleGroups.length) {
         body.createDiv({ text: "Немає активних виконавців Obsidian або задач.", cls: "fc-zgraph-gantt-empty" });
@@ -21758,6 +22300,12 @@ module.exports = class FlightClubMarkdown extends Plugin {
             .onClick(() => void this.directSaveNote(file)),
         );
       }
+      menu.addItem((item) =>
+        item
+          .setTitle("Додати задачу [ ] у нотатку")
+          .setIcon("check-square")
+          .onClick(() => this.openQuickTaskModal({ defaultProjectPath: file.path })),
+      );
       menu.addItem((item) =>
         item
           .setTitle("🔗 Вставити згадку сайту (@Людина / Майно / Подія)")
