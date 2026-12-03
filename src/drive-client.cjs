@@ -3113,6 +3113,11 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
             const remoteInjectedNorm = applyMdProps(localPath, remoteConflictNorm, file.id, { fallbackText: localNormText }).text.replace(/\r\n?/g, "\n");
             if (localNormText === remoteInjectedNorm) conflictMatchesRemote = true;
           }
+          if (!conflictMatchesRemote && extOf(localPath) === "canvas" && remoteConflictNorm !== null && localNormText !== null) {
+            const localWithMedia = retainCanvasMedia(localNormText, remoteConflictNorm);
+            const remoteWithMedia = retainCanvasMedia(remoteConflictNorm, localNormText);
+            if (canvasTextEquals(localWithMedia, remoteWithMedia)) conflictMatchesRemote = true;
+          }
           if (conflictMatchesRemote) {
             const ensured = await ensureExistingMdProps(existing, localPath, localBytes, localHash, file.id);
             remember(localPath, {
@@ -3152,6 +3157,33 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
                 });
                 counts.uploaded++;
                 emit("uploaded", file, localPath, { reason: "base_merged" });
+                continue;
+              }
+            } catch {
+              // Fall back safely to Drive-wins + archive backup below.
+            }
+          }
+          // For Obsidian .canvas conflicts, structurally merge cards/edges instead of dumping into Sync Archive!
+          if (extOf(localPath) === "canvas" && pushLocal && listing.canEdit && localNormText !== null && remoteConflictNorm !== null) {
+            try {
+              const mergedCanvas = mergeCanvasBestEffort(null, localNormText, remoteConflictNorm, { prefer: "local" });
+              if (mergedCanvas && !canvasTextEquals(mergedCanvas, remoteConflictNorm)) {
+                const mergedBytes = encoder.encode(mergedCanvas);
+                const mergedSha = await hashBytes(mergedBytes);
+                const mergedRes = await call(identity, {}, {
+                  action: "update", fileId: file.id, bindingRevision: listing.bindingRevision,
+                  requestId: crypto.randomUUID(), format: "canvas",
+                  expectedVersion: String(remote.revision.version), expectedSha256: remote.sha256,
+                  content: mergedCanvas,
+                });
+                const fileObj = await writeLocalBytes(localPath, mergedBytes.buffer.slice(mergedBytes.byteOffset, mergedBytes.byteOffset + mergedBytes.byteLength), true);
+                remember(localPath, {
+                  userId: identity.userId, fileId: file.id, bindingRevision: listing.bindingRevision,
+                  version: String(mergedRes.revision?.version || remote.revision.version), sha256: mergedSha, remoteSha256: mergedSha,
+                  kind: file.kind, canEdit: true, sourcePath: file.path, propsVersion: 3, ...statMeta(fileObj),
+                });
+                counts.uploaded++;
+                emit("uploaded", file, localPath, { reason: "canvas_merged" });
                 continue;
               }
             } catch {
