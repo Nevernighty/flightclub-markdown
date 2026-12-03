@@ -9,7 +9,7 @@ const { MarkdownView, Menu, Modal, Notice, Platform, Plugin, TFile, TFolder, req
 /*__FC_PLUGIN_UPDATE__*/
 /*__FC_MARKDOWN_MEDIA__*/
 /*__FC_MARKDOWN_DIFF__*/
-const PLUGIN_VERSION = "1.17.0";
+const PLUGIN_VERSION = "1.17.1";
 const SHARED_FOLDER = "FlightClub Shared/";
 const SYNC_ARCHIVE_PREFIX = "FlightClub Sync Archive";
 const SYNC_ARCHIVE_PATH_RE = /^(?:(?:інше|other)\/)?(?:00\s+)?FlightClub Sync Archive(?:\/|$)/iu;
@@ -989,6 +989,15 @@ function fcGraphIconSvg(kind, doc, size = 14) {
     add("circle", { cx: 5.4, cy: 4.5, r: 1.3, fill: "currentColor", stroke: "none" });
     add("circle", { cx: 10.4, cy: 8, r: 1.3, fill: "currentColor", stroke: "none" });
     add("circle", { cx: 6.8, cy: 11.5, r: 1.3, fill: "currentColor", stroke: "none" });
+  } else if (kind === "chevron") {
+    svgEl.setAttribute("stroke-width", "1.8");
+    add("polyline", { points: "6 3.5 10.8 8 6 12.5" });
+  } else if (kind === "folder") {
+    add("path", { d: "M2.2 4.4A1.2 1.2 0 0 1 3.4 3.2h3.1l1.3 1.5h4.8a1.2 1.2 0 0 1 1.2 1.2v6.1a1.2 1.2 0 0 1-1.2 1.2H3.4a1.2 1.2 0 0 1-1.2-1.2Z" });
+  } else if (kind === "kanban") {
+    add("rect", { x: 2.2, y: 2.6, width: 3.1, height: 10.8, rx: 0.8 });
+    add("rect", { x: 6.45, y: 2.6, width: 3.1, height: 7.4, rx: 0.8 });
+    add("rect", { x: 10.7, y: 2.6, width: 3.1, height: 9.2, rx: 0.8 });
   }
   return svgEl;
 }
@@ -3477,18 +3486,45 @@ function fcParseMarkdownTasks(content, filePath = "", projectTitle = "") {
 }
 
 function fcParseBaseFileViews(rawYaml) {
-  const lines = String(rawYaml || "").replace(/\r\n?/g, "\n").split("\n");
+  const src = String(rawYaml || "");
+  if (!src.trim()) return [];
+  if (typeof obsidian?.parseYaml === "function") {
+    try {
+      const parsed = obsidian.parseYaml(src);
+      if (parsed && typeof parsed === "object") {
+        if (!Array.isArray(parsed.views)) return [];
+        return parsed.views
+          .filter((v) => v && typeof v === "object" && !Array.isArray(v))
+          .map((v, idx) => {
+            const type = String(v.type || "table").trim() || "table";
+            const name = String(v.name || "").trim() || (type === "kanban" ? "Kanban" : `Вид ${idx + 1}`);
+            return { name, type };
+          });
+      }
+    } catch { /* Fall back to strict indent-aware parser */ }
+  }
+  const cleanYamlScalar = (val) => {
+    const s = String(val || "").trim();
+    if (!s) return "";
+    if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+      return s.slice(1, -1).replace(/\\(["'])/g, "$1").trim();
+    }
+    return s.replace(/\s+#.*$/, "").trim();
+  };
+  const lines = src.replace(/\r\n?/g, "\n").split("\n");
   const views = [];
   let inViews = false;
   let viewsIndent = -1;
+  let viewItemIndent = null;
   let current = null;
   for (const raw of lines) {
     if (!raw.trim() || raw.trim().startsWith("#")) continue;
     const indent = raw.match(/^(\s*)/)[1].length;
     const trimmed = raw.trim();
-    if (/^views\s*:/.test(trimmed) && indent === 0) {
+    if (/^views\s*:\s*(?:#.*)?$/.test(trimmed) && indent === 0) {
       inViews = true;
       viewsIndent = indent;
+      viewItemIndent = null;
       continue;
     }
     if (inViews && indent <= viewsIndent && !trimmed.startsWith("-")) {
@@ -3498,21 +3534,38 @@ function fcParseBaseFileViews(rawYaml) {
     if (!inViews) continue;
     const itemStart = /^-\s*(.*)$/.exec(trimmed);
     if (itemStart) {
-      if (current) views.push(current);
-      current = { name: "", type: "table" };
-      const rest = itemStart[1].trim();
-      const kv = /^(name|type)\s*:\s*(.+)$/.exec(rest);
-      if (kv) current[kv[1]] = kv[2].replace(/^["']|["']$/g, "").trim();
+      if (viewItemIndent === null && indent >= viewsIndent) {
+        viewItemIndent = indent;
+      }
+      if (indent === viewItemIndent) {
+        if (current && current.hasKey) views.push(current);
+        current = { name: "", type: "", hasKey: false, propIndent: null };
+        const rest = itemStart[1].trim();
+        const kv = /^(name|type)\s*:\s*(.+)$/.exec(rest);
+        if (kv) {
+          current[kv[1]] = cleanYamlScalar(kv[2]);
+          current.hasKey = true;
+        }
+      }
+      // Ignore nested list items inside filters:, order:, groupOrder:, sort:, etc.
       continue;
     }
-    if (current) {
-      const kv = /^(name|type)\s*:\s*(.+)$/.exec(trimmed);
-      if (kv) current[kv[1]] = kv[2].replace(/^["']|["']$/g, "").trim();
+    if (current && viewItemIndent !== null && indent > viewItemIndent) {
+      if (current.propIndent === null && /^[A-Za-z0-9_.-]+\s*:/.test(trimmed)) {
+        current.propIndent = indent;
+      }
+      if (current.propIndent !== null && indent === current.propIndent) {
+        const kv = /^(name|type)\s*:\s*(.+)$/.exec(trimmed);
+        if (kv) {
+          current[kv[1]] = cleanYamlScalar(kv[2]);
+          current.hasKey = true;
+        }
+      }
     }
   }
-  if (current) views.push(current);
+  if (current && current.hasKey) views.push(current);
   return views.map((v, idx) => ({
-    name: v.name || `Вид ${idx + 1}`,
+    name: v.name || (v.type === "kanban" ? "Kanban" : `Вид ${idx + 1}`),
     type: v.type || "table",
   }));
 }
@@ -10459,6 +10512,11 @@ module.exports = class FlightClubMarkdown extends Plugin {
 
     if (!isFile) return;
     if (kind === "delete") {
+      this.dirtyDriveFiles?.delete(file.path);
+      this.lastLocalModifyAt?.delete(file.path);
+      if (this.liveSession?.file?.path === file.path) {
+        void this.detachLiveSession?.().catch(() => {});
+      }
       const base = this.driveFiles?.get(file.path);
       const userOk = !base?.userId || !this.vaultConfig?.pairedUserId || base.userId === this.vaultConfig.pairedUserId;
       if (base && base.kind !== "platform" && base.fileId && userOk && this.isPathInDriveRoot(file.path)) {
@@ -10466,6 +10524,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
         this.pendingDriveDeletes = (this.pendingDriveDeletes || []).filter(d => d.fileId !== base.fileId);
         this.pendingDriveDeletes.push({
           fileId: base.fileId, path: file.path, sourcePath: base.sourcePath || file.path,
+          bindingRevision: base.bindingRevision || this.vaultConfig?.revision || null,
           version: base.version, sha256: base.sha256, deletedAt: Date.now(),
         });
         this.scheduleStructurePrompt();
@@ -10662,10 +10721,99 @@ module.exports = class FlightClubMarkdown extends Plugin {
     }, 1_800);
   }
 
-  async pushStructureChangesToDrive(report = msg => new Notice(msg)) {
+  async pushStructureChangesToDrive(report = msg => new Notice(msg), { confirmedDeletes = null } = {}) {
     if (!this.alive || !this.vaultConfig?.deviceToken) return;
     this.structureSnoozedAt = 0;
     this.lastPromptedStructureSig = "";
+
+    // Wait cleanly for any in-flight background sync instead of silently dropping the user's confirmed delete/push click!
+    const waitStart = Date.now();
+    while (this.alive && (this.driveDownloading || this.publishingDrive || this.reviewSyncBusy || this.savingNote) && Date.now() - waitStart < 15_000) {
+      await new Promise(resolve => setTimeout(resolve, 120));
+    }
+    if (!this.alive) return;
+    if (this.driveDownloading || this.publishingDrive || this.reviewSyncBusy || this.savingNote) {
+      report("Зараз триває інша синхронізація. Спробуйте підтвердити видалення ще раз за кілька секунд.");
+      return;
+    }
+
+    const summary = this.pendingStructureSummary();
+    const deleteMap = new Map();
+    for (const d of Array.isArray(confirmedDeletes) ? confirmedDeletes : []) {
+      if (d?.fileId && d?.path) deleteMap.set(d.fileId, d);
+    }
+    for (const d of summary.fileDeletes || []) {
+      if (d?.fileId && d?.path && !deleteMap.has(d.fileId)) deleteMap.set(d.fileId, d);
+    }
+    const pureDeletes = deleteMap.size > 0
+      && deleteMap.size <= 10
+      && !summary.folderRenames.length
+      && !summary.folderCreates.length
+      && !summary.folderDeletes.length
+      && !summary.fileMoves.length;
+
+    if (pureDeletes && typeof this.driveClient?.trashSingleFile === "function") {
+      this.publishingDrive = true;
+      const trashedNames = [];
+      const failedNames = [];
+      let lastError = "";
+      try {
+        for (const d of deleteMap.values()) {
+          if (!this.alive) break;
+          if (this.liveSession?.file?.path === d.path) {
+            await this.detachLiveSession?.().catch(() => {});
+          }
+          try {
+            await this.driveClient.trashSingleFile({
+              fileId: d.fileId,
+              localPath: d.path,
+              bindingRevision: d.bindingRevision || this.vaultConfig?.revision || null,
+              expectedVersion: d.version || "",
+              forceLatestVersion: true,
+              markInternalPath: mp => this.markInternalSyncWrite(mp),
+            });
+            this.driveFiles?.delete(d.path);
+            this.pendingDriveDeletes = (this.pendingDriveDeletes || []).filter(item => item.fileId !== d.fileId);
+            this.dirtyDriveFiles?.delete(d.path);
+            this.lastLocalModifyAt?.delete(d.path);
+            trashedNames.push(d.path.split("/").at(-1) || d.path);
+          } catch (err) {
+            failedNames.push(d.path.split("/").at(-1) || d.path);
+            lastError = err?.message || "Не вдалося видалити файл у Google Drive.";
+          }
+        }
+        this._lastSyncedManifestSig = "";
+        await this.persist().catch(() => {});
+      } finally {
+        this.publishingDrive = false;
+        this.updateStatusBar();
+        this.refreshDockViews();
+        this.renderFileExplorerBadges?.();
+        this.notifyGraphViewsVaultChanged?.();
+      }
+      if (trashedNames.length && !failedNames.length) {
+        const label = trashedNames.length <= 2 ? trashedNames.join(", ") : `${trashedNames.length} файл(ів)`;
+        report(`Видалено у Google Drive (у кошик): ${label}`);
+      } else if (trashedNames.length && failedNames.length) {
+        report(`Видалено ${trashedNames.length}, але не вдалося видалити: ${failedNames.join(", ")} (${lastError})`);
+      } else if (failedNames.length) {
+        report(`Не вдалося видалити у Google Drive (${failedNames.join(", ")}): ${lastError}`);
+      }
+      return;
+    }
+
+    // Ensure any confirmed deletes that raced back locally during the modal are cleaned before full push.
+    for (const d of deleteMap.values()) {
+      if (!(this.pendingDriveDeletes || []).some(item => item.fileId === d.fileId)) {
+        this.pendingDriveDeletes = [...(this.pendingDriveDeletes || []), d];
+      }
+      const existing = this.app?.vault?.getAbstractFileByPath?.(d.path);
+      if (existing && (typeof TFile !== "function" || existing instanceof TFile)) {
+        this.markInternalSyncWrite(d.path);
+        if (typeof this.app?.vault?.trash === "function") await this.app.vault.trash(existing, false).catch(() => {});
+        else if (typeof this.app?.vault?.delete === "function") await this.app.vault.delete(existing).catch(() => {});
+      }
+    }
     report("Відправляємо зміни структури та видалення на головний Google Drive…");
     await this.startVaultDownload(report, { automatic: false, includePlatform: false, pushLocal: true, structureMode: "push", confirmBulkTrash: true });
   }
@@ -10720,9 +10868,10 @@ module.exports = class FlightClubMarkdown extends Plugin {
         cls: "mod-cta fc-deck-btn",
         attr: { type: "button", "data-fc-structure-confirm-push": "" },
       });
+      const confirmedDeletesSnapshot = (summary.fileDeletes || []).map(d => ({ ...d }));
       pushBtn.addEventListener("click", () => {
         modal.close();
-        void this.pushStructureChangesToDrive();
+        void this.pushStructureChangesToDrive(undefined, { confirmedDeletes: confirmedDeletesSnapshot });
       });
 
       const snoozeBtn = actions.createEl("button", {
@@ -11152,13 +11301,27 @@ module.exports = class FlightClubMarkdown extends Plugin {
         try {
           this.publishingDrive = true;
           this.activeSyncPath = p;
-          await this.driveClient.pushSingleFile({
+          const pushRes = await this.driveClient.pushSingleFile({
             file: tf, baseline: base,
             getShareMeta: (localPath, fileId) => this.shareMetaForSync(localPath, fileId),
             markInternalPath: mp => this.markInternalSyncWrite(mp),
           });
           this.dirtyDriveFiles.delete(p);
           this.lastLocalModifyAt?.delete(p);
+          // If the user deleted the file locally while it was uploading, queue it for confirmed delete immediately.
+          if (pushRes?.fileId && !this.app?.vault?.getAbstractFileByPath?.(p)) {
+            this.pendingDriveDeletes = (this.pendingDriveDeletes || []).filter(d => d.fileId !== pushRes.fileId);
+            this.pendingDriveDeletes.push({
+              fileId: pushRes.fileId,
+              path: p,
+              sourcePath: base.sourcePath || p,
+              bindingRevision: base.bindingRevision || this.vaultConfig?.revision || null,
+              version: pushRes.version || base.version,
+              sha256: pushRes.sha256 || base.sha256,
+              deletedAt: Date.now(),
+            });
+            this.scheduleStructurePrompt();
+          }
         } catch (err) {
           if (err?.code === "REVISION_CONFLICT" || err?.code === "ROOT_BINDING_CHANGED") needsFullFallback = true;
           else {
@@ -14999,7 +15162,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
     const modal = new Modal(this.app);
     this.dialog = modal;
     modal.onOpen = async () => {
-      modal.titleEl?.setText?.("Бази Vault (.base)");
+      modal.modalEl?.classList?.add?.("fc-modal-tall", "fc-bases-modal-shell");
+      modal.titleEl?.setText?.("Бази Vault");
       const root = modal.contentEl.createDiv({ cls: "fc-bases-modal", attr: { "data-fc-bases-modal": "" } });
       if (!baseFiles.length) {
         root.createEl("p", {
@@ -15011,15 +15175,16 @@ module.exports = class FlightClubMarkdown extends Plugin {
       const headRow = root.createDiv({ cls: "fc-bases-head" });
       const searchIn = headRow.createEl("input", {
         cls: "fc-tpl-search",
-        attr: { type: "search", placeholder: "Пошук бази або виду…", "aria-label": "Пошук бази або виду", "data-fc-bases-search": "" },
+        attr: { type: "search", placeholder: "Пошук бази або виду…", "data-fc-bases-search": "" },
       });
       const toggleAllBtn = headRow.createEl("button", {
-        text: "Згорнути всі види",
+        text: "Розгорнути всі",
         cls: "fc-deck-btn fc-bases-collapse-all",
         attr: { type: "button", "data-fc-bases-collapse-all": "" },
       });
       const listEl = root.createDiv({ cls: "fc-bases-list" });
       const entries = [];
+      const titleCounts = new Map();
       for (const f of baseFiles) {
         let views = [];
         try {
@@ -15030,13 +15195,15 @@ module.exports = class FlightClubMarkdown extends Plugin {
               : "";
           views = fcParseBaseFileViews(raw);
         } catch {}
+        const title = f.basename || (f.name || f.path.split("/").pop() || "").replace(/\.base$/i, "");
+        titleCounts.set(title.toLowerCase(), (titleCounts.get(title.toLowerCase()) || 0) + 1);
         entries.push({
           file: f,
           path: f.path,
-          title: f.basename || (f.name || f.path.split("/").pop() || "").replace(/\.base$/i, ""),
+          title,
           folder: f.path.includes("/") ? f.path.slice(0, f.path.lastIndexOf("/")) : "",
           views,
-          collapsed: false,
+          collapsed: true,
         });
       }
       if (!this.alive || this.dialog !== modal) return;
@@ -15056,11 +15223,14 @@ module.exports = class FlightClubMarkdown extends Plugin {
         }
       };
 
+      const doc = root.ownerDocument || document;
       const renderBases = () => {
         listEl.empty?.();
         const q = searchIn.value.trim().toLowerCase();
-        const allCollapsed = entries.length > 0 && entries.every((e) => e.collapsed);
-        toggleAllBtn.setText(allCollapsed ? "Розгорнути всі види" : "Згорнути всі види");
+        const expandable = entries.filter((e) => e.views.length > 0);
+        const allCollapsed = !expandable.length || expandable.every((e) => e.collapsed);
+        toggleAllBtn.setText(allCollapsed ? "Розгорнути всі" : "Згорнути всі");
+        toggleAllBtn.hidden = expandable.length === 0;
         const visible = entries.filter((e) => !q
           || e.title.toLowerCase().includes(q)
           || e.path.toLowerCase().includes(q)
@@ -15070,44 +15240,72 @@ module.exports = class FlightClubMarkdown extends Plugin {
           return;
         }
         for (const item of visible) {
+          const hasViews = item.views.length > 0;
+          const matchedViewQuery = Boolean(q && item.views.some((v) => v.name.toLowerCase().includes(q)));
+          const isExpanded = hasViews && (!item.collapsed || matchedViewQuery);
           const card = listEl.createDiv({
-            cls: "fc-base-item" + (item.collapsed ? " is-collapsed" : ""),
+            cls: "fc-base-item" + (isExpanded ? " is-expanded" : " is-collapsed"),
             attr: { "data-fc-base-item": item.path },
           });
           const row = card.createDiv({ cls: "fc-base-item-row" });
-          const chevBtn = row.createEl("button", {
-            text: item.collapsed ? "▸" : "▾",
-            cls: "fc-base-chev-btn",
-            attr: {
-              type: "button",
-              "aria-expanded": String(!item.collapsed),
-              "data-fc-base-toggle": item.path,
-              title: item.collapsed ? "Розгорнути види бази" : "Згорнути види бази",
-            },
-          });
-          chevBtn.addEventListener("click", () => {
-            item.collapsed = !item.collapsed;
-            renderBases();
-          });
+          if (hasViews) {
+            const chevBtn = row.createEl("button", {
+              cls: "fc-base-chev-btn" + (isExpanded ? " is-expanded" : ""),
+              attr: {
+                type: "button",
+                "aria-expanded": String(isExpanded),
+                "data-fc-base-toggle": item.path,
+                title: isExpanded ? "Згорнути види" : `Розгорнути види (${item.views.length})`,
+              },
+            });
+            const chevIcon = fcGraphIconSvg("chevron", doc, 16);
+            if (chevIcon) chevBtn.append(chevIcon);
+            else chevBtn.setText(isExpanded ? "▾" : "▸");
+            chevBtn.addEventListener("click", (ev) => {
+              ev.stopPropagation();
+              item.collapsed = !item.collapsed;
+              renderBases();
+            });
+          } else {
+            row.createSpan({ cls: "fc-base-chev-spacer" });
+          }
+
           const openBtn = row.createEl("button", {
             cls: "fc-base-open-btn",
             attr: { type: "button", "data-fc-base-open": item.path, title: item.path },
           });
-          openBtn.createSpan({ text: item.title, cls: "fc-base-title" });
-          openBtn.createSpan({
-            text: `${fcFormatTemplateFolderPath(item.folder)}${item.views.length ? ` · ${item.views.length} видів` : ""}`,
-            cls: "fc-base-meta",
-          });
+          const folderIcon = fcGraphIconSvg("folder", doc, 15);
+          if (folderIcon) {
+            const iconWrap = openBtn.createSpan({ cls: "fc-base-folder-ico" });
+            iconWrap.append(folderIcon);
+          }
+          const titleWrap = openBtn.createSpan({ cls: "fc-base-title-wrap" });
+          titleWrap.createSpan({ text: item.title, cls: "fc-base-title" });
+          if ((titleCounts.get(item.title.toLowerCase()) || 0) > 1 && item.folder) {
+            titleWrap.createSpan({ text: fcFormatTemplateFolderPath(item.folder), cls: "fc-base-subpath" });
+          }
+          const badgeWrap = openBtn.createSpan({ cls: "fc-base-badges" });
+          if (hasViews) {
+            badgeWrap.createSpan({ text: String(item.views.length), cls: "fc-base-count" });
+          }
+          badgeWrap.createSpan({ text: "BASE", cls: "fc-base-tag" });
           openBtn.addEventListener("click", () => void openBaseFile(item.file));
 
-          if (!item.collapsed && item.views.length) {
+          if (isExpanded) {
             const viewsWrap = card.createDiv({ cls: "fc-base-views", attr: { "data-fc-base-views": item.path } });
-            for (const v of item.views) {
+            const shownViews = q && !item.title.toLowerCase().includes(q)
+              ? item.views.filter((v) => v.name.toLowerCase().includes(q))
+              : item.views;
+            for (const v of shownViews) {
               const vBtn = viewsWrap.createEl("button", {
                 cls: "fc-base-view-btn",
                 attr: { type: "button", "data-fc-base-view": v.name },
               });
-              vBtn.createSpan({ text: v.name, cls: "fc-base-view-name" });
+              const vLeft = vBtn.createSpan({ cls: "fc-base-view-left" });
+              const vIconKind = /kanban|board/i.test(v.type) ? "kanban" : /list/i.test(v.type) ? "list" : "bases";
+              const vIcon = fcGraphIconSvg(vIconKind, doc, 13);
+              if (vIcon) vLeft.append(vIcon);
+              vLeft.createSpan({ text: v.name, cls: "fc-base-view-name" });
               vBtn.createSpan({ text: v.type, cls: "fc-base-view-type" });
               vBtn.addEventListener("click", () => void openBaseFile(item.file, v.name));
             }
@@ -15116,7 +15314,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
       };
 
       toggleAllBtn.addEventListener("click", () => {
-        const nextCollapsed = !entries.every((e) => e.collapsed);
+        const expandable = entries.filter((e) => e.views.length > 0);
+        const nextCollapsed = !expandable.every((e) => e.collapsed);
         for (const e of entries) e.collapsed = nextCollapsed;
         renderBases();
       });
@@ -15200,6 +15399,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
     const modal = new Modal(this.app);
     this.dialog = modal;
     modal.onOpen = () => {
+      modal.modalEl?.classList?.add?.("fc-modal-tall", "fc-tpl-modal-shell");
       modal.titleEl?.setText?.("Створити файл з шаблона");
       const root = modal.contentEl.createDiv({ cls: "fc-tpl-modal", attr: { "data-fc-template-modal": "" } });
       if (!templates.length) {
@@ -15214,10 +15414,10 @@ module.exports = class FlightClubMarkdown extends Plugin {
 
       const searchInput = root.createEl("input", {
         cls: "fc-tpl-search",
-        attr: { type: "search", placeholder: "Пошук шаблона…", "aria-label": "Пошук шаблона", "data-fc-tpl-search": "" },
+        attr: { type: "search", placeholder: "Пошук шаблона…", "data-fc-tpl-search": "" },
       });
 
-      const listEl = root.createDiv({ cls: "fc-tpl-list", attr: { role: "listbox", "aria-label": "Шаблони" } });
+      const listEl = root.createDiv({ cls: "fc-tpl-list", attr: { role: "listbox" } });
 
       const formBox = root.createDiv({ cls: "fc-tpl-form" });
       const titleField = formBox.createEl("label", { cls: "fc-deck-field" });
@@ -16546,7 +16746,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       });
 
       const gControls = gHead.createDiv({ cls: "fc-zgraph-gantt-controls" });
-      const zoomGrp = gControls.createDiv({ cls: "fc-zgraph-gantt-zoom-group", attr: { role: "group", "aria-label": "Масштаб часу" } });
+      const zoomGrp = gControls.createDiv({ cls: "fc-zgraph-gantt-zoom-group", attr: { role: "group" } });
       for (const [zKey, zLbl] of [["weeks", "Тижні"], ["months", "Місяці"], ["years", "Роки"]]) {
         const zb = zoomGrp.createEl("button", {
           text: zLbl,
@@ -16562,7 +16762,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       }
 
       // Horizontal Continuous Zoom (− / 100% / +)
-      const hZoomGrp = gControls.createDiv({ cls: "fc-zgraph-gantt-zoom-group", attr: { role: "group", "aria-label": "Зум шкали" } });
+      const hZoomGrp = gControls.createDiv({ cls: "fc-zgraph-gantt-zoom-group", attr: { role: "group" } });
       const applyGanttZoomScale = (nextScale) => {
         const clamped = Math.max(0.25, Math.min(4, Number(nextScale) || 1));
         if (Math.abs(clamped - ganttZoomScale) < 0.01) return;
@@ -16579,7 +16779,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       gzIn.addEventListener("click", () => applyGanttZoomScale(ganttZoomScale * 1.25));
 
       // Vertical Row Height Scaling (↕)
-      const rowScaleGrp = gControls.createDiv({ cls: "fc-zgraph-gantt-zoom-group", attr: { role: "group", "aria-label": "Висота рядків" } });
+      const rowScaleGrp = gControls.createDiv({ cls: "fc-zgraph-gantt-zoom-group", attr: { role: "group" } });
       const applyRowHeight = (nextH) => {
         const clamped = Math.max(32, Math.min(96, Math.round(nextH)));
         if (clamped === ganttRowHeight) return;

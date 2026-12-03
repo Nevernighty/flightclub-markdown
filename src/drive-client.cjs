@@ -2765,14 +2765,14 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
             continue;
           }
 
-          if (isActiveLiveFile(localPath)) {
+          if (isActiveLiveFile(localPath) && !(!existing && delIntent && structureMode === "push")) {
             counts.deferred++;
             emit("deferred", file, localPath, { reason: "active_live_session" });
             continue;
           }
           if (!existing) {
             if (delIntent) {
-              if (structureMode === "defer") {
+              if (structureMode === "defer" || structureMode === "prompt") {
                 counts.deferred++;
                 emit("deferred", file, localPath, { reason: "pending_delete_confirm" });
                 continue;
@@ -2798,6 +2798,42 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
                     emit("trashed_remote", file, localPath);
                     continue;
                   } catch (err) {
+                    if (err?.code === "TRASHED" || err?.code === "NOT_FOUND") {
+                      forget(localPath);
+                      consumeDelete(file.id);
+                      counts.trashedRemote++;
+                      emit("trashed_remote", file, localPath);
+                      continue;
+                    }
+                    if (err?.code === "REVISION_CONFLICT" && allowBulkTrash) {
+                      try {
+                        const fresh = await call(identity, { file: file.id, revision: listing.bindingRevision });
+                        const freshVer = String(fresh?.revision?.version || "");
+                        if (VERSION.test(freshVer)) {
+                          await call(identity, {}, {
+                            action: "trash", fileId: file.id, bindingRevision: listing.bindingRevision,
+                            requestId: safeRandomUuid(), expectedVersion: freshVer,
+                          });
+                          forget(localPath);
+                          consumeDelete(file.id);
+                          counts.trashedRemote++;
+                          emit("trashed_remote", file, localPath);
+                          continue;
+                        }
+                      } catch (retryErr) {
+                        if (retryErr?.code === "TRASHED" || retryErr?.code === "NOT_FOUND") {
+                          forget(localPath);
+                          consumeDelete(file.id);
+                          counts.trashedRemote++;
+                          emit("trashed_remote", file, localPath);
+                          continue;
+                        }
+                        throw retryErr;
+                      }
+                      counts.conflicts++;
+                      emit("conflict", file, localPath, { reason: "trash_revision_conflict" });
+                      continue;
+                    }
                     if (err?.code !== "REVISION_CONFLICT") throw err;
                   }
                 }
@@ -3837,7 +3873,78 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     return { removed, archived, skipped, prunedFolders, backups };
   }
 
-  return { preview, previewDesync, peekManifest, pull, sync, pushSingleFile, pullSingleFile, cleanupDuplicateLocalCopies, prepare, publish, pullPlatform, publishPlatform, platformHistory, inspect, resolveReview,
+  // Fast atomic 1-file Trash (zero 480-file manifest scan; retries with latest server revision on confirmed delete).
+  async function trashSingleFile({ fileId, localPath = "", bindingRevision = null, expectedVersion = "", forceLatestVersion = true, markInternalPath = () => {} } = {}) {
+    if (!fileId || !ID.test(String(fileId))) throw syncError("INVALID_INPUT");
+    const identity = getIdentity();
+    if (!identity) throw syncError("AUTH_REQUIRED");
+    let rev = bindingRevision && UUID.test(String(bindingRevision)) ? String(bindingRevision) : null;
+    if (!rev) {
+      const peek = await peekManifest();
+      rev = peek?.bindingRevision && UUID.test(String(peek.bindingRevision)) ? String(peek.bindingRevision) : null;
+    }
+    if (!rev) throw syncError("SYNC_UNAVAILABLE");
+
+    // If a race re-created the file locally while the confirm modal was open, move the local file to trash cleanly too.
+    if (localPath) {
+      const localObj = vault.getAbstractFileByPath(localPath);
+      if (localObj instanceof TFile) {
+        markInternalPath(localPath);
+        if (typeof vault.trash === "function") await vault.trash(localObj, false);
+        else if (typeof vault.delete === "function") await vault.delete(localObj);
+      }
+    }
+
+    const doTrash = async (ver) => {
+      await call(identity, {}, {
+        action: "trash",
+        fileId: String(fileId),
+        bindingRevision: rev,
+        requestId: safeRandomUuid(),
+        expectedVersion: String(ver),
+      });
+    };
+
+    let ver = VERSION.test(String(expectedVersion || "")) ? String(expectedVersion) : "";
+    if (!ver) {
+      try {
+        const remote = await call(identity, { file: String(fileId), revision: rev });
+        ver = VERSION.test(String(remote?.revision?.version || "")) ? String(remote.revision.version) : "";
+      } catch (err) {
+        if (err?.code === "TRASHED" || err?.code === "NOT_FOUND" || err?.code === "FILE_NOT_FOUND") {
+          return { ok: true, trashed: true, alreadyTrashed: true, fileId: String(fileId), path: localPath };
+        }
+        throw err;
+      }
+    }
+    if (!ver) throw syncError("SYNC_UNAVAILABLE");
+
+    try {
+      await doTrash(ver);
+      return { ok: true, trashed: true, fileId: String(fileId), path: localPath };
+    } catch (err) {
+      if (err?.code === "TRASHED" || err?.code === "NOT_FOUND" || err?.code === "FILE_NOT_FOUND") {
+        return { ok: true, trashed: true, alreadyTrashed: true, fileId: String(fileId), path: localPath };
+      }
+      if (err?.code === "REVISION_CONFLICT" && forceLatestVersion) {
+        try {
+          const remote = await call(identity, { file: String(fileId), revision: rev });
+          const freshVer = String(remote?.revision?.version || "");
+          if (!VERSION.test(freshVer)) throw err;
+          await doTrash(freshVer);
+          return { ok: true, trashed: true, retried: true, fileId: String(fileId), path: localPath };
+        } catch (retryErr) {
+          if (retryErr?.code === "TRASHED" || retryErr?.code === "NOT_FOUND" || retryErr?.code === "FILE_NOT_FOUND") {
+            return { ok: true, trashed: true, alreadyTrashed: true, fileId: String(fileId), path: localPath };
+          }
+          throw retryErr;
+        }
+      }
+      throw err;
+    }
+  }
+
+  return { preview, previewDesync, peekManifest, pull, sync, pushSingleFile, pullSingleFile, trashSingleFile, cleanupDuplicateLocalCopies, prepare, publish, pullPlatform, publishPlatform, platformHistory, inspect, resolveReview,
     clearReviews: () => reviews.clear() };
 }
 
