@@ -53,7 +53,7 @@ const TEXT_KINDS = new Set(["markdown", "canvas", "text"]);
 const TEXT_EXTS = new Set(["md", "markdown", "canvas", "base", "txt", "yaml", "yml", "json", "csv"]);
 const BINARY_EXTS = new Set(["png", "jpg", "jpeg", "webp", "gif", "avif", "svg", "pdf", "mp3", "wav", "ogg", "m4a"]);
 const EXCLUDED = /\.(?:js|cjs|mjs|html?|css|exe|dll|ps1|bat|cmd|sh|lnk|desktop)$/i;
-const RESERVED_LOCAL_ROOT = /^(?:(?:(?:інше|other)\/)?(?:00\s+)?(?:FlightClub Shared|FlightClub Platform|FlightClub Sync Archive)|\.obsidian|\.trash|\.git|\.makemd|\.space)(?:\/|$)/iu;
+const RESERVED_LOCAL_ROOT = /^(?:(?:(?:інше|other)\/)?(?:(?:00\s+)?(?:FlightClub Shared|FlightClub Platform|FlightClub Sync Archive)|00\s+FlightClub)(?=\/|$)|\.obsidian|\.trash|\.git|\.makemd|\.space)(?:\/|$)/iu;
 const IGNORED_LOCAL_FILE = /(?:^|\/)(?:\.DS_Store|Thumbs\.db|desktop\.ini|~\$[^/]+|[^/]+\.(?:tmp|part|crdownload|bak))$/i;
 
 const MD5_SHIFTS = [
@@ -498,7 +498,15 @@ function summarizePlatformNoteUpdate(oldText, newText, kind = "item", parseYaml)
 }
 
 function platformNotePath(path,kind) {
-  const bases = ["FlightClub Platform/", "інше/00 FlightClub Platform/", "00 FlightClub Platform/", "other/00 FlightClub Platform/"];
+  const bases = [
+    "FlightClub Platform/",
+    "інше/00 FlightClub Platform/",
+    "00 FlightClub Platform/",
+    "other/00 FlightClub Platform/",
+    "00 FlightClub/",
+    "інше/00 FlightClub/",
+    "other/00 FlightClub/",
+  ];
   const suffixes = kind === "item" ? ["Майно/", "Приховані/Майно/"]
     : [kind === "user" ? "Люди/" : "Події/"];
   const parent = bases.flatMap(b => suffixes.map(s => b + s));
@@ -547,8 +555,16 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
   };
   const platformRootDir = () => {
     try {
-      if (vault?.getAbstractFileByPath?.("FlightClub Platform")) return "FlightClub Platform";
-      if (vault?.getAbstractFileByPath?.("інше/00 FlightClub Platform") || vault?.getAbstractFileByPath?.("інше")) {
+      for (const candidate of [
+        "інше/00 FlightClub Platform",
+        "00 FlightClub Platform",
+        "інше/00 FlightClub",
+        "00 FlightClub",
+        "FlightClub Platform",
+      ]) {
+        if (vault?.getAbstractFileByPath?.(candidate)) return candidate;
+      }
+      if (vault?.getAbstractFileByPath?.("інше")) {
         return "інше/00 FlightClub Platform";
       }
     } catch {}
@@ -640,6 +656,10 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
       if (!validPath(preferred) || RESERVED_LOCAL_ROOT.test(preferred)) throw syncError("REVISION_CONFLICT");
       return preferred;
     }
+    // Modern letter-prefix Vault layout (A - ADMINISTRATIVE .. T - TECHNICAL) always lives at Obsidian Vault root "".
+    const LETTER_DIR_RE = /^[A-Z]\s*-\s*[A-ZА-ЯІЇЄ&]/i;
+    const remoteHasLetterRoot = remoteFiles.some(file => typeof file?.path === "string" && LETTER_DIR_RE.test(file.path));
+    if (remoteHasLetterRoot) return "";
     const choices = [""];
     for (const entry of loaded) {
       if (choices.length > 64) break;
@@ -1367,6 +1387,27 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     if (fatal) throw fatal;
     if (!shouldContinue()) throw syncError("SYNC_CANCELLED");
     sameIdentity(identity);
+    // Prune unmodified local Platform item notes that were filtered out (consumables/box parts/hidden items).
+    const activeItemCount = ids.filter(entry => entry.kind === "item").length;
+    if (activeItemCount > 0 && ids.length < ROOT_LIMIT) {
+      for (const [key, localPath] of oldPaths.entries()) {
+        if (!key.startsWith("item:") || seenIds.has(key.toLowerCase())) continue;
+        const row = lookup(localPath);
+        if (!row || row.kind !== "platform" || row.entity !== "item" || row.userId !== identity.userId) continue;
+        const existing = vault.getAbstractFileByPath(localPath);
+        if (!(existing instanceof TFile)) {
+          forget(localPath);
+          continue;
+        }
+        try {
+          const curHash = await hashBytes(await vault.readBinary(existing));
+          if (curHash !== row.sha256) continue;
+          if (typeof vault.trash === "function") await vault.trash(existing, false);
+          else if (typeof vault.delete === "function") await vault.delete(existing);
+          forget(localPath);
+        } catch {}
+      }
+    }
     return counts;
   }
 
@@ -2730,25 +2771,35 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
             continue;
           }
           if (!existing) {
-            if (delIntent && pushLocal && listing.canEdit) {
-              if (!trashBatchAllowed) {
-                counts.conflicts++;
-                emit("conflict", file, localPath, { reason: "bulk_trash_confirm" });
+            if (delIntent) {
+              if (structureMode === "defer") {
+                counts.deferred++;
+                emit("deferred", file, localPath, { reason: "pending_delete_confirm" });
                 continue;
               }
-              if (String(file.revision?.version) === String(delIntent.version)) {
-                try {
-                  await call(identity, {}, {
-                    action: "trash", fileId: file.id, bindingRevision: listing.bindingRevision,
-                    requestId: crypto.randomUUID(), expectedVersion: String(delIntent.version),
-                  });
-                  forget(localPath);
-                  consumeDelete(file.id);
-                  counts.trashedRemote++;
-                  emit("trashed_remote", file, localPath);
+              if (pushLocal && listing.canEdit) {
+                if (!trashBatchAllowed) {
+                  counts.conflicts++;
+                  emit("conflict", file, localPath, { reason: "bulk_trash_confirm" });
                   continue;
-                } catch (err) {
-                  if (err?.code !== "REVISION_CONFLICT") throw err;
+                }
+                const expectedVer = allowBulkTrash
+                  ? String(file.revision?.version || delIntent.version || "")
+                  : String(delIntent.version || "");
+                if (allowBulkTrash || String(file.revision?.version) === String(delIntent.version)) {
+                  try {
+                    await call(identity, {}, {
+                      action: "trash", fileId: file.id, bindingRevision: listing.bindingRevision,
+                      requestId: safeRandomUuid(), expectedVersion: expectedVer,
+                    });
+                    forget(localPath);
+                    consumeDelete(file.id);
+                    counts.trashedRemote++;
+                    emit("trashed_remote", file, localPath);
+                    continue;
+                  } catch (err) {
+                    if (err?.code !== "REVISION_CONFLICT") throw err;
+                  }
                 }
               }
             }

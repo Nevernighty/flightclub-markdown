@@ -1256,31 +1256,51 @@ body .fc-collapse-chip.fc-collapse-chip {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 4px;
-  min-width: 30px;
-  min-height: 28px;
+  gap: 0;
+  min-width: 32px;
+  min-height: 30px;
   height: auto;
-  padding: 2px 9px;
+  padding: 4px 8px;
   border-radius: var(--fc-r-sm);
-  border: 1px solid var(--fc-line);
+  border: 1px solid rgba(255, 255, 255, 0.12);
   background: var(--fc-bg-surface);
   color: var(--fc-text);
-  font-size: 14px;
+  font-size: 13px;
   line-height: 1;
-  font-weight: 700;
+  font-weight: 600;
   box-shadow: none;
   cursor: pointer;
+  flex-shrink: 0;
+  transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
 }
 body .fc-collapse-chip.fc-collapse-lg.fc-collapse-lg {
+  width: 34px;
   min-width: 34px;
-  min-height: 30px;
-  font-size: 16px;
-  padding: 2px 10px;
+  height: 32px;
+  min-height: 32px;
+  padding: 0;
 }
 
 body .fc-collapse-chip.fc-collapse-chip:hover {
   color: var(--fc-text);
-  border-color: var(--fc-line-strong);
+  background: var(--fc-bg-hover);
+  border-color: rgba(255, 255, 255, 0.24);
+}
+
+.fc-collapse-chip .fc-collapse-chevron {
+  width: 16px;
+  height: 16px;
+  transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
+  transform: rotate(0deg);
+}
+
+.fc-collapse-chip[aria-expanded="false"] .fc-collapse-chevron {
+  transform: rotate(-90deg);
+}
+
+.fc-deck-card.is-collapsed > .fc-section-collapsible-body,
+.fc-deck-card.is-collapsed > .fc-pending-changes-list {
+  display: none;
 }
 
 body .fc-quick-live-chip.fc-quick-live-chip[aria-pressed="true"] {
@@ -1598,6 +1618,10 @@ body .fc-online-mini-link.fc-online-mini-link:hover {
   min-width: 0;
   min-height: 34px;
   padding: 6px 10px;
+  background: var(--fc-bg-surface);
+  color: var(--fc-text);
+  border: 1px solid var(--fc-line);
+  border-radius: var(--fc-r-sm);
 }
 
 body .fc-deck-btn.fc-mention-submit,
@@ -1622,42 +1646,59 @@ body .fc-deck-btn.fc-mention-submit,
   margin: 0;
   padding: 0;
   width: 100%;
+  min-width: 0;
   max-height: 44dvh;
+  overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
+  contain: layout style;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   border-top: 1px solid var(--fc-line-soft);
 }
 
 .fc-mention-results > li.fc-mention-item {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
-  justify-content: space-between;
-  gap: 6px;
+  gap: 8px;
   width: 100%;
-  padding: 4px 0;
-  border-bottom: 1px solid var(--fc-line-soft);
+  max-width: 100%;
   min-width: 0;
+  padding: 5px 2px;
+  border-bottom: 1px solid var(--fc-line-soft);
+  overflow: hidden;
+  box-sizing: border-box;
 }
 
+body button.fc-mention-result.fc-mention-with-media,
 button.fc-mention-result.fc-mention-with-media {
   display: grid;
   grid-template-columns: 32px minmax(0, 1fr);
   align-items: center;
-  gap: 8px;
-  flex: 1 1 auto;
+  justify-content: start;
+  justify-items: stretch;
+  gap: 10px;
+  width: 100%;
+  max-width: 100%;
   min-width: 0;
-  min-height: 38px;
-  padding: 4px 6px;
+  height: auto;
+  min-height: 40px;
+  margin: 0;
+  padding: 5px 6px;
   border: 0;
   border-radius: var(--fc-r-sm);
   background: transparent;
   box-shadow: none;
   text-align: left;
+  white-space: normal;
+  overflow: hidden;
   cursor: pointer;
+  box-sizing: border-box;
+  transition: background-color 120ms ease;
 }
 
+body button.fc-mention-result.fc-mention-with-media:hover,
 button.fc-mention-result.fc-mention-with-media:hover {
   background: var(--fc-bg-hover);
 }
@@ -1668,6 +1709,8 @@ button.fc-mention-result.fc-mention-with-media:hover {
   place-items: center;
   inline-size: 32px;
   block-size: 32px;
+  flex-shrink: 0;
+  justify-self: start;
   overflow: hidden;
   border-radius: var(--fc-r-sm);
   background: var(--fc-bg-surface);
@@ -1691,38 +1734,81 @@ button.fc-mention-result.fc-mention-with-media:hover {
 
 .fc-mention-caption {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   min-width: 0;
-  gap: 1px;
+  max-width: 100%;
+  overflow: hidden;
+  gap: 2px;
+  align-content: center;
 }
 
 .fc-mention-title-line {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 4px;
-  font-size: 12px;
+  flex-wrap: nowrap;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  font-size: 12.5px;
+  line-height: 1.35;
+}
+
+.fc-mention-title-line strong {
+  display: block;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+  color: var(--fc-text);
+}
+
+.fc-mention-title-line .fc-tree-item-status {
+  flex: 0 0 auto;
+  max-width: 108px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .fc-mention-caption small {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
   font-size: 11px;
+  line-height: 1.3;
   color: var(--fc-muted);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
+body a.fc-deck-link.fc-mention-open,
 .fc-mention-open {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   flex: 0 0 auto;
-  font-size: 11px;
+  white-space: nowrap;
+  font-size: 11.5px;
   font-weight: 600;
+  line-height: 1;
   color: var(--fc-muted);
   text-decoration: none;
-  padding: 4px 6px;
+  padding: 6px 8px;
+  min-height: 28px;
+  border: 1px solid var(--fc-line-soft);
   border-radius: var(--fc-r-sm);
+  background: transparent;
+  transition: color 120ms ease, border-color 120ms ease, background-color 120ms ease;
 }
 
+body a.fc-deck-link.fc-mention-open:hover,
 .fc-mention-open:hover {
-  color: var(--fc-accent);
+  color: var(--fc-text);
+  border-color: var(--fc-line-strong);
   background: var(--fc-bg-hover);
 }
 
@@ -1797,7 +1883,11 @@ body .fc-update-search-input.fc-update-search-input {
 
 .fc-update-list .fc-update-row {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 3px;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
   padding: 7px 0 7px 8px;
   border-left: 2px solid var(--fc-line);
   border-bottom: 1px solid var(--fc-line-soft);
@@ -1826,6 +1916,10 @@ body .fc-update-search-input.fc-update-search-input {
 }
 
 body .fc-update-title-btn.fc-update-title-btn {
+  display: inline-block;
+  height: auto;
+  min-width: 0;
+  max-width: 100%;
   padding: 0;
   border: 0;
   background: transparent;
@@ -1835,6 +1929,7 @@ body .fc-update-title-btn.fc-update-title-btn {
   font-weight: 600;
   line-height: 1.3;
   text-align: left;
+  white-space: normal;
   cursor: pointer;
   overflow-wrap: anywhere;
 }
@@ -2062,8 +2157,14 @@ body .fc-history-row.fc-history-row {
   display: flex;
   flex-direction: column;
   align-items: stretch;
+  justify-content: flex-start;
   gap: 2px;
   width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  height: auto;
+  min-height: 40px;
+  margin: 0;
   padding: 7px 8px;
   border: 0;
   border-left: 2px solid transparent;
@@ -2071,6 +2172,9 @@ body .fc-history-row.fc-history-row {
   background: transparent;
   box-shadow: none;
   text-align: left;
+  white-space: normal;
+  overflow: hidden;
+  box-sizing: border-box;
   cursor: pointer;
 }
 
@@ -2085,9 +2189,14 @@ body .fc-history-row.fc-history-row.is-selected {
   align-items: center;
   justify-content: space-between;
   gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
 }
 
 .fc-history-row-top strong {
+  flex: 1 1 auto;
+  min-width: 0;
   font-size: 12px;
   font-weight: 650;
   color: var(--fc-text);
@@ -2097,6 +2206,12 @@ body .fc-history-row.fc-history-row.is-selected {
 }
 
 .fc-history-row small {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-family: var(--fc-mono);
   font-size: 10.5px;
   color: var(--fc-muted);
@@ -4985,80 +5100,60 @@ body .fc-zgraph-gantt-undated-chip.fc-zgraph-gantt-undated-chip:hover {
   }
 }
 
-/* Native Obsidian Graph View Enhancement (Watermark + HUD + Canvas-Zone Overlay) */
+/* Native Obsidian Graph View Enhancement (Single top-left Gantt View button, zero overlap with native ⚙ controls) */
 body .fc-native-graph-host.fc-native-graph-host {
   position: relative;
 }
-.fc-native-graph-host canvas {
+.fc-native-graph-host .graph-controls {
   position: relative;
-  z-index: 1;
+  z-index: 25;
+  pointer-events: auto;
 }
 .fc-native-graph-hud {
   position: absolute;
-  top: 8px;
-  left: 10px;
+  top: 10px;
+  left: 12px;
   z-index: 18;
   display: inline-flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 4px;
-  max-width: calc(100% - 76px);
-  padding: 4px 6px;
-  border-radius: 10px;
-  background: rgba(13, 17, 25, 0.84);
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  backdrop-filter: blur(12px);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
-}
-.fc-native-graph-brand {
-  font-size: 10px;
-  font-weight: 800;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  color: #f23d4c;
-  padding: 0 6px 0 3px;
-}
-.fc-native-graph-presets {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px;
-}
-.fc-native-graph-presets[hidden] { display: none; }
-.fc-native-graph-pill,
-.fc-native-graph-canvas-btn {
-  height: 24px;
-  padding: 0 8px;
+  gap: 0;
+  width: auto;
+  max-width: calc(100% - 88px);
+  padding: 0;
   border-radius: 6px;
-  border: 1px solid transparent;
   background: transparent;
-  color: #cbd5e1;
-  font-size: 11px;
+  border: none;
+  box-shadow: none;
+  pointer-events: auto;
+}
+.fc-native-graph-canvas-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(11, 13, 18, 0.88);
+  backdrop-filter: blur(10px);
+  color: #f4f6f9;
+  font-size: 12px;
   font-weight: 600;
+  letter-spacing: 0.01em;
   cursor: pointer;
   white-space: nowrap;
-  box-shadow: none;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+  transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
 }
-.fc-native-graph-pill:hover,
 .fc-native-graph-canvas-btn:hover {
-  background: rgba(255, 255, 255, 0.08);
-  color: #fff;
-}
-.fc-native-graph-pill.is-active {
-  background: rgba(56, 189, 248, 0.18);
-  border-color: rgba(56, 189, 248, 0.5);
-  color: #e0f2fe;
-}
-.fc-native-graph-canvas-btn {
-  margin-left: 2px;
-  border-color: rgba(242, 61, 76, 0.45);
-  background: rgba(242, 61, 76, 0.14);
-  color: #fecaca;
+  border-color: rgba(237, 41, 57, 0.55);
+  background: rgba(18, 21, 28, 0.94);
+  color: #ffffff;
 }
 .fc-native-graph-canvas-btn.is-active {
-  background: rgba(242, 61, 76, 0.85);
-  border-color: #f23d4c;
-  color: #fff;
+  background: #ED2939;
+  border-color: #ED2939;
+  color: #ffffff;
 }
 .fc-native-graph-canvas-overlay {
   position: absolute;
@@ -5066,7 +5161,7 @@ body .fc-native-graph-host.fc-native-graph-host {
   z-index: 15;
   display: flex;
   flex-direction: column;
-  padding: 44px 0 0 0;
+  padding: 46px 0 0 0;
   overflow: hidden;
   background: var(--background-primary, #0b1017);
 }
@@ -5946,9 +6041,400 @@ body .fc-deck-btn.fc-tut-close-btn {
   color: var(--text-muted, #A1A8B3);
 }
 
-@media (max-width: 600px) {
+/* ── v1.15.7 Global Row Overflow & Obsidian Native Button Immunity ─────────── */
+.fc-checkpoint-row,
+.fc-backup-row,
+.fc-peer-top,
+.fc-peer-title-row,
+.fc-online-room-head,
+.fc-online-peer-row,
+.fc-mention-status-row,
+.fc-history-archive-row,
+.fc-deck-row,
+.fc-share-slug-row,
+.fc-hotkey-row,
+.fc-settings-row,
+.fc-sync-review-head,
+.fc-sync-review-row-top,
+.fc-team-plugin-row,
+.fc-team-plugin-head,
+.fc-direct-auth-head {
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+body .fc-row-action-btn.fc-row-action-btn {
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+
+body .fc-direct-auth-link.fc-direct-auth-link {
+  height: auto;
+  min-height: 28px;
+  justify-content: flex-start;
+  white-space: nowrap;
+  box-shadow: none;
+}
+
+@media (max-width: 600px), (pointer: coarse) {
   .fc-direct-auth-input,
-  .fc-direct-auth-link {
+  body button.fc-mention-result.fc-mention-with-media,
+  body a.fc-deck-link.fc-mention-open {
     min-height: 44px;
+  }
+
+  .fc-direct-auth-alt {
+    row-gap: 4px;
+    column-gap: 12px;
+  }
+
+  body .fc-direct-auth-link.fc-direct-auth-link {
+    min-height: 34px;
+  }
+}
+
+/* ── v1.16.0 Graph/Gantt Overhaul, Three-Dots Menu, Drag Handles, ADMAX Editor, New Tab & Templates ── */
+.fc-zgraph-more-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 30px;
+  padding: 0 8px;
+  list-style: none;
+  cursor: pointer;
+}
+.fc-zgraph-more-btn::-webkit-details-marker {
+  display: none;
+}
+.fc-zgraph-more-dots {
+  font-size: 16px;
+  line-height: 1;
+  font-weight: 700;
+  letter-spacing: 0;
+}
+.fc-zgraph-more-popover {
+  min-width: 240px;
+  max-width: min(300px, calc(100vw - 24px));
+  max-height: min(84vh, 640px);
+  overflow-y: auto;
+  padding: 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: var(--background-primary, #0B0D12);
+  box-shadow: 0 14px 34px rgba(0, 0, 0, 0.52);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.fc-zgraph-menu-heading {
+  padding: 6px 8px 3px;
+  margin-top: 4px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-muted, #8A93A2);
+}
+.fc-zgraph-menu-heading:first-child {
+  margin-top: 0;
+  border-top: none;
+  padding-top: 2px;
+}
+body .fc-zgraph-menu-item.fc-zgraph-menu-item {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  width: 100%;
+  min-height: 30px;
+  height: auto;
+  padding: 5px 8px;
+  border-radius: 4px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-normal, #F4F6F9);
+  font-size: 12px;
+  font-weight: 500;
+  text-align: left;
+  white-space: normal;
+  box-shadow: none;
+  cursor: pointer;
+}
+body .fc-zgraph-menu-item.fc-zgraph-menu-item:hover {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.08);
+}
+body .fc-zgraph-menu-item.fc-zgraph-menu-item.is-active {
+  background: rgba(237, 41, 57, 0.14);
+  border-color: rgba(237, 41, 57, 0.4);
+  color: #ffffff;
+  font-weight: 600;
+}
+body .fc-zgraph-menu-item.fc-zgraph-menu-item-accent {
+  color: #FCA5A5;
+  border-color: rgba(237, 41, 57, 0.28);
+  background: rgba(237, 41, 57, 0.08);
+}
+body .fc-zgraph-menu-item.fc-zgraph-menu-item-accent:hover {
+  background: rgba(237, 41, 57, 0.18);
+  color: #ffffff;
+}
+
+/* Draggable Gantt Bar Handles & Project Redline */
+body .fc-zgraph-gantt-bar.fc-zgraph-gantt-bar {
+  overflow: visible;
+}
+.fc-zgraph-gantt-bar.is-dragging {
+  outline: 1px solid #ED2939;
+  z-index: 6;
+}
+.fc-gantt-handle {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 9px;
+  cursor: ew-resize;
+  z-index: 4;
+  border-radius: 3px;
+  transition: background-color 120ms ease;
+}
+.fc-gantt-handle.is-start {
+  left: -2px;
+}
+.fc-gantt-handle.is-end {
+  right: -2px;
+}
+.fc-gantt-handle::after {
+  content: "";
+  position: absolute;
+  top: 24%;
+  bottom: 24%;
+  left: 3px;
+  width: 2px;
+  border-radius: 1px;
+  background: rgba(255, 255, 255, 0.45);
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+.fc-zgraph-gantt-bar:hover .fc-gantt-handle::after,
+.fc-zgraph-gantt-bar.is-dragging .fc-gantt-handle::after {
+  opacity: 1;
+}
+.fc-gantt-handle:hover {
+  background: rgba(255, 255, 255, 0.22);
+}
+.fc-gantt-drag-pill {
+  position: absolute;
+  top: -22px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 20;
+  padding: 2px 7px;
+  border-radius: 4px;
+  border: 1px solid rgba(237, 41, 57, 0.6);
+  background: #0B0D12;
+  color: #F4F6F9;
+  font-family: var(--font-monospace);
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.fc-zgraph-gantt-redline {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  width: 2px;
+  background: #ED2939;
+  pointer-events: none;
+  z-index: 5;
+}
+.fc-zgraph-gantt-redline::before {
+  content: "";
+  position: absolute;
+  top: -2px;
+  left: -3px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #ED2939;
+}
+
+/* ADMAX Graph Config Modal */
+.fc-graph-cfg-modal {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.fc-graph-cfg-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 10px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+.fc-graph-cfg-cats {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 280px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+.fc-graph-cfg-cat-row {
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr) minmax(0, 1fr) auto;
+  gap: 6px;
+  align-items: center;
+  padding: 4px 0;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+.fc-graph-cfg-color {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 4px;
+  background: transparent;
+  cursor: pointer;
+}
+.fc-graph-cfg-label,
+.fc-graph-cfg-folder {
+  min-width: 0;
+  width: 100%;
+}
+
+/* New Tab Quick Actions (Native Obsidian Empty View Integration) */
+.fc-newtab-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  width: 100%;
+}
+body .fc-newtab-action.fc-newtab-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 4px 12px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-accent, #F4F6F9);
+  font-size: var(--font-ui-medium, 14px);
+  font-weight: 500;
+  box-shadow: none;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+body .fc-newtab-action.fc-newtab-action:hover {
+  background: rgba(255, 255, 255, 0.05);
+  border-color: rgba(255, 255, 255, 0.1);
+  color: #ffffff;
+}
+.fc-newtab-action .fc-ui-icon {
+  color: #ED2939;
+  flex-shrink: 0;
+}
+
+/* Create Note From Template Modal & Settings Template Folder Routing */
+.fc-tpl-modal {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.fc-tpl-search {
+  width: 100%;
+  box-sizing: border-box;
+}
+.fc-tpl-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 220px;
+  overflow-y: auto;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  padding: 4px 0;
+}
+body .fc-tpl-row.fc-tpl-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  min-height: 32px;
+  height: auto;
+  padding: 6px 10px;
+  border-radius: 4px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-normal, #F4F6F9);
+  text-align: left;
+  box-shadow: none;
+  cursor: pointer;
+}
+body .fc-tpl-row.fc-tpl-row:hover {
+  background: rgba(255, 255, 255, 0.05);
+}
+body .fc-tpl-row.fc-tpl-row.is-active {
+  background: rgba(237, 41, 57, 0.14);
+  border-color: rgba(237, 41, 57, 0.45);
+}
+.fc-tpl-row-name {
+  font-size: 13px;
+  font-weight: 600;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fc-tpl-row-folder {
+  font-size: 11px;
+  font-family: var(--font-monospace);
+  color: var(--text-muted, #8A93A2);
+  flex-shrink: 0;
+}
+.fc-tpl-form {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 10px;
+}
+.fc-settings-tpl-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 8px 0;
+}
+.fc-settings-tpl-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(150px, 1fr);
+  gap: 10px;
+  align-items: center;
+  padding: 5px 0;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+.fc-settings-tpl-name {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-normal, #F4F6F9);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+@media (max-width: 560px) {
+  .fc-graph-cfg-cat-row {
+    grid-template-columns: 28px minmax(0, 1fr) auto;
+  }
+  .fc-settings-tpl-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
   }
 }

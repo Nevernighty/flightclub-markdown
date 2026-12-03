@@ -9,11 +9,11 @@ const { MarkdownView, Menu, Modal, Notice, Platform, Plugin, TFile, TFolder, req
 /*__FC_PLUGIN_UPDATE__*/
 /*__FC_MARKDOWN_MEDIA__*/
 /*__FC_MARKDOWN_DIFF__*/
-const PLUGIN_VERSION = "1.15.7";
+const PLUGIN_VERSION = "1.16.0";
 const SHARED_FOLDER = "FlightClub Shared/";
 const SYNC_ARCHIVE_PREFIX = "FlightClub Sync Archive";
 const SYNC_ARCHIVE_PATH_RE = /^(?:(?:інше|other)\/)?(?:00\s+)?FlightClub Sync Archive(?:\/|$)/iu;
-const PLATFORM_FOLDER_PATH_RE = /^(?:(?:інше|other)\/)?(?:00\s+)?FlightClub Platform(?:\/|$)/iu;
+const PLATFORM_FOLDER_PATH_RE = /^(?:(?:інше|other)\/)?(?:(?:00\s+)?FlightClub Platform|00\s+FlightClub)(?:\/|$)/iu;
 const TEMPLATE_OR_ARCHIVE_RE = /(?:^|\/)(?:\.trash|(?:(?:інше|other)\/)?(?:Templates?|Шаблони))(?:\/|$)|(?:^|\/)(?:template|шаблон)[\s_-]/iu;
 const DEFAULT_HUB_CITIES = ["Київ", "Житомир", "Луцьк", "Львів"];
 
@@ -690,69 +690,74 @@ const KIND_ICON = {
 // FlightClub Adaptive 4-Categorization Force-Directed Physics Graph (v1.6.8)
 // ============================================================================
 
+const FC_DEFAULT_LETTER_DOMAINS = [
+  { id: "dir_a", code: "A", folder: "A - ADMINISTRATIVE", label: "A - ADMINISTRATIVE", icon: "", color: "#64748b", rgb: 0x64748b, query: 'path:"A - ADMINISTRATIVE"' },
+  { id: "dir_c", code: "C", folder: "C - COMMUNITY", label: "C - COMMUNITY", icon: "", color: "#38bdf8", rgb: 0x38bdf8, query: 'path:"C - COMMUNITY"' },
+  { id: "dir_e", code: "E", folder: "E - EVENTS", label: "E - EVENTS", icon: "", color: "#a855f7", rgb: 0xa855f7, query: 'path:"E - EVENTS"' },
+  { id: "dir_f", code: "F", folder: "F - FUNDRAISING", label: "F - FUNDRAISING", icon: "", color: "#f59e0b", rgb: 0xf59e0b, query: 'path:"F - FUNDRAISING"' },
+  { id: "dir_m", code: "M", folder: "M - MEDIA", label: "M - MEDIA", icon: "", color: "#ec4899", rgb: 0xec4899, query: 'path:"M - MEDIA"' },
+  { id: "dir_o", code: "O", folder: "O - ОСЕРЕДКИ", label: "O - ОСЕРЕДКИ", icon: "", color: "#10b981", rgb: 0x10b981, query: 'path:"O - ОСЕРЕДКИ"' },
+  { id: "dir_p", code: "P", folder: "P - PRODUCTION", label: "P - PRODUCTION", icon: "", color: "#f97316", rgb: 0xf97316, query: 'path:"P - PRODUCTION"' },
+  { id: "dir_r", code: "R", folder: "R - R&D", label: "R - R&D", icon: "", color: "#ed2939", rgb: 0xed2939, query: 'path:"R - R&D"' },
+  { id: "dir_t", code: "T", folder: "T - TECHNICAL", label: "T - TECHNICAL", icon: "", color: "#06b6d4", rgb: 0x06b6d4, query: 'path:"T - TECHNICAL"' },
+  { id: "dir_other", code: "", folder: "", label: "Інше", icon: "", color: "#71717a", rgb: 0x71717a, query: "" },
+];
+
 const FC_GRAPH_CATEGORIZATIONS = {
   domains: {
     id: "domains",
-    label: "🧭 Напрями",
-    title: "За напрямами FlightClub",
-    desc: "Навчання й курсанти · Майно · Люди/Події · Медіа · SOP/Daily · Результати",
-    zones: [
-      { id: "training", label: "Навчання й курсанти", icon: "🎓", color: "#38bdf8", rgb: 0x38bdf8, query: 'path:"01 НАВЧАННЯ" OR path:"04 Навчання курсантів" OR path:"01_03 Профілі курсантів" OR path:"01_02 Потоки навчань" OR tag:#профіль' },
-      { id: "equipment", label: "Майно й бібліотека", icon: "🛠️", color: "#10b981", rgb: 0x10b981, query: 'path:"FlightClub Platform/Майно" OR ["item-status":*] OR tag:#item' },
-      { id: "community", label: "Люди, команда й події", icon: "👥", color: "#a855f7", rgb: 0xa855f7, query: 'path:"FlightClub Platform/Люди" OR path:"FlightClub Platform/Події" OR path:"01_01 події" OR path:"01_03_01 події" OR tag:#event OR tag:#person' },
-      { id: "media", label: "Медіа та сценарії", icon: "🎬", color: "#ec4899", rgb: 0xec4899, query: 'path:"02 МЕДІА" OR path:"03 media" OR path:"01_02 projects-production" OR path:"02 копірайти" OR tag:#copywrite OR tag:#script' },
-      { id: "governance", label: "SOP, правила й Daily", icon: "📘", color: "#6366f1", rgb: 0x6366f1, query: 'path:"05 sop" OR path:"Daily" OR path:"03 - Meeting notes" OR path:"04 нотатки з зустрічей" OR path:"04 meeting notes" OR path:"03_01 - daily core team" OR tag:#daily OR tag:#sop' },
-      { id: "evidence", label: "Результати й фінанси", icon: "📊", color: "#f59e0b", rgb: 0xf59e0b, query: 'path:"01_01 projects-fundraising" OR file:результат OR file:звіт OR file:пітч OR file:фінанс OR file:грант' },
-      { id: "knowledge", label: "База знань та індекси", icon: "📚", color: "#94a3b8", rgb: 0x94a3b8, query: 'path:"00 index" OR path:"00 НАПРЯМКИ"' },
-    ],
+    label: "Напрями",
+    title: "За напрямами (A–T)",
+    desc: "A Administrative · C Community · E Events · F Fundraising · M Media · O Осередки · P Production · R R&D · T Technical",
+    zones: FC_DEFAULT_LETTER_DOMAINS,
   },
   funnel: {
     id: "funnel",
-    label: "📊 Воронка й статуси",
+    label: "Воронка",
     title: "За воронкою та статусами",
-    desc: "Робота/Випуск/Вільно · Навчання/В роботі · Черга/На руках · Ремонт/Без дрона · Команда",
+    desc: "Робота/Випуск/Вільно · Навчання/В роботі · Черга/На руках · Ремонт/Увага · Команда",
     zones: [
-      { id: "done", label: "Робота / Випуск / Вільно", icon: "✅", color: "#10b981", rgb: 0x10b981, query: '["status-profile":"05"] OR ["status-profile":"03"] OR ["status-profile":"07"] OR ["item-status":available]' },
-      { id: "active", label: "Навчання / Шукає / В роботі", icon: "🚀", color: "#38bdf8", rgb: 0x38bdf8, query: '["status-profile":"02"] OR ["status-profile":"04"] OR ["item-status":event]' },
-      { id: "pending", label: "Черга / Анкета / На руках", icon: "⏳", color: "#f59e0b", rgb: 0xf59e0b, query: '["status-profile":"00"] OR ["status-profile":"01"] OR ["item-status":issued]' },
-      { id: "attention", label: "Без дрона / Ремонт / Увага", icon: "⚠️", color: "#ef4444", rgb: 0xef4444, query: '["status-profile":"-01"] OR ["item-status":repair] OR ["item-status":lost]' },
-      { id: "team", label: "Команда / Інструктори / Адмін", icon: "⭐", color: "#a855f7", rgb: 0xa855f7, query: 'tag:#профіль/команда OR ["status-team":*] OR tag:#admin OR tag:#instructor OR tag:#miltech' },
-      { id: "reference", label: "Довідник / SOP / Інше", icon: "📚", color: "#94a3b8", rgb: 0x94a3b8, query: 'path:"05 sop" OR path:"00 index" OR tag:#sop' },
+      { id: "done", label: "Робота / Випуск / Вільно", icon: "", color: "#10b981", rgb: 0x10b981, query: '["status-profile":"05"] OR ["status-profile":"03"] OR ["status-profile":"07"] OR ["item-status":available]' },
+      { id: "active", label: "Навчання / В роботі", icon: "", color: "#38bdf8", rgb: 0x38bdf8, query: '["status-profile":"02"] OR ["status-profile":"04"] OR ["item-status":event]' },
+      { id: "pending", label: "Черга / Анкета / На руках", icon: "", color: "#f59e0b", rgb: 0xf59e0b, query: '["status-profile":"00"] OR ["status-profile":"01"] OR ["item-status":issued]' },
+      { id: "attention", label: "Ремонт / Увага", icon: "", color: "#ef4444", rgb: 0xef4444, query: '["status-profile":"-01"] OR ["item-status":repair] OR ["item-status":lost]' },
+      { id: "team", label: "Команда / Адмін", icon: "", color: "#a855f7", rgb: 0xa855f7, query: 'tag:#профіль/команда OR ["status-team":*] OR tag:#admin OR tag:#instructor' },
+      { id: "reference", label: "Довідник / SOP", icon: "", color: "#94a3b8", rgb: 0x94a3b8, query: 'path:"00 sop" OR tag:#sop' },
     ],
   },
   hubs: {
     id: "hubs",
-    label: "📍 Осередки",
+    label: "Осередки",
     title: "За осередками та джерелами",
-    desc: "Київ · Львів · Житомир · Луцьк · Інші осередки · Platform · Google Drive",
+    desc: "Київ · Львів · Житомир · Луцьк · Інші осередки · Platform · Drive",
     zones: [
-      { id: "kyiv", label: "Київ", icon: "🔴", color: "#ef4444", rgb: 0xef4444, query: '["user-hub":Київ] OR ["item-hub":Київ] OR ["місто":Київ] OR Київ' },
-      { id: "lviv", label: "Львів", icon: "🔵", color: "#38bdf8", rgb: 0x38bdf8, query: '["user-hub":Львів] OR ["item-hub":Львів] OR ["місто":Львів] OR Львів' },
-      { id: "zhytomyr", label: "Житомир", icon: "🟢", color: "#10b981", rgb: 0x10b981, query: '["user-hub":Житомир] OR ["item-hub":Житомир] OR ["місто":Житомир] OR Житомир' },
-      { id: "lutsk", label: "Луцьк", icon: "🟠", color: "#f59e0b", rgb: 0xf59e0b, query: '["user-hub":Луцьк] OR ["item-hub":Луцьк] OR ["місто":Луцьк] OR Луцьк' },
-      { id: "other_hub", label: "Інші осередки / Онлайн", icon: "🟣", color: "#a855f7", rgb: 0xa855f7, query: 'Полтава OR Одеса OR Дніпро OR Харків OR Вінниця OR Хмельницький OR Тернопіль' },
-      { id: "platform", label: "FlightClub Platform", icon: "⚡", color: "#ec4899", rgb: 0xec4899, query: 'path:"FlightClub Platform"' },
-      { id: "drive", label: "Google Drive Vault", icon: "🗂️", color: "#818cf8", rgb: 0x818cf8, query: 'path:"FlightClub"' },
+      { id: "kyiv", label: "Київ", icon: "", color: "#ef4444", rgb: 0xef4444, query: '["user-hub":Київ] OR ["item-hub":Київ] OR ["місто":Київ] OR Київ' },
+      { id: "lviv", label: "Львів", icon: "", color: "#38bdf8", rgb: 0x38bdf8, query: '["user-hub":Львів] OR ["item-hub":Львів] OR ["місто":Львів] OR Львів' },
+      { id: "zhytomyr", label: "Житомир", icon: "", color: "#10b981", rgb: 0x10b981, query: '["user-hub":Житомир] OR ["item-hub":Житомир] OR ["місто":Житомир] OR Житомир' },
+      { id: "lutsk", label: "Луцьк", icon: "", color: "#f59e0b", rgb: 0xf59e0b, query: '["user-hub":Луцьк] OR ["item-hub":Луцьк] OR ["місто":Луцьк] OR Луцьк' },
+      { id: "other_hub", label: "Інші осередки / Онлайн", icon: "", color: "#a855f7", rgb: 0xa855f7, query: 'Полтава OR Одеса OR Дніпро OR Харків OR Вінниця OR Хмельницький OR Тернопіль' },
+      { id: "platform", label: "FlightClub Platform", icon: "", color: "#ec4899", rgb: 0xec4899, query: 'path:"інше/00 FlightClub Platform" OR path:"FlightClub Platform"' },
+      { id: "drive", label: "Google Drive Vault", icon: "", color: "#818cf8", rgb: 0x818cf8, query: "" },
     ],
   },
   timeline: {
     id: "timeline",
-    label: "📅 Дати й потоки",
-    title: "За датами, активністю та потоками",
-    desc: "Листопад 2026 · Жовтень 2026 · Літо–Вересень 2026 · Потоки курсантів 1–3 · Постійна база",
+    label: "Дати",
+    title: "За датами та потоками",
+    desc: "Актуальні проєкти та потоки курсантів",
     zones: [
-      { id: "m_2026_11", label: "Листопад 2026 (Активні)", icon: "🔥", color: "#10b981", rgb: 0x10b981, query: '["date":2026-11] OR ["03 завершив навчання":11/] OR ["item-last_modified":2026-11]' },
-      { id: "m_2026_10", label: "Жовтень 2026", icon: "🍂", color: "#38bdf8", rgb: 0x38bdf8, query: '["date":2026-10] OR ["заповнив форму":10/] OR ["00 заповнив анкету":2026-10]' },
-      { id: "m_2026_q3", label: "Літо — Вересень 2026", icon: "☀️", color: "#f59e0b", rgb: 0xf59e0b, query: '["date":2026-09] OR ["date":2026-08] OR ["заповнив форму":08/] OR ["заповнив форму":09/]' },
-      { id: "stream_3", label: "3 Потік навчання", icon: "🎓", color: "#a855f7", rgb: 0xa855f7, query: '["номер потоку":3] OR "3 потік"' },
-      { id: "stream_2", label: "2 Потік навчання", icon: "🚀", color: "#ec4899", rgb: 0xec4899, query: '["номер потоку":2] OR "2 потік"' },
-      { id: "stream_1", label: "1 Потік / Раніше", icon: "🏛️", color: "#6366f1", rgb: 0x6366f1, query: '["номер потоку":1] OR "1 потік"' },
-      { id: "evergreen", label: "Постійні SOP та База", icon: "📚", color: "#94a3b8", rgb: 0x94a3b8, query: 'path:"05 sop" OR path:"00 index"' },
+      { id: "m_2026_11", label: "Грудень–Листопад 2026", icon: "", color: "#10b981", rgb: 0x10b981, query: '["project-start":2026-12] OR ["project-start":2026-11] OR ["date":2026-11]' },
+      { id: "m_2026_10", label: "Жовтень 2026", icon: "", color: "#38bdf8", rgb: 0x38bdf8, query: '["date":2026-10] OR ["заповнив форму":10/]' },
+      { id: "m_2026_q3", label: "Літо — Вересень 2026", icon: "", color: "#f59e0b", rgb: 0xf59e0b, query: '["date":2026-09] OR ["date":2026-08]' },
+      { id: "stream_3", label: "3 Потік навчання", icon: "", color: "#a855f7", rgb: 0xa855f7, query: '["номер потоку":3] OR "3 потік"' },
+      { id: "stream_2", label: "2 Потік навчання", icon: "", color: "#ec4899", rgb: 0xec4899, query: '["номер потоку":2] OR "2 потік"' },
+      { id: "stream_1", label: "1 Потік / Раніше", icon: "", color: "#6366f1", rgb: 0x6366f1, query: '["номер потоку":1] OR "1 потік"' },
+      { id: "evergreen", label: "Постійні SOP та База", icon: "", color: "#94a3b8", rgb: 0x94a3b8, query: 'path:"00 sop" OR tag:#sop' },
     ],
   },
   topics: {
     id: "topics",
-    label: "🏷️ Теми",
+    label: "Теми",
     title: "За темами й тегами",
     desc: "Топ-теги та тематичні кластери Obsidian",
     zones: [],
@@ -811,6 +816,9 @@ function parseFlexibleFcDate(raw) {
 }
 
 const FC_DATE_FM_PRIORITY = [
+  ["project-start", "Старт"],
+  ["project-deadline", "Дедлайн"],
+  ["project-redline", "Redline"],
   ["05 знайшов роботу", "Робота"],
   ["07 знайшов альту", "Альта"],
   ["04 почав шукати роботу", "Пошук"],
@@ -950,6 +958,12 @@ function extractObsidianDateTimeline(file, fm = null, primaryDate = null) {
     seenIso.add(parsed.iso);
     milestones.push({ ms: parsed.ms, iso: parsed.iso, ym: parsed.ym, label: parsed.label, source });
   };
+  const pStart = fm ? parseFlexibleFcDate(fm["project-start"]) : null;
+  const pRedline = fm ? parseFlexibleFcDate(fm["project-redline"]) : null;
+  const pDeadline = fm ? parseFlexibleFcDate(fm["project-deadline"]) : null;
+  if (pStart) pushDate(pStart, "Старт");
+  if (pRedline) pushDate(pRedline, "Redline");
+  if (pDeadline) pushDate(pDeadline, "Дедлайн");
   if (primaryDate && primaryDate.field !== "mtime") pushDate(primaryDate, primaryDate.source || "Дата");
   if (fm && typeof fm === "object") {
     for (const [key, prefix] of FC_DATE_FM_PRIORITY) {
@@ -958,7 +972,7 @@ function extractObsidianDateTimeline(file, fm = null, primaryDate = null) {
       if (parsed) pushDate(parsed, prefix);
     }
     for (const [k, v] of Object.entries(fm)) {
-      if (/date|дата|start|end|deadline|заповнив|завершив|почав|знайшов/i.test(k)) {
+      if (/date|дата|start|end|deadline|redline|заповнив|завершив|почав|знайшов/i.test(k)) {
         const parsed = parseFlexibleFcDate(v);
         if (parsed) pushDate(parsed, k.replace(/^["']|["']$/g, ""));
       }
@@ -969,12 +983,22 @@ function extractObsidianDateTimeline(file, fm = null, primaryDate = null) {
   milestones.sort((a, b) => a.ms - b.ms);
   const explicit = milestones.length > 0;
   const fallbackMs = primaryDate?.ms || null;
-  const startMs = milestones[0]?.ms ?? fallbackMs;
-  const endMs = milestones.length > 1 ? milestones[milestones.length - 1].ms : startMs;
-  const spanDays = startMs && endMs ? Math.max(1, Math.round((endMs - startMs) / 86_400_000) + 1) : 1;
+  const dayMs = 86_400_000;
+  let startMs = pStart?.ms ?? milestones[0]?.ms ?? fallbackMs;
+  let endMs = pDeadline?.ms ?? (pStart && !pDeadline ? pStart.ms + 14 * dayMs : (milestones.length > 1 ? milestones[milestones.length - 1].ms : startMs));
+  if (!pStart && pDeadline && startMs === pDeadline.ms) {
+    startMs = pDeadline.ms - 14 * dayMs;
+  }
+  if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs < startMs) endMs = startMs;
+  const redlineMs = pRedline?.ms ?? null;
+  const spanDays = startMs && endMs ? Math.max(1, Math.round((endMs - startMs) / dayMs) + 1) : 1;
   return {
     startMs,
     endMs,
+    redlineMs,
+    projectStartIso: pStart?.iso || null,
+    projectDeadlineIso: pDeadline?.iso || null,
+    projectRedlineIso: pRedline?.iso || null,
     spanDays,
     hasExplicitDate: explicit,
     milestones: milestones.slice(0, 8),
@@ -1053,7 +1077,7 @@ function extractObsidianNoteTags(file, fm = null, cache = null, includeDerived =
   return [...out];
 }
 
-function classifyObsidianGraphNote(filePath, basename, fm = null, funnelMeta = null, dateInfo = null, tags = []) {
+function classifyObsidianGraphNote(filePath, basename, fm = null, funnelMeta = null, dateInfo = null, tags = [], customDomains = null) {
   const p = String(filePath || "");
   const t = String(basename || "");
   const fcKind = fcFmText(fm, ["fc-kind", "kind"]).toLowerCase();
@@ -1067,20 +1091,41 @@ function classifyObsidianGraphNote(filePath, basename, fm = null, funnelMeta = n
     t,
   ].join(" ").toLowerCase();
 
-  // 1. Domains categorization
-  let domains = "knowledge";
-  if (fcKind === "item" || itemStatus || /FlightClub Platform\/Майно\//iu.test(p) || /бібліотек.*майн|tinywhoop|паяльн|дрон №|arduino/iu.test(t)) {
-    domains = "equipment";
-  } else if (profileStatus || /01_03 Профілі курсантів\/|Курсанти - профілі\/|04 Навчання курсантів\/|01_02 Потоки навчань\/|01 НАВЧАННЯ\//iu.test(p) || /(?:^|[\s,])профіль(?:$|[\s,/])/iu.test(tagsText)) {
-    domains = "training";
-  } else if (/02 МЕДІА\/|03 media\/|01_02 projects-production\/|02 копірайти\//iu.test(p) || /сценар|копірай|зйом|монтаж|медіа|smm|ютуб|мерч|1cut/iu.test(t) || /copywrite|script/i.test(tagsText)) {
-    domains = "media";
-  } else if (/05 sop\/|Daily\/|03 - Meeting notes\/|04 нотатки з зустрічей\/|04 meeting notes\/|03_01 - daily/iu.test(p) || /\bsop\b|\bdaily\b|правил|принцип|регламент/iu.test(t) || /\bdaily\b|\bsop\b/i.test(tagsText)) {
-    domains = "governance";
-  } else if (fcKind === "event" || fcKind === "user" || teamStatus || /FlightClub Platform\/(?:Люди|Події)\/|01_01 події\/|01_03_01 події\//iu.test(p) || /івент|воркшоп|лекці|універ|осеред/iu.test(t)) {
-    domains = "community";
-  } else if (/01_01 projects-fundraising\//iu.test(p) || /результат|зві[тт]|статист|фінанс|бюджет|грант|пітч|pitch|цифр/iu.test(t)) {
-    domains = "evidence";
+  // 1. Domains categorization — strictly based on Vault letter-prefix direction folders (A - ADMINISTRATIVE .. T - TECHNICAL) + ADMAX custom categories
+  const pClean = p.replace(/^FlightClub\//i, "");
+  const domainZones = Array.isArray(customDomains) && customDomains.length ? customDomains : FC_DEFAULT_LETTER_DOMAINS;
+  let domains = "dir_other";
+  const matchedByFolder = domainZones.find((z) => {
+    if (!z || z.id === "dir_other") return false;
+    const fld = String(z.folder || "").trim();
+    if (fld && (pClean.toLowerCase().startsWith(fld.toLowerCase() + "/") || pClean.toLowerCase() === fld.toLowerCase())) return true;
+    return false;
+  });
+  if (matchedByFolder) {
+    domains = matchedByFolder.id;
+  } else {
+    const dirLetterMatch = /^(?:[^/]*\/)?([ACEFMOPRTО])\s*-\s*[^/]+\//i.exec(pClean);
+    const codeMatch = /^([ACEFMOPRTО])\d{1,3}\s*[-_–]/i.exec(t);
+    const rawLetter = (dirLetterMatch?.[1] || codeMatch?.[1] || "").toUpperCase();
+    const normLetter = rawLetter === "О" ? "O" : rawLetter;
+    const matchedByCode = normLetter ? domainZones.find((z) => String(z.code || "").toUpperCase() === normLetter) : null;
+    if (matchedByCode) {
+      domains = matchedByCode.id;
+    } else if (/01_01 projects-fundraising\//iu.test(pClean)) {
+      domains = "dir_f";
+    } else if (/01_02 projects-production\//iu.test(pClean)) {
+      domains = "dir_p";
+    } else if (/02 МЕДІА\/|03 media\/|02 копірайти\//iu.test(pClean)) {
+      domains = "dir_m";
+    } else if (/01_01 події\/|01_03_01 події\/|Події\//iu.test(pClean) || fcKind === "event") {
+      domains = "dir_e";
+    } else if (/Майно\//iu.test(pClean) || fcKind === "item") {
+      domains = "dir_t";
+    } else if (/01_03 Профілі курсантів\/|04 Навчання курсантів\/|01_02 Потоки навчань\/|Люди\//iu.test(pClean) || fcKind === "user") {
+      domains = "dir_c";
+    } else if (/00 sop\/|05 sop\//iu.test(pClean)) {
+      domains = "dir_a";
+    }
   }
 
   // 2. Funnel & status categorization
@@ -2429,6 +2474,8 @@ function fcUiIconSvg(kind, doc, size = 14) {
     base: ["M3 4.2h10v8.2H3z", "M3 7h10", "M6.8 7v5.4"],
     eye: ["M1.8 8s2.4-4 6.2-4 6.2 4 6.2 4-2.4 4-6.2 4-6.2-4-6.2-4z", "M8 9.6a1.6 1.6 0 1 0 0-3.2 1.6 1.6 0 0 0 0 3.2"],
     key: ["M5.5 10.5a3 3 0 1 1 2.4-4.8L13.5 5.7v2h-1.8v1.8h-2", "M5.5 8.2h.01"],
+    gantt: ["M2.5 4.2h6", "M5.5 8h7.5", "M3.5 11.8h5"],
+    chevronDown: ["M3.5 5.8L8 10.3l4.5-4.5"],
   };
   const paths = pathsByKind[kind] || pathsByKind.file;
   const ns = "http://www.w3.org/2000/svg";
@@ -2449,6 +2496,31 @@ function fcUiIconSvg(kind, doc, size = 14) {
     svg.append(p);
   }
   return svg;
+}
+
+function fcAppendChevronCollapseBtn(parent, { key, collapsed, title, onClick } = {}) {
+  const doc = parent?.ownerDocument;
+  const label = title || (collapsed ? "Розгорнути розділ" : "Згорнути розділ");
+  const btn = parent.createEl("button", {
+    cls: "fc-collapse-chip fc-collapse-lg",
+    attr: {
+      type: "button",
+      "data-fc-collapse": key || "",
+      "aria-expanded": String(!collapsed),
+      "aria-label": label,
+      title: label,
+    },
+  });
+  const svg = doc && typeof doc.createElementNS === "function" ? fcUiIconSvg("chevronDown", doc, 16) : null;
+  if (svg) {
+    svg.setAttribute("class", "fc-ui-icon fc-collapse-chevron");
+    svg.setAttribute("stroke-width", "1.9");
+    btn.append(svg);
+  } else {
+    btn.createSpan({ cls: "fc-collapse-chevron-fallback", attr: { "aria-hidden": "true" } });
+  }
+  if (typeof onClick === "function") btn.addEventListener("click", onClick);
+  return btn;
 }
 
 function fcAppendButton(parent, { text, icon = null, cls = "fc-deck-btn", attr = {}, spanFull = false, onClick = null } = {}) {
@@ -3032,7 +3104,7 @@ function readVaultConfig(raw) {
     vaultRootId: revision && typeof v.vaultRootId === "string" && DRIVE_ID.test(v.vaultRootId) ? v.vaultRootId : null,
     vaultRootName: revision && typeof v.vaultRootName === "string" && v.vaultRootName.trim() ? v.vaultRootName.trim().slice(0, 120) : null,
     revision,
-    localVaultRoot: typeof v.localVaultRoot === "string" ? v.localVaultRoot.trim().replace(/^\/+|\/+$/g, "").slice(0, 160) : "FlightClub",
+    localVaultRoot: typeof v.localVaultRoot === "string" ? v.localVaultRoot.trim().replace(/^\/+|\/+$/g, "").slice(0, 160) : "",
     userPinnedLocalRoot: Boolean(v.userPinnedLocalRoot),
     updatedAt: typeof v.updatedAt === "string" ? v.updatedAt : null,
     deviceToken: typeof v.deviceToken === "string" && TOKEN_RE.test(v.deviceToken) ? v.deviceToken : null,
@@ -3066,6 +3138,17 @@ function readVaultConfig(raw) {
     counterTimeoutSec: [-1, 0, 30, 120].includes(Number(v.counterTimeoutSec)) ? Number(v.counterTimeoutSec) : 30,
     autoPublishEventOnCheck: v.autoPublishEventOnCheck === true,
     lastEventPublishWaGroupJid: typeof v.lastEventPublishWaGroupJid === "string" ? v.lastEventPublishWaGroupJid.trim().slice(0, 80) : "",
+    templateFolderRules: v.templateFolderRules && typeof v.templateFolderRules === "object" && !Array.isArray(v.templateFolderRules)
+      ? Object.fromEntries(
+          Object.entries(v.templateFolderRules)
+            .filter(([k, val]) => typeof k === "string" && k.trim() && k.length <= 160 && typeof val === "string" && val.length <= 200)
+            .slice(0, 80)
+            .map(([k, val]) => [k.trim(), val.trim().replace(/^\/+|\/+$/g, "")]),
+        )
+      : {},
+    teamGraphConfig: v.teamGraphConfig && typeof v.teamGraphConfig === "object" && !Array.isArray(v.teamGraphConfig)
+      ? v.teamGraphConfig
+      : null,
     syncCheckpoints: Array.isArray(v.syncCheckpoints)
       ? v.syncCheckpoints
           .filter(c => c && typeof c === "object" && typeof c.name === "string" && c.name.trim())
@@ -3398,6 +3481,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       this.folderSyncDirty = true;
       void this.runAutomaticFolderSync();
       void this.loadTeamPluginsCatalog?.({ silent: true });
+      void this.loadTeamGraphConfig?.({ silent: true });
       this.attachLiveSessionToActiveNote(this.activeNote());
       this.refreshDockViews();
     });
@@ -3618,11 +3702,30 @@ module.exports = class FlightClubMarkdown extends Plugin {
       callback: () => void this.applyNativeObsidianGraphPreset("domains", true),
     });
     this.addCommand({
+      id: "open-gantt-view",
+      name: "Відкрити FlightClub Gantt / Граф View",
+      callback: () => void this.activateZoneGraphView("domains", { layout: "gantt" }),
+    });
+    this.addCommand({
+      id: "create-from-template",
+      name: "Створити файл з шаблона (автопапка)",
+      callback: () => this.openCreateFromTemplateModal(),
+    });
+    this.addCommand({
       id: "manage-team-plugins",
-      name: "🧩 ADMAX: Налаштувати спільні плагіни команди",
+      name: "ADMAX: Налаштувати спільні плагіни команди",
       checkCallback: (checking) => {
         if (!this.accountVerified || !this.accountIsAdmax) return false;
         if (!checking) void this.openAdmaxTeamPluginsModal();
+        return true;
+      },
+    });
+    this.addCommand({
+      id: "manage-graph-config",
+      name: "ADMAX: Налаштувати граф та Gantt View",
+      checkCallback: (checking) => {
+        if (!this.accountVerified || !this.accountIsAdmax) return false;
+        if (!checking) void this.openAdmaxGraphConfigModal();
         return true;
       },
     });
@@ -5795,6 +5898,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
     this.liveConnected = false;
     this.livePeers = [];
     if (session?.timer) clearTimeout(session.timer);
+    if (session?.canvasWatcher) clearInterval(session.canvasWatcher);
     this.liveBannerEl?.remove();
     this.liveRadarEl?.remove();
     this.liveBannerEl = null;
@@ -5949,7 +6053,35 @@ module.exports = class FlightClubMarkdown extends Plugin {
       forceRefresh: true,
       lastTypedAt: 0,
       retryDelay: 0,
+      pendingRemotePage: null,
+      pendingRemoteRetries: 0,
+      lastObservedCanvasText: null,
+      canvasWatcher: null,
     };
+    if (session.isCanvas && typeof setInterval === "function") {
+      session.canvasWatcher = setInterval(() => {
+        if (!this.alive || this.liveSession !== session || this.liveApplyingRemote || session.conflict) return;
+        const canWriteNow = Boolean(this.vaultConfig?.liveEnabled && this.liveSessionAuthorized(session));
+        if (!canWriteNow) return;
+        try {
+          const canvas = this.noteView(session.file)?.canvas;
+          if (!canvas || typeof canvas.getData !== "function" || canvas.isDragging) return;
+          const data = canvas.getData();
+          if (!data || typeof data !== "object") return;
+          const serialized = JSON.stringify(data, null, 2) + "\n";
+          if (session.lastObservedCanvasText === null) {
+            session.lastObservedCanvasText = serialized;
+            return;
+          }
+          if (!FC_DRIVE_SYNC.canvasTextEquals(serialized, session.lastObservedCanvasText)) {
+            session.lastObservedCanvasText = serialized;
+            session.lastTypedAt = Date.now();
+            session.canvasPendingEdit = true;
+            if (!session.busy) this.queueLiveCheck(session, 160);
+          }
+        } catch {}
+      }, 350);
+    }
     this.liveSession = session;
     this.renderLiveBanner();
     this.queueLiveCheck(session, 0);
@@ -6211,25 +6343,57 @@ module.exports = class FlightClubMarkdown extends Plugin {
     if (isCanvas) {
       const parsed = FC_DRIVE_SYNC.readCanvas(targetNorm);
       if (!parsed || typeof this.app.vault.process !== "function") return false;
+      const liveViewBefore = this.noteView(file);
+      const liveCanvasBefore = liveViewBefore?.canvas;
+      if (liveCanvasBefore?.isDragging) return false;
       const sameViewSnapshot = () => {
         const canvas = this.noteView(file)?.canvas;
         if (canvas !== local.canvasView || !stillCurrent()) return false;
+        if (canvas?.isDragging) return false;
         const viewData = canvas?.getData?.();
         return !viewData || FC_DRIVE_SYNC.canvasTextEquals(JSON.stringify(viewData), localNorm);
       };
-      if (!sameViewSnapshot()) return false;
+      if (local.canvasView && !sameViewSnapshot()) return false;
       let written = false;
       this.markInternalSyncWrite?.(file.path);
       this.liveApplyingRemote = true;
       try {
         await this.app.vault.process(file, (disk) => {
-          if (disk !== (local.diskRaw ?? local.raw) || !sameViewSnapshot()) return disk;
+          if (!stillCurrent()) return disk;
+          if (local.canvasView && !sameViewSnapshot()) return disk;
+          const expectedDisk = local.diskRaw ?? local.raw;
+          if (disk !== expectedDisk) return disk;
           written = true;
           return targetNorm;
         });
-        if (!written || !sameViewSnapshot()) return false;
-        local.canvasView?.setData?.(parsed);
-        local.canvasView?.requestFrame?.();
+        if (!written) return false;
+        const liveView = this.noteView(file);
+        const liveCanvas = liveView?.canvas || local.canvasView;
+        if (liveCanvas) {
+          const savedTx = liveCanvas.tx;
+          const savedTy = liveCanvas.ty;
+          const savedZoom = liveCanvas.tZoom;
+          if (typeof liveCanvas.importData === "function") {
+            liveCanvas.importData(parsed, true);
+          } else if (typeof liveView?.setViewData === "function") {
+            liveView.setViewData(targetNorm, false);
+          } else {
+            liveCanvas.setData?.(parsed);
+          }
+          if (Number.isFinite(savedTx) && Number.isFinite(savedTy) && Number.isFinite(savedZoom)) {
+            if (typeof liveCanvas.setViewport === "function") {
+              liveCanvas.setViewport(savedTx, savedTy, savedZoom);
+            } else {
+              liveCanvas.tx = savedTx;
+              liveCanvas.ty = savedTy;
+              liveCanvas.tZoom = savedZoom;
+            }
+          }
+          liveCanvas.markViewportChanged?.();
+          liveCanvas.requestFrame?.();
+        }
+        if (this.liveSession?.file === file) this.liveSession.lastObservedCanvasText = targetNorm;
+        this.dirtyDriveFiles?.delete?.(file.path);
       } finally { this.liveApplyingRemote = false; }
       // Apply the snapshot immediately. Image transfers refresh the same surface later.
       void this.hydrateCanvasRemoteImages(targetNorm).then(() => {
@@ -6239,21 +6403,34 @@ module.exports = class FlightClubMarkdown extends Plugin {
     }
     const typedAt = this.lastEditorInputAt?.get(file.path);
     const modAt = this.lastLocalModifyAt?.get(file.path);
-    if ((typeof typedAt === "number" && Date.now() - typedAt < 2_500) || (typeof modAt === "number" && Date.now() - modAt < 2_500)) return false;
+    const recentTyping = typeof typedAt === "number" && Date.now() - typedAt < 350;
+    const recentModify = !local.editor && typeof modAt === "number" && Date.now() - modAt < 350;
+    if (recentTyping || recentModify) return false;
     this.markInternalSyncWrite?.(file.path);
     if (local.editor) {
       const view = this.noteView(file);
-      if (view?.editor !== local.editor || view.getMode?.() === "preview" || local.editor.getValue() !== local.raw) return false;
-      return this.applyEditorHunksPreservingCursor(local.editor, local.raw, targetNorm, 0);
+      const currentEditorVal = local.editor.getValue?.();
+      const currentEditorNorm = typeof currentEditorVal === "string" ? currentEditorVal.replace(/\r\n?/g, "\n") : null;
+      if (view?.editor !== local.editor || view.getMode?.() === "preview" || currentEditorNorm !== localNorm) return false;
+      const ok = this.applyEditorHunksPreservingCursor(local.editor, currentEditorVal, targetNorm, 0);
+      if (ok) this.dirtyDriveFiles?.delete?.(file.path);
+      return ok;
     }
     let applied = false;
     if (typeof this.app.vault.process === "function") {
-      await this.app.vault.process(file, (raw) => {
-        const view = this.noteView(file);
-        if (!stillCurrent() || (view?.editor && view.getMode?.() !== "preview") || raw !== local.raw) return raw;
-        applied = true;
-        return targetNorm;
-      });
+      this.liveApplyingRemote = true;
+      try {
+        await this.app.vault.process(file, (raw) => {
+          const view = this.noteView(file);
+          const rawNorm = String(raw ?? "").replace(/\r\n?/g, "\n");
+          if (!stillCurrent() || (view?.editor && view.getMode?.() !== "preview") || rawNorm !== localNorm) return raw;
+          applied = true;
+          return targetNorm;
+        });
+      } finally {
+        this.liveApplyingRemote = false;
+      }
+      if (applied) this.dirtyDriveFiles?.delete?.(file.path);
       return applied;
     }
     return false;
@@ -6282,6 +6459,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       sourcePath: existing?.sourcePath || file.path,
       ...sm,
     });
+    this.dirtyDriveFiles?.delete?.(file.path);
     if (this.baselineTimer) clearTimeout(this.baselineTimer);
     this.baselineTimer = setTimeout(() => {
       this.baselineTimer = null;
@@ -6382,33 +6560,53 @@ module.exports = class FlightClubMarkdown extends Plugin {
       let merged;
       if (isCanvas) {
         merged = FC_DRIVE_SYNC.mergeCanvasJsonText(base, localNorm, remoteText);
+        if (merged === null && typeof FC_DRIVE_SYNC.mergeCanvasBestEffort === "function") {
+          const parsedLocal = FC_DRIVE_SYNC.readCanvas(localNorm);
+          const parsedRemote = FC_DRIVE_SYNC.readCanvas(remoteText);
+          if (parsedLocal && parsedRemote) {
+            const localIds = new Set(parsedLocal.nodes.map((n) => n.id));
+            const overlaps = base !== null || !parsedLocal.nodes.length || !parsedRemote.nodes.length ||
+              parsedRemote.nodes.some((n) => localIds.has(n.id));
+            if (overlaps) {
+              merged = FC_DRIVE_SYNC.mergeCanvasBestEffort(base, localNorm, remoteText, { prefer: "local" });
+            }
+          }
+        }
       } else {
         merged = base === null ? null : mergeMarkdownText(base, localNorm, remoteText);
       }
       if (merged === null) {
-        if (stillCurrent()) { session.conflict = page; session.pendingCanvasPage = null; }
-        return;
+        if (stillCurrent()) { session.conflict = page; session.pendingCanvasPage = null; session.pendingRemotePage = null; }
+        return false;
       }
       if (merged !== localNorm && (!isCanvas || !FC_DRIVE_SYNC.canvasTextEquals(merged, localNorm))) {
         if (!await this.applyRawDriveContent(session.file, local, merged, stillCurrent)) {
-          if (stillCurrent() && isCanvas) session.pendingCanvasPage = page;
-          else if (stillCurrent() && !this.isEditorDirty(session.file)) session.conflict = page;
-          return;
+          if (stillCurrent() && isCanvas) {
+            session.pendingCanvasPage = page;
+            session.pendingRemoteRetries = (session.pendingRemoteRetries || 0) + 1;
+          } else if (stillCurrent()) {
+            session.pendingRemotePage = page;
+            session.pendingRemoteRetries = (session.pendingRemoteRetries || 0) + 1;
+          }
+          return false;
         }
       } else if (isCanvas) {
         void this.hydrateCanvasRemoteImages(merged);
       }
-      if (!stillCurrent()) return;
+      if (!stillCurrent()) return false;
       session.base = remoteText;
       session.liveRev = page.rev ?? session.liveRev;
       session.revision = page.version ?? session.revision;
       session.sha256 = page.sha256 ?? await contentHash(remoteText);
       session.conflict = null;
       session.pendingCanvasPage = null;
+      session.pendingRemotePage = null;
+      session.pendingRemoteRetries = 0;
+      if (isCanvas) session.lastObservedCanvasText = merged;
       if (merged === remoteText || (isCanvas && FC_DRIVE_SYNC.canvasTextEquals(merged, remoteText))) {
         await this.rememberDriveLiveBaseline(session.file, { fileId: session.fileId, version: session.revision, sha256: session.sha256 }, remoteText);
       }
-      return;
+      return true;
     }
     if (!this.liveSessionAuthorized(session) || page?.slug !== session.slug || typeof page.content !== "string" || !VERSION.test(page.updated_at)) return;
     if (session.revision && page.updated_at < session.revision) return;
@@ -6486,9 +6684,20 @@ module.exports = class FlightClubMarkdown extends Plugin {
       const local = await this.localNote(session.file);
       if (!this.presenceSessionAuthorized(session)) return;
       let current = local;
-      if (session.pendingCanvasPage && liveWriting) {
-        await this.receiveLivePage(session, session.pendingCanvasPage);
-        if (session.pendingCanvasPage) { delay = 250; return; }
+      const queuedPage = session.pendingCanvasPage || session.pendingRemotePage;
+      if (queuedPage && liveWriting) {
+        await this.receiveLivePage(session, queuedPage);
+        if (session.pendingCanvasPage || session.pendingRemotePage) {
+          if ((session.pendingRemoteRetries || 0) <= 6) {
+            delay = 280;
+            return;
+          }
+          // Avoid deadlocking the poll loop forever if editor stayed busy; force a clean refresh on this tick.
+          session.pendingCanvasPage = null;
+          session.pendingRemotePage = null;
+          session.pendingRemoteRetries = 0;
+          session.forceRefresh = true;
+        }
         current = await this.localNote(session.file);
       }
       let localComparable = isDrive ? String(current.raw ?? "").replace(/\r\n?/g, "\n") : current.body;
@@ -6566,13 +6775,13 @@ module.exports = class FlightClubMarkdown extends Plugin {
         const connectionChanged = !this.liveConnected;
         this.liveConnected = true;
         this.liveRev = response.rev ?? this.liveRev;
-        if (!session.isCanvas || !isDrive || typeof response.content !== "string") session.liveRev = response.rev ?? session.liveRev;
+        if (!isDrive || typeof response.content !== "string") session.liveRev = response.rev ?? session.liveRev;
         session.joined = true;
         session.retryDelay = 0;
         if (batch) session.batch = null;
         const oldConflict = isDrive ? (session.conflict?.sha256 || session.conflict?.version) : session.conflict?.updated_at;
         if (isDrive) {
-          if (!session.isCanvas || typeof response.content !== "string") {
+          if (typeof response.content !== "string") {
             session.revision = response.version ?? session.revision;
             session.sha256 = response.sha256 ?? session.sha256;
           }
@@ -6585,7 +6794,12 @@ module.exports = class FlightClubMarkdown extends Plugin {
             const acknowledgement = batch?.content ?? (replayed ? session.pendingCanvasAck : undefined);
             session.pendingCanvasAck = null;
             if (session.conflict) session.conflict = pagePayload;
-            else if (!session.isCanvas || liveWriting) await this.receiveLivePage(session, pagePayload, acknowledgement);
+            else if (liveWriting) await this.receiveLivePage(session, pagePayload, acknowledgement);
+            else {
+              session.liveRev = response.rev ?? session.liveRev;
+              session.revision = response.version ?? session.revision;
+              session.sha256 = response.sha256 ?? session.sha256;
+            }
           } else if (batch) {
             session.base = batch.content;
             await this.rememberDriveLiveBaseline(session.file, { fileId: session.fileId, version: response.version, sha256: response.sha256 }, batch.content);
@@ -6643,11 +6857,12 @@ module.exports = class FlightClubMarkdown extends Plugin {
           }
           if (session.isCanvas) {
             const now = Date.now();
-            const activelyEditing = now - session.lastTypedAt < 5_000 ||
-              now - session.canvasRemoteChangedAt < 5_000 || next.some(peer => peer.action === "typing");
+            const peerEditing = next.some(p => p.editing || p.action === "typing" || p.action === "editing" || p.action === "selecting");
+            const activelyEditing = now - session.lastTypedAt < 6_000 ||
+              now - session.canvasRemoteChangedAt < 6_000 || peerEditing;
             delay = session.pendingCanvasPage || batch ? 220 : activelyEditing ? 650 : 2_500;
           } else {
-            delay = batch ? 500 : next.length || Date.now() - session.lastTypedAt < 5_000 ? 1_000 : 2_500;
+            delay = session.pendingRemotePage ? 300 : batch ? 400 : next.length ? 650 : Date.now() - session.lastTypedAt < 5_000 ? 900 : 2_200;
           }
         }
       } else if (isDrive && session.isCanvas && result.status === 409 &&
@@ -8764,6 +8979,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       else if (this.liveSession) this.stopLiveSession();
       void this.fetchWorkspaceActivity?.(true);
       void this.loadTeamPluginsCatalog?.({ silent: true });
+      void this.loadTeamGraphConfig?.({ silent: true });
       const preview = this.vaultConfig.pairedReadDrive === false
         ? {
             available: 0, matches: 0, partial: false, canEdit: false,
@@ -9098,14 +9314,15 @@ module.exports = class FlightClubMarkdown extends Plugin {
     if (!isFile) return;
     if (kind === "delete") {
       const base = this.driveFiles?.get(file.path);
-      if (base && base.kind !== "platform" && base.fileId && base.userId === this.vaultConfig?.pairedUserId && this.isPathInDriveRoot(file.path)) {
+      const userOk = !base?.userId || !this.vaultConfig?.pairedUserId || base.userId === this.vaultConfig.pairedUserId;
+      if (base && base.kind !== "platform" && base.fileId && userOk && this.isPathInDriveRoot(file.path)) {
         this.pendingDriveMoves = (this.pendingDriveMoves || []).filter(m => m.fileId !== base.fileId);
         this.pendingDriveDeletes = (this.pendingDriveDeletes || []).filter(d => d.fileId !== base.fileId);
         this.pendingDriveDeletes.push({
           fileId: base.fileId, path: file.path, sourcePath: base.sourcePath || file.path,
           version: base.version, sha256: base.sha256, deletedAt: Date.now(),
         });
-        this.scheduleDriveSync(file.path);
+        this.scheduleStructurePrompt();
       }
       return;
     }
@@ -9183,7 +9400,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       : null;
     const isReservedOpPath = p => typeof p === "string" && (
       isSyncArchivePath(p) ||
-      /^(?:FlightClub Shared|FlightClub Platform|\.obsidian|\.trash|\.git|\.makemd|\.space)(?:\/|$)/i.test(p)
+      /^(?:(?:(?:інше|other)\/)?(?:(?:00\s+)?(?:FlightClub Shared|FlightClub Platform|FlightClub Sync Archive)|00\s+FlightClub)(?=\/|$)|\.obsidian|\.trash|\.git|\.makemd|\.space)(?:\/|$)/iu.test(p)
     );
 
     for (const op of this.pendingFolderOps || []) {
@@ -9240,12 +9457,21 @@ module.exports = class FlightClubMarkdown extends Plugin {
       }
     }
 
-    const total = folderRenames.length + folderCreates.length + folderDeletes.length + fileMoves.length;
+    const fileDeletes = [];
+    for (const d of this.pendingDriveDeletes || []) {
+      if (!d?.fileId || !d?.path) continue;
+      if (isReservedOpPath(d.path)) continue;
+      if (getEntry && getEntry(d.path)) continue;
+      fileDeletes.push(d);
+    }
+
+    const total = folderRenames.length + folderCreates.length + folderDeletes.length + fileMoves.length + fileDeletes.length;
     const lines = [
-      ...folderRenames.map(op => ({ kind: "rename_folder", badge: "📁 Папка", text: `${op.oldPath} → ${op.newPath}` })),
-      ...folderCreates.map(op => ({ kind: "create_folder", badge: "➕ Нова папка", text: op.path })),
-      ...fileMoves.map(m => ({ kind: "move_file", badge: "📄 Переміщено", text: `${m.oldPath} → ${m.newPath}` })),
-      ...folderDeletes.map(op => ({ kind: "delete_folder", badge: "🗑️ Видалено папку", text: op.path })),
+      ...folderRenames.map(op => ({ kind: "rename_folder", badge: "Папка", text: `${op.oldPath} → ${op.newPath}` })),
+      ...folderCreates.map(op => ({ kind: "create_folder", badge: "Нова папка", text: op.path })),
+      ...fileMoves.map(m => ({ kind: "move_file", badge: "Переміщено", text: `${m.oldPath} → ${m.newPath}` })),
+      ...folderDeletes.map(op => ({ kind: "delete_folder", badge: "Видалено папку", text: op.path })),
+      ...fileDeletes.map(d => ({ kind: "delete_file", badge: "Видалено файл", text: d.path })),
     ];
     const items = lines.map(l => `${l.badge}: ${l.text}`);
     const signature = items.join("\n");
@@ -9256,6 +9482,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       folderCreates,
       folderDeletes,
       fileMoves,
+      fileDeletes,
       lines,
       items,
       signature,
@@ -9268,7 +9495,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
     this.refreshDockViews();
     void this.persist().catch(() => {});
     if (!this.vaultConfig?.deviceToken || (!this.vaultConfig?.pairedCanEdit && !this.accountIsAdmax)) return;
-    clearTimeout(this.structurePromptTimer);
+    if (typeof clearTimeout === "function") clearTimeout(this.structurePromptTimer);
+    if (typeof setTimeout !== "function") return;
     this.structurePromptTimer = setTimeout(() => {
       this.structurePromptTimer = null;
       if (!this.alive) return;
@@ -9288,8 +9516,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
     if (!this.alive || !this.vaultConfig?.deviceToken) return;
     this.structureSnoozedAt = 0;
     this.lastPromptedStructureSig = "";
-    report("⬆️ Відправляємо нову структуру папок на головний Google Drive…");
-    await this.startVaultDownload(report, { automatic: false, includePlatform: false, structureMode: "push" });
+    report("Відправляємо зміни структури та видалення на головний Google Drive…");
+    await this.startVaultDownload(report, { automatic: false, includePlatform: false, pushLocal: true, structureMode: "push", confirmBulkTrash: true });
   }
 
   async revertStructureChangesToDrive(report = msg => new Notice(msg)) {
@@ -9298,9 +9526,10 @@ module.exports = class FlightClubMarkdown extends Plugin {
     this.lastPromptedStructureSig = "";
     this.pendingFolderOps = [];
     this.pendingDriveMoves = [];
+    this.pendingDriveDeletes = [];
     await this.persist().catch(() => {});
-    report("↩️ Повертаємо структуру папок із Google Drive…");
-    await this.startVaultDownload(report, { automatic: false, includePlatform: false, structureMode: "revert" });
+    report("Повертаємо структуру папок і видалені файли із Google Drive…");
+    await this.startVaultDownload(report, { automatic: false, includePlatform: false, pushLocal: false, structureMode: "revert" });
   }
 
   openStructureSyncModal({ force = true } = {}) {
@@ -9314,16 +9543,19 @@ module.exports = class FlightClubMarkdown extends Plugin {
     const modal = new Modal(this.app);
     this.dialog = modal;
     modal.onOpen = () => {
-      modal.titleEl?.setText?.("📁 Змінено структуру папок у Obsidian");
+      const hasOnlyDeletes = summary.fileDeletes?.length > 0 && !summary.folderRenames.length && !summary.folderCreates.length && !summary.fileMoves.length;
+      modal.titleEl?.setText?.(hasOnlyDeletes ? "Підтвердження видалення у Google Drive" : "Зміни структури та видалення у Vault");
       const root = modal.contentEl;
       root.addClass?.("fc-structure-modal");
       root.createEl("p", {
         cls: "fc-structure-lead",
-        text: `Виявлено ${summary.total} змін структури папок/файлів. Залити нову структуру на основний Google Drive?`,
+        text: hasOnlyDeletes
+          ? `Видалено локально ${summary.total} файл(ів)/папок. Видалити їх у головному Google Drive (у кошик Drive) чи відновити?`
+          : `Виявлено ${summary.total} змін структури або видалень. Застосувати їх на головний Google Drive?`,
       });
       root.createEl("p", {
         cls: "fc-deck-sub",
-        text: "🛡️ Захист від відкатів активний: фонова автосинхронізація НЕ повертатиме старі папки назад, поки ви не оберете дію.",
+        text: "Захист активний: фонова синхронізація не відновлюватиме видалені файли й не повертатиме старі папки, поки ви не оберете дію.",
       });
       const list = root.createEl("ul", { cls: "fc-structure-list" });
       for (const line of summary.items.slice(0, 16)) {
@@ -9334,9 +9566,9 @@ module.exports = class FlightClubMarkdown extends Plugin {
       }
       const actions = root.createDiv({ cls: "fc-structure-actions" });
       const pushBtn = actions.createEl("button", {
-        text: "⬆️ Залити зміни на головний Google Drive",
+        text: hasOnlyDeletes ? `Видалити у Google Drive (${summary.total})` : "Застосувати зміни на Google Drive",
         cls: "mod-cta fc-deck-btn",
-        attr: { type: "button" },
+        attr: { type: "button", "data-fc-structure-confirm-push": "" },
       });
       pushBtn.addEventListener("click", () => {
         modal.close();
@@ -9344,28 +9576,30 @@ module.exports = class FlightClubMarkdown extends Plugin {
       });
 
       const snoozeBtn = actions.createEl("button", {
-        text: "⏸ Відкласти (я ще впорядковую папки)",
+        text: "Відкласти (я ще впорядковую файли)",
         cls: "fc-deck-btn",
         attr: { type: "button" },
       });
       snoozeBtn.addEventListener("click", () => {
         this.structureSnoozedAt = Date.now();
         modal.close();
-        new Notice("⏸ Відправку структури відкладено. Зміни не відкотяться — кнопка «Залити на Drive» доступна в бічній панелі FlightClub.");
+        new Notice("Відкладено. Кнопка підтвердження або відновлення доступна в бічній панелі FlightClub.");
         this.refreshDockViews();
       });
 
       const revertBtn = actions.createEl("button", {
-        text: "↩️ Відкотити локально до версії Drive",
+        text: hasOnlyDeletes ? "Відновити видалене з Drive" : "Відкотити локально до версії Drive",
         cls: "fc-deck-btn fc-btn-revert-structure",
-        attr: { type: "button" },
+        attr: { type: "button", "data-fc-structure-confirm-revert": "" },
       });
       revertBtn.addEventListener("click", () => {
         modal.close();
         this.dialogForm({
-          title: "Підтвердити відкат структури до Google Drive",
-          description: "Локальні перейменування та переміщення папок будуть скасовані, а розташування файлів повернеться до поточної структури Google Drive (змінений текст файлів збережеться в архіві).",
-          button: "Так, повернути структуру з Drive",
+          title: hasOnlyDeletes ? "Відновити видалені файли з Google Drive?" : "Підтвердити відкат структури до Google Drive",
+          description: hasOnlyDeletes
+            ? "Локально видалені файли будуть повторно завантажені з Google Drive."
+            : "Локальні перейменування, переміщення та видалення будуть скасовані, а Vault повернеться до структури Google Drive.",
+          button: hasOnlyDeletes ? "Так, відновити з Drive" : "Так, повернути структуру з Drive",
           submit: async () => {
             await this.revertStructureChangesToDrive();
           },
@@ -11100,6 +11334,15 @@ module.exports = class FlightClubMarkdown extends Plugin {
     return { file, conflict: false };
   }
 
+  showDedupNotice(key, message, timeoutMs = 4_000, cooldownMs = 3_500) {
+    this._dedupNoticeAt ??= new Map();
+    const now = Date.now();
+    const prev = this._dedupNoticeAt.get(key) || 0;
+    if (now - prev < cooldownMs) return null;
+    this._dedupNoticeAt.set(key, now);
+    return new Notice(message, timeoutMs);
+  }
+
   async openSitePageInObsidian(slug) {
     if (!this.alive || !SLUG.test(slug) || this.importingSlug || this.savingNote) return null;
     if (this.links) {
@@ -11114,7 +11357,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
         }
       }
     }
-    if (this.driveDownloading) { new Notice("Зачекайте завершення імпорту Vault."); return null; }
+    if (this.driveDownloading) { this.showDedupNotice("vault-import-busy", "Зачекайте завершення імпорту Vault."); return null; }
     if (!this.vaultConfig.deviceToken) {
       this.pendingImport = slug;
       void this.startPairingFlow();
@@ -12213,13 +12456,260 @@ module.exports = class FlightClubMarkdown extends Plugin {
     return this._graphEntityPending;
   }
 
+  getEffectiveGraphConfig() {
+    const remote = this.teamGraphConfig?.config || this.vaultConfig?.teamGraphConfig || null;
+    const defaultLayout = GRAPH_LAYOUT_ORDER.includes(remote?.defaultLayout) ? remote.defaultLayout : "gantt";
+    const defaultMode = Object.hasOwn(FC_GRAPH_CATEGORIZATIONS, remote?.defaultMode) ? remote.defaultMode : "domains";
+    const defaultTag = typeof remote?.defaultTag === "string" ? remote.defaultTag.trim().toLowerCase() : "project";
+    let categories = FC_DEFAULT_LETTER_DOMAINS;
+    if (Array.isArray(remote?.categories) && remote.categories.length) {
+      const mapped = remote.categories
+        .filter((c) => c && c.hidden !== true && c.id && c.label)
+        .map((c) => {
+          const hex = /^#[0-9a-f]{6}$/i.test(c.color || "") ? c.color : "#64748b";
+          return {
+            id: c.id,
+            code: c.code || "",
+            folder: c.folder || c.label,
+            label: c.label,
+            icon: "",
+            color: hex,
+            rgb: parseInt(hex.slice(1), 16) || 0x64748b,
+            query: c.folder ? `path:"${c.folder}"` : "",
+          };
+        });
+      if (mapped.length) {
+        if (!mapped.some((z) => z.id === "dir_other")) {
+          mapped.push(FC_DEFAULT_LETTER_DOMAINS[FC_DEFAULT_LETTER_DOMAINS.length - 1]);
+        }
+        categories = mapped;
+      }
+    }
+    return { defaultLayout, defaultMode, defaultTag, categories, rawCategories: remote?.categories || null };
+  }
+
+  async loadTeamGraphConfig({ silent = true } = {}) {
+    const token = this.vaultConfig?.deviceToken;
+    if (!token || !this.accountVerified) return null;
+    try {
+      const response = await this.timedSiteRequest({
+        url: SITE + "/m/obsidian-sync?obsidian=graph-config-v1",
+        method: "GET",
+        headers: this.authHeaders(token),
+        throw: false,
+      }, 15_000);
+      if (response?.status === 200 && response.json?.ok === true) {
+        this.teamGraphConfig = {
+          revision: response.json.revision || null,
+          updatedAt: response.json.updatedAt || null,
+          updatedBy: response.json.updatedBy || null,
+          config: response.json.config || null,
+        };
+        if (response.json.config) {
+          this.vaultConfig.teamGraphConfig = response.json.config;
+          void this.persist?.().catch(() => {});
+        }
+        return this.teamGraphConfig;
+      }
+      if (!silent) throw new Error(response?.json?.error || "Не вдалося завантажити налаштування графа.");
+    } catch (error) {
+      if (!silent) throw error;
+    }
+    return null;
+  }
+
+  async updateNoteFrontmatterDates(notePath, patch) {
+    const file = this.app?.vault?.getAbstractFileByPath?.(notePath);
+    if (!(file instanceof TFile)) return false;
+    const cleanPatch = {};
+    for (const [k, v] of Object.entries(patch || {})) {
+      if (typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v)) cleanPatch[k] = v;
+    }
+    if (!Object.keys(cleanPatch).length) return false;
+    try {
+      if (typeof this.app?.fileManager?.processFrontMatter === "function") {
+        await this.app.fileManager.processFrontMatter(file, (fm) => {
+          for (const [k, v] of Object.entries(cleanPatch)) fm[k] = v;
+        });
+      } else if (typeof this.app?.vault?.process === "function" && typeof FC_YAML_PROPS?.upsertYamlProperties === "function") {
+        await this.app.vault.process(file, (raw) => FC_YAML_PROPS.upsertYamlProperties(raw, cleanPatch));
+      } else {
+        return false;
+      }
+      if (this.isPathInDriveRoot?.(file.path)) {
+        this.dirtyDriveFiles ??= new Set();
+        this.dirtyDriveFiles.add(file.path);
+        this.scheduleDriveSync?.(file.path);
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  openAdmaxGraphConfigModal({ onSaved } = {}) {
+    if (!this.accountIsAdmax) {
+      new Notice("Лише ADMAX може налаштовувати граф та Gantt команди.");
+      return;
+    }
+    this.dialog?.close();
+    const modal = new Modal(this.app);
+    this.dialog = modal;
+    modal.onOpen = async () => {
+      modal.titleEl?.setText?.("Налаштування Графа та Gantt (ADMAX)");
+      const root = modal.contentEl.createDiv({ cls: "fc-graph-cfg-modal", attr: { "data-fc-admax-graph-modal": "" } });
+      root.createEl("p", {
+        cls: "fc-deck-sub",
+        text: "Визначає вигляд за замовчуванням, стартовий тег-фільтр і категорії напрямів для всієї команди в Obsidian.",
+      });
+      const statusEl = root.createEl("p", { cls: "fc-sync-status", text: "Завантажуємо поточні налаштування…", attr: { role: "status" } });
+      await this.loadTeamGraphConfig({ silent: true });
+      if (!this.alive || this.dialog !== modal) return;
+      const cur = this.getEffectiveGraphConfig();
+      const draftCats = (cur.rawCategories && cur.rawCategories.length
+        ? cur.rawCategories.map((c) => ({ ...c }))
+        : FC_DEFAULT_LETTER_DOMAINS.filter((z) => z.id !== "dir_other").map((z) => ({
+            id: z.id, code: z.code, folder: z.folder, label: z.label, color: z.color, hidden: false,
+          })));
+      statusEl.setText(this.teamGraphConfig?.updatedBy ? `Останнє оновлення: ${this.teamGraphConfig.updatedBy}` : "Використовуються стандартні налаштування FlightClub.");
+
+      const formGrid = root.createDiv({ cls: "fc-graph-cfg-grid" });
+      const layoutLbl = formGrid.createEl("label", { cls: "fc-deck-field" });
+      layoutLbl.createSpan({ text: "Вигляд за замовчуванням" });
+      const layoutSel = layoutLbl.createEl("select", { attr: { "data-fc-graph-cfg-layout": "" } });
+      for (const [k, l] of [["gantt", "Гант"], ["zones", "Зони"], ["obsidian", "Фізика"], ["roadmap", "Роадмап"]]) {
+        const opt = layoutSel.createEl("option", { text: l, attr: { value: k } });
+        if (k === cur.defaultLayout) opt.selected = true;
+      }
+
+      const tagLbl = formGrid.createEl("label", { cls: "fc-deck-field" });
+      tagLbl.createSpan({ text: "Стартовий тег-фільтр (порожньо = усі нотатки)" });
+      const tagInput = tagLbl.createEl("input", {
+        attr: { type: "text", placeholder: "project", "data-fc-graph-cfg-tag": "" },
+      });
+      tagInput.value = cur.defaultTag;
+
+      const modeLbl = formGrid.createEl("label", { cls: "fc-deck-field" });
+      modeLbl.createSpan({ text: "Групування за замовчуванням" });
+      const modeSel = modeLbl.createEl("select", { attr: { "data-fc-graph-cfg-mode": "" } });
+      for (const [k, l] of [["domains", "Напрями (A–T)"], ["funnel", "Воронка"], ["hubs", "Осередки"], ["timeline", "Дати"], ["topics", "Теми"]]) {
+        const opt = modeSel.createEl("option", { text: l, attr: { value: k } });
+        if (k === cur.defaultMode) opt.selected = true;
+      }
+
+      root.createEl("h4", { cls: "fc-settings-section-title", text: "Категорії напрямів (папки)" });
+      const catListEl = root.createDiv({ cls: "fc-graph-cfg-cats" });
+      const renderCats = () => {
+        catListEl.empty?.();
+        draftCats.forEach((cat, idx) => {
+          const row = catListEl.createDiv({ cls: "fc-graph-cfg-cat-row" });
+          const visCb = row.createEl("input", { attr: { type: "checkbox", title: "Показувати категорію" } });
+          visCb.checked = !cat.hidden;
+          visCb.addEventListener("change", () => { cat.hidden = !visCb.checked; });
+          const colorIn = row.createEl("input", { cls: "fc-graph-cfg-color", attr: { type: "color" } });
+          colorIn.value = /^#[0-9a-f]{6}$/i.test(cat.color || "") ? cat.color : "#64748b";
+          colorIn.addEventListener("input", () => { cat.color = colorIn.value; });
+          const labelIn = row.createEl("input", { cls: "fc-graph-cfg-label", attr: { type: "text", placeholder: "Назва категорії" } });
+          labelIn.value = cat.label || "";
+          labelIn.addEventListener("input", () => { cat.label = labelIn.value; });
+          const folderIn = row.createEl("input", { cls: "fc-graph-cfg-folder", attr: { type: "text", placeholder: "Папка (напр. R - R&D)" } });
+          folderIn.value = cat.folder || "";
+          folderIn.addEventListener("input", () => { cat.folder = folderIn.value; });
+          const delBtn = row.createEl("button", { text: "×", cls: "fc-row-action-btn", attr: { type: "button", title: "Прибрати рядок" } });
+          delBtn.addEventListener("click", () => { draftCats.splice(idx, 1); renderCats(); });
+        });
+      };
+      renderCats();
+
+      const catTools = root.createDiv({ cls: "fc-deck-grid" });
+      fcAppendButton(catTools, {
+        text: "Додати категорію",
+        cls: "fc-deck-btn",
+        onClick: () => {
+          draftCats.push({ id: "dir_custom_" + (draftCats.length + 1), code: "", folder: "", label: "Новий напрям", color: "#64748b", hidden: false });
+          renderCats();
+        },
+      });
+      fcAppendButton(catTools, {
+        text: "Скинути до A–T",
+        cls: "fc-deck-btn",
+        onClick: () => {
+          draftCats.splice(0, draftCats.length, ...FC_DEFAULT_LETTER_DOMAINS.filter((z) => z.id !== "dir_other").map((z) => ({
+            id: z.id, code: z.code, folder: z.folder, label: z.label, color: z.color, hidden: false,
+          })));
+          layoutSel.value = "gantt";
+          modeSel.value = "domains";
+          tagInput.value = "project";
+          renderCats();
+        },
+      });
+
+      const footer = root.createDiv({ cls: "fc-conflict-actions" });
+      const saveBtn = footer.createEl("button", { text: "Зберегти для команди", cls: "mod-cta fc-deck-btn", attr: { type: "button", "data-fc-graph-cfg-save": "" } });
+      const cancelBtn = footer.createEl("button", { text: "Скасувати", cls: "fc-deck-btn", attr: { type: "button" } });
+      cancelBtn.addEventListener("click", () => modal.close());
+
+      saveBtn.addEventListener("click", async () => {
+        saveBtn.disabled = cancelBtn.disabled = true;
+        statusEl.setText("Зберігаємо налаштування графа…");
+        const nextConfig = {
+          defaultLayout: layoutSel.value,
+          defaultMode: modeSel.value,
+          defaultTag: tagInput.value.replace(/^#+/, "").trim().toLowerCase(),
+          categories: draftCats
+            .map((c) => ({
+              id: c.id,
+              code: (c.code || (c.folder || "").match(/^([A-Z])\s*-/i)?.[1] || "").toUpperCase(),
+              folder: (c.folder || "").trim(),
+              label: (c.label || c.folder || "").trim(),
+              color: /^#[0-9a-f]{6}$/i.test(c.color || "") ? c.color : "#64748b",
+              hidden: Boolean(c.hidden),
+            }))
+            .filter((c) => c.id && c.label),
+        };
+        try {
+          const res = await this.timedSiteRequest({
+            url: SITE + "/m/obsidian-sync?obsidian=graph-config-v1",
+            method: "POST",
+            headers: { "Content-Type": "application/json", ...this.authHeaders() },
+            body: JSON.stringify({ expectedRevision: this.teamGraphConfig?.revision || null, config: nextConfig }),
+            throw: false,
+          }, 15_000);
+          if (res?.status !== 200 || res.json?.ok !== true) {
+            throw new Error(res?.json?.error || "Не вдалося зберегти налаштування графа.");
+          }
+          this.teamGraphConfig = {
+            revision: res.json.revision || null,
+            updatedAt: res.json.updatedAt || null,
+            updatedBy: res.json.updatedBy || "ADMAX",
+            config: res.json.config || nextConfig,
+          };
+          this.vaultConfig.teamGraphConfig = this.teamGraphConfig.config;
+          await this.persist?.().catch(() => {});
+          new Notice("Налаштування Графа та Gantt збережено для всієї команди.");
+          modal.close();
+          onSaved?.(this.teamGraphConfig.config);
+        } catch (err) {
+          statusEl.setText(err instanceof Error ? err.message : "Помилка збереження.");
+          saveBtn.disabled = cancelBtn.disabled = false;
+        }
+      });
+    };
+    modal.onClose = () => {
+      if (this.dialog === modal) this.dialog = null;
+      modal.contentEl?.empty?.();
+    };
+    modal.open();
+  }
+
   collectObsidianGraphNotes(withLinks = false) {
     const files = typeof this.app?.vault?.getMarkdownFiles === "function"
       ? this.app.vault.getMarkdownFiles()
       : [];
-    const primaryRoot = (this.vaultConfig?.localVaultRoot || "FlightClub").replace(/^\/+|\/+$/g, "");
+    const primaryRoot = (this.vaultConfig?.localVaultRoot || "").replace(/^\/+|\/+$/g, "");
     const allPaths = new Set(files.map((f) => f?.path).filter(Boolean));
     const funnelIndex = withLinks ? this.buildPersonFunnelIndex?.()?.map || new Map() : new Map();
+    const activeDomains = this.getEffectiveGraphConfig?.().categories || FC_DEFAULT_LETTER_DOMAINS;
 
     const rawRecords = [];
     const tagCounts = new Map();
@@ -12231,11 +12721,15 @@ module.exports = class FlightClubMarkdown extends Plugin {
       // Exclude hidden items, trash, templates, and legacy import logs / duplicate folders
       if (/(?:^|\/)(?:\.trash|Templates?|Шаблони|03 google drive import)\//i.test(f.path)) continue;
       if (/(?:^|\/)(?:Курсанти - профілі|КАЛОВІ МАСИ З ГУГЛ ДРАЙВА|03 google drive import)\//i.test(f.path)) continue;
-      if (/^FlightClub Platform\/Приховані\//i.test(f.path)) continue;
-      // Deduplicate FlightClub Shared mirror copies when primary FlightClub copy exists
-      if (f.path.startsWith("FlightClub Shared/") && primaryRoot && primaryRoot !== "FlightClub Shared") {
+      if (/(?:^|\/)(?:00\s+)?FlightClub Platform\/Приховані\//i.test(f.path)) continue;
+      // Deduplicate FlightClub Shared mirror copies and legacy FlightClub/ copies when root copy exists
+      if (f.path.startsWith("FlightClub Shared/")) {
         const rel = f.path.slice("FlightClub Shared/".length);
-        if (allPaths.has(`${primaryRoot}/${rel}`)) continue;
+        if (allPaths.has(rel) || allPaths.has(`FlightClub/${rel}`) || (primaryRoot && allPaths.has(`${primaryRoot}/${rel}`))) continue;
+      }
+      if (f.path.startsWith("FlightClub/") && !primaryRoot) {
+        const rel = f.path.slice("FlightClub/".length);
+        if (allPaths.has(rel)) continue;
       }
 
       const cache = this.app?.metadataCache?.getFileCache?.(f) || null;
@@ -12263,7 +12757,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
         if (dateInfo?.ym) monthCounts.set(dateInfo.ym, (monthCounts.get(dateInfo.ym) || 0) + 1);
       }
 
-      const cls = classifyObsidianGraphNote(f.path, basename, fm, funnelMeta, dateInfo, tags);
+      const cls = classifyObsidianGraphNote(f.path, basename, fm, funnelMeta, dateInfo, tags, activeDomains);
       const statusMeta = withLinks ? this.equipmentStatusForPath?.(f.path) || this.personStatusForPath?.(f.path, funnelIndex) : null;
       const itemHolder = withLinks ? fcFmText(fm, ["item-holder"]) : "";
       const fcKind = fcFmText(fm, ["fc-kind"]).toLowerCase();
@@ -12357,6 +12851,10 @@ module.exports = class FlightClubMarkdown extends Plugin {
         dateLabel: dateInfo ? `${dateInfo.source}: ${dateInfo.label}` : "",
         startMs: timelineSpan.startMs,
         endMs: timelineSpan.endMs,
+        redlineMs: timelineSpan.redlineMs,
+        projectStartIso: timelineSpan.projectStartIso,
+        projectDeadlineIso: timelineSpan.projectDeadlineIso,
+        projectRedlineIso: timelineSpan.projectRedlineIso,
         spanDays: timelineSpan.spanDays,
         hasExplicitDate: timelineSpan.hasExplicitDate,
         milestones: timelineSpan.milestones,
@@ -12409,8 +12907,16 @@ module.exports = class FlightClubMarkdown extends Plugin {
       return true;
     };
 
+    const matchesTag = (rec, tag) => {
+      if (!tag) return true;
+      if (rec.tags.includes(tag)) return true;
+      if (tag === "project" && rec.tags.includes("projects")) return true;
+      if (tag === "projects" && rec.tags.includes("project")) return true;
+      return false;
+    };
+
     let filteredNotes = rawRecords.filter((rec) => {
-      if (activeTag && !rec.tags.includes(activeTag)) return false;
+      if (activeTag && !matchesTag(rec, activeTag)) return false;
       if (!matchesDateFilter(rec)) return false;
       return true;
     });
@@ -12465,7 +12971,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
     }
 
     let finalNodes = filteredNotes.map((n) => ({ ...n }));
-    let customZones = null;
+    let customZones = validMode === "domains" ? (this.getEffectiveGraphConfig?.().categories || FC_DEFAULT_LETTER_DOMAINS) : null;
     if (validMode === "topics" && finalNodes.length > 0) {
       const topicCounts = new Map();
       for (const n of finalNodes) {
@@ -12645,6 +13151,11 @@ module.exports = class FlightClubMarkdown extends Plugin {
     for (const { view } of this.app?.workspace?.getLeavesOfType?.("canvas") || []) {
       view?.contentEl?.classList?.remove("fc-generated-canvas");
     }
+    for (const { view } of this.app?.workspace?.getLeavesOfType?.("empty") || []) {
+      const box = view?.contentEl?.querySelector?.("[data-fc-newtab-actions]")
+        || view?.containerEl?.querySelector?.("[data-fc-newtab-actions]");
+      try { box?.remove?.(); } catch {}
+    }
     if (!this._nativeGraphOverlays) return;
     for (const entry of this._nativeGraphOverlays.values()) {
       try { entry.ctrl?.destroy?.(); } catch {}
@@ -12659,6 +13170,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
   enhanceNativeObsidianGraphLeaves() {
     if (!this.alive) return;
     this.enhanceGeneratedCanvasLeaves();
+    this.enhanceEmptyTabLeaves();
     const leaves = this.app?.workspace?.getLeavesOfType?.("graph") || [];
     this._nativeGraphOverlays ??= new Map();
     const activeHosts = new Set();
@@ -12674,59 +13186,9 @@ module.exports = class FlightClubMarkdown extends Plugin {
 
       let state = this._nativeGraphOverlays.get(contentEl);
       if (!state) {
-        const watermark = doc.createElement("div");
-        watermark.className = "fc-native-graph-watermark";
-        watermark.setAttribute("aria-hidden", "true");
-        if (typeof BRAND_LOGO === "string" && BRAND_LOGO.startsWith("data:image/")) {
-          const logoImg = doc.createElement("img");
-          logoImg.className = "fc-zgraph-bg-logo";
-          logoImg.src = BRAND_LOGO;
-          logoImg.alt = "";
-          logoImg.draggable = false;
-          watermark.append(logoImg);
-        }
-        const wmRing = doc.createElementNS("http://www.w3.org/2000/svg", "svg");
-        wmRing.setAttribute("class", "fc-zgraph-bg-ring");
-        wmRing.setAttribute("viewBox", "0 0 100 100");
-        appendBrandIconSvg(wmRing, doc);
-        watermark.append(wmRing);
-        contentEl.prepend(watermark);
-
         const hud = doc.createElement("div");
         hud.className = "fc-native-graph-hud";
         hud.setAttribute("data-fc-native-graph-hud", "");
-        const brandPill = doc.createElement("span");
-        brandPill.className = "fc-native-graph-brand";
-        brandPill.textContent = "FlightClub";
-        hud.append(brandPill);
-
-        const presets = doc.createElement("div");
-        presets.className = "fc-native-graph-presets";
-        hud.append(presets);
-        const modeButtons = new Map();
-        const modeEntries = [
-          ["domains", "🧭 Напрями"],
-          ["funnel", "📊 Статуси"],
-          ["hubs", "📍 Осередки"],
-          ["timeline", "📅 Дати"],
-          ["topics", "🏷️ Теми"],
-        ];
-        for (const [mKey, mLabel] of modeEntries) {
-          const btn = doc.createElement("button");
-          btn.type = "button";
-          btn.className = "fc-native-graph-pill";
-          btn.textContent = mLabel;
-          btn.setAttribute("data-fc-native-mode", mKey);
-          btn.addEventListener("click", () => {
-            this.zoneGraphMode = mKey;
-            if (state.canvasOpen && state.ctrl?.setMode && Object.hasOwn(FC_GRAPH_CATEGORIZATIONS, mKey)) {
-              state.ctrl.setMode(mKey);
-            }
-            void this.applyNativeObsidianGraphPreset(mKey, false);
-          });
-          presets.append(btn);
-          modeButtons.set(mKey, btn);
-        }
 
         const overlay = doc.createElement("div");
         overlay.className = "fc-native-graph-canvas-overlay";
@@ -12737,8 +13199,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
         canvasToggle.className = "fc-native-graph-canvas-btn";
         canvasToggle.setAttribute("data-fc-native-canvas-toggle", "");
         const syncOverlayUi = () => {
-          canvasToggle.textContent = state.canvasOpen ? "Нативний граф" : "Граф FlightClub";
-          presets.hidden = state.canvasOpen;
+          canvasToggle.textContent = state.canvasOpen ? "Нативний граф" : "Gantt View";
           canvasToggle.classList.toggle("is-active", state.canvasOpen);
           contentEl.classList?.toggle?.("is-fc-canvas-mode", state.canvasOpen);
           overlay.hidden = !state.canvasOpen;
@@ -12747,10 +13208,12 @@ module.exports = class FlightClubMarkdown extends Plugin {
           state.canvasOpen = open;
           syncOverlayUi();
           if (state.canvasOpen && !state.ctrl) {
+            const cfg = this.getEffectiveGraphConfig?.() || { defaultLayout: "gantt", defaultMode: "domains" };
             state.ctrl = this.renderZoneGraphPanel(overlay, {
               expanded: true,
               isTabView: true,
-              initialMode: Object.hasOwn(FC_GRAPH_CATEGORIZATIONS, this.zoneGraphMode) ? this.zoneGraphMode : "domains",
+              initialMode: Object.hasOwn(FC_GRAPH_CATEGORIZATIONS, this.zoneGraphMode) ? this.zoneGraphMode : cfg.defaultMode,
+              initialLayout: cfg.defaultLayout || "gantt",
             });
           } else if (!state.canvasOpen && state.ctrl) {
             state.ctrl.destroy?.();
@@ -12762,14 +13225,9 @@ module.exports = class FlightClubMarkdown extends Plugin {
         hud.append(canvasToggle);
 
         contentEl.append(hud, overlay);
-        state = { host: contentEl, watermark, hud, overlay, modeButtons, setCanvasOpen, canvasOpen: false, ctrl: null };
+        state = { host: contentEl, watermark: null, hud, overlay, modeButtons: new Map(), setCanvasOpen, canvasOpen: false, ctrl: null };
         this._nativeGraphOverlays.set(contentEl, state);
-        setCanvasOpen(true);
-      }
-
-      const activeMode = this.zoneGraphMode || "domains";
-      for (const [mKey, btn] of state.modeButtons) {
-        btn.classList.toggle("is-active", mKey === activeMode);
+        syncOverlayUi();
       }
     }
 
@@ -12788,11 +13246,13 @@ module.exports = class FlightClubMarkdown extends Plugin {
     return renderGraphInsights(this, container, options);
   }
 
-  async activateZoneGraphView(initialMode = null) {
-    const mode = Object.hasOwn(GRAPH_MODES, initialMode || this.zoneGraphMode)
-      ? (initialMode || this.zoneGraphMode)
+  async activateZoneGraphView(initialMode = null, opts = {}) {
+    const cfg = this.getEffectiveGraphConfig?.() || { defaultLayout: "gantt", defaultMode: "domains" };
+    const mode = Object.hasOwn(GRAPH_MODES, initialMode || this.zoneGraphMode || cfg.defaultMode)
+      ? (initialMode || this.zoneGraphMode || cfg.defaultMode)
       : "domains";
     this.zoneGraphMode = mode;
+    const layout = opts?.layout || null;
     if (Platform?.isMobileApp) {
       this.openZoneGraphModal(mode);
       return;
@@ -12810,6 +13270,9 @@ module.exports = class FlightClubMarkdown extends Plugin {
         if (leaf) {
           ws.revealLeaf?.(leaf);
           leaf.view?.render?.(mode);
+          if (layout && leaf.view?.graphCtrl?.setPhysicsLayout) {
+            leaf.view.graphCtrl.setPhysicsLayout(layout);
+          }
           return;
         }
       }
@@ -12817,23 +13280,297 @@ module.exports = class FlightClubMarkdown extends Plugin {
     this.openZoneGraphModal(mode);
   }
 
-  renderZoneGraphPanel(container, { expanded = false, isTabView = false, initialMode = null, onCloseModal = null } = {}) {
+  listVaultTemplates() {
+    const files = typeof this.app?.vault?.getMarkdownFiles === "function"
+      ? this.app.vault.getMarkdownFiles()
+      : [];
+    const matched = [];
+    const seen = new Set();
+    for (const f of files) {
+      if (!f?.path || isSyncArchivePath(f.path)) continue;
+      const inTplDir = /(?:^|\/)(?:(?:інше|other)\/)?(?:Templates?|Шаблони)\//iu.test(f.path);
+      const isTplName = /(?:^|\/)(?:template|шаблон|phone note template)/iu.test(f.path);
+      if (!inTplDir && !isTplName) continue;
+      if (seen.has(f.path)) continue;
+      seen.add(f.path);
+      matched.push({
+        file: f,
+        path: f.path,
+        name: f.name || f.path.split("/").pop() || f.path,
+        basename: f.basename || (f.name || f.path.split("/").pop() || "").replace(/\.md$/i, ""),
+      });
+    }
+    return matched.sort((a, b) => a.basename.localeCompare(b.basename, "uk"));
+  }
+
+  defaultFolderForTemplate(templateNameOrPath) {
+    const s = String(templateNameOrPath || "").toLowerCase();
+    const hasDir = (dir) => Boolean(this.app?.vault?.getAbstractFileByPath?.(dir));
+    const pick = (preferred) => (hasDir(preferred) ? preferred : "");
+    if (/sop/i.test(s)) return pick("00 sop");
+    if (/event|поді/i.test(s)) return pick("E - EVENTS");
+    if (/meeting|зустріч|сінк/i.test(s)) return pick("нотатки з зустрчей");
+    if (/профіль|курсант|group|потік/i.test(s)) return pick("C - COMMUNITY");
+    if (/project|проєкт/i.test(s)) return pick("R - R&D");
+    if (/daily|дейлі/i.test(s)) return pick("інше");
+    return "";
+  }
+
+  resolveTemplateTargetFolder(tpl) {
+    const rules = this.vaultConfig?.templateFolderRules || {};
+    if (tpl?.path && Object.hasOwn(rules, tpl.path)) return rules[tpl.path];
+    if (tpl?.name && Object.hasOwn(rules, tpl.name)) return rules[tpl.name];
+    if (tpl?.basename && Object.hasOwn(rules, tpl.basename)) return rules[tpl.basename];
+    return this.defaultFolderForTemplate(tpl?.name || tpl?.path || "");
+  }
+
+  renderTemplateText(raw, title) {
+    const now = new Date();
+    const pad = (n) => String(n).padStart(2, "0");
+    const yyyy = now.getFullYear();
+    const mm = pad(now.getMonth() + 1);
+    const dd = pad(now.getDate());
+    const hh = pad(now.getHours());
+    const min = pad(now.getMinutes());
+    const iso = `${yyyy}-${mm}-${dd}`;
+    const uk = `${dd}.${mm}.${yyyy}`;
+    const time = `${hh}:${min}`;
+    return String(raw || "")
+      .replace(/\{\{\s*title\s*\}\}/gi, title)
+      .replace(/<%\s*tp\.file\.title\s*%>/gi, title)
+      .replace(/\{\{\s*date:DD\.MM\.YYYY\s*\}\}/gi, uk)
+      .replace(/<%\s*tp\.date\.now\(\s*["']DD\.MM\.YYYY["']\s*\)\s*%>/gi, uk)
+      .replace(/\{\{\s*date(?::YYYY-MM-DD)?\s*\}\}/gi, iso)
+      .replace(/<%\s*tp\.date\.now\(\s*(?:["']YYYY-MM-DD["'])?\s*\)\s*%>/gi, iso)
+      .replace(/\{\{\s*time(?::HH:mm)?\s*\}\}/gi, time)
+      .replace(/<%\s*tp\.date\.now\(\s*["']HH:mm["']\s*\)\s*%>/gi, time);
+  }
+
+  async createNoteFromTemplate(tpl, rawTitle, overrideFolder = undefined, targetLeaf = null) {
+    const tplFile = tpl?.file || (tpl?.path ? tpl : null);
+    if (!tplFile || !this.app?.vault) return null;
+    const safeTitle = String(rawTitle || tpl.basename || "Нова нотатка")
+      .replace(/[\\/:*?"<>|#^\[\]]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 120) || "Нова нотатка";
+    const folder = String(overrideFolder !== undefined ? overrideFolder : this.resolveTemplateTargetFolder(tpl))
+      .trim()
+      .replace(/^\/+|\/+$/g, "");
+    if (folder) {
+      const segs = folder.split("/").filter(Boolean);
+      let acc = "";
+      for (const seg of segs) {
+        acc = acc ? `${acc}/${seg}` : seg;
+        if (!this.app.vault.getAbstractFileByPath(acc)) {
+          await this.app.vault.createFolder(acc);
+        }
+      }
+    }
+    const basePrefix = folder ? `${folder}/` : "";
+    let finalPath = `${basePrefix}${safeTitle}.md`;
+    let suffix = 2;
+    while (this.app.vault.getAbstractFileByPath(finalPath) && suffix < 100) {
+      finalPath = `${basePrefix}${safeTitle} (${suffix++}).md`;
+    }
+    const tplRaw = await this.app.vault.read(tplFile);
+    const rendered = this.renderTemplateText(tplRaw, safeTitle);
+    const created = await this.app.vault.create(finalPath, rendered);
+    const leaf = targetLeaf || this.app.workspace?.getLeaf?.(false) || this.app.workspace?.getLeaf?.("tab");
+    if (leaf?.openFile && created) await leaf.openFile(created, { active: true });
+    if (created?.path && this.isPathInDriveRoot?.(created.path)) {
+      this.dirtyDriveFiles ??= new Set();
+      this.dirtyDriveFiles.add(created.path);
+      this.scheduleDriveSync?.(created.path);
+    }
+    new Notice(`Створено: ${finalPath}`);
+    return created;
+  }
+
+  openCreateFromTemplateModal(targetLeaf = null) {
+    const templates = this.listVaultTemplates();
+    this.dialog?.close();
+    const modal = new Modal(this.app);
+    this.dialog = modal;
+    modal.onOpen = () => {
+      modal.titleEl?.setText?.("Створити файл з шаблона");
+      const root = modal.contentEl.createDiv({ cls: "fc-tpl-modal", attr: { "data-fc-template-modal": "" } });
+      if (!templates.length) {
+        root.createEl("p", {
+          cls: "fc-deck-sub",
+          text: "У Vault не знайдено шаблонів у папці «інше/Templates» або «Templates». Синхронізуйте Vault або додайте шаблон.",
+        });
+        return;
+      }
+      const folders = this.vaultFolders();
+      let selectedTpl = templates[0];
+
+      const searchInput = root.createEl("input", {
+        cls: "fc-tpl-search",
+        attr: { type: "search", placeholder: "Пошук шаблона…", "aria-label": "Пошук шаблона", "data-fc-tpl-search": "" },
+      });
+
+      const listEl = root.createDiv({ cls: "fc-tpl-list", attr: { role: "listbox", "aria-label": "Шаблони" } });
+
+      const formBox = root.createDiv({ cls: "fc-tpl-form" });
+      const titleField = formBox.createEl("label", { cls: "fc-deck-field" });
+      titleField.createSpan({ text: "Назва нового файлу" });
+      const titleInput = titleField.createEl("input", {
+        attr: { type: "text", placeholder: "Введіть назву нотатки…", "data-fc-tpl-title": "" },
+      });
+
+      const folderField = formBox.createEl("label", { cls: "fc-deck-field" });
+      folderField.createSpan({ text: "Папка призначення (автоматично з налаштувань)" });
+      const folderSelect = folderField.createEl("select", { attr: { "data-fc-tpl-folder": "" } });
+      const populateFolders = (val) => {
+        folderSelect.empty?.();
+        const opts = folders.includes(val) ? folders : [...folders, val].filter((v, i, a) => a.indexOf(v) === i);
+        for (const fPath of opts) {
+          const opt = folderSelect.createEl("option", {
+            text: fPath || "Корінь Obsidian Vault",
+            attr: { value: fPath },
+          });
+          if (fPath === val) opt.selected = true;
+        }
+        folderSelect.value = val;
+      };
+
+      const selectTemplate = (tpl) => {
+        selectedTpl = tpl;
+        const resolved = this.resolveTemplateTargetFolder(tpl);
+        populateFolders(resolved);
+        if (!titleInput.value.trim()) {
+          const cleanDefault = tpl.basename.replace(/^(?:template|шаблон)\s*[-–:]?\s*/i, "").trim();
+          const todayIso = new Date().toISOString().slice(0, 10);
+          titleInput.placeholder = cleanDefault ? `${cleanDefault} ${todayIso}` : `Нотатка ${todayIso}`;
+        }
+        renderList();
+      };
+
+      const renderList = () => {
+        listEl.empty?.();
+        const q = searchInput.value.trim().toLowerCase();
+        const visible = templates.filter((t) => !q || t.basename.toLowerCase().includes(q) || t.path.toLowerCase().includes(q));
+        if (!visible.length) {
+          listEl.createEl("p", { cls: "fc-deck-sub", text: "Шаблонів за цим запитом не знайдено." });
+          return;
+        }
+        for (const tpl of visible) {
+          const dest = this.resolveTemplateTargetFolder(tpl);
+          const row = listEl.createEl("button", {
+            cls: "fc-tpl-row" + (selectedTpl?.path === tpl.path ? " is-active" : ""),
+            attr: { type: "button", role: "option", "aria-selected": String(selectedTpl?.path === tpl.path), "data-fc-tpl-item": tpl.path },
+          });
+          row.createSpan({ text: tpl.basename, cls: "fc-tpl-row-name" });
+          row.createSpan({ text: dest || "Корінь Vault", cls: "fc-tpl-row-folder" });
+          row.addEventListener("click", () => selectTemplate(tpl));
+        }
+      };
+
+      const actions = root.createDiv({ cls: "fc-conflict-actions" });
+      const createBtn = actions.createEl("button", {
+        text: "Створити нотатку",
+        cls: "mod-cta fc-deck-btn",
+        attr: { type: "button", "data-fc-tpl-create": "" },
+      });
+      const cancelBtn = actions.createEl("button", { text: "Скасувати", cls: "fc-deck-btn", attr: { type: "button" } });
+      cancelBtn.addEventListener("click", () => modal.close());
+
+      const submitCreate = async () => {
+        if (!selectedTpl) return;
+        createBtn.disabled = true;
+        try {
+          const titleVal = titleInput.value.trim() || titleInput.placeholder || selectedTpl.basename;
+          await this.createNoteFromTemplate(selectedTpl, titleVal, folderSelect.value, targetLeaf);
+          modal.close();
+        } catch (err) {
+          new Notice(err instanceof Error ? err.message : "Не вдалося створити файл з шаблона.");
+          createBtn.disabled = false;
+        }
+      };
+      createBtn.addEventListener("click", () => void submitCreate());
+      titleInput.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          void submitCreate();
+        }
+      });
+      searchInput.addEventListener("input", renderList);
+
+      selectTemplate(templates[0]);
+      titleInput.focus?.();
+    };
+    modal.onClose = () => {
+      if (this.dialog === modal) this.dialog = null;
+      modal.contentEl?.empty?.();
+    };
+    modal.open();
+  }
+
+  enhanceEmptyTabLeaves() {
+    if (!this.alive) return;
+    const leaves = this.app?.workspace?.getLeavesOfType?.("empty") || [];
+    for (const leaf of leaves) {
+      const contentEl = leaf?.view?.contentEl || leaf?.containerEl?.querySelector?.(".view-content");
+      if (!contentEl || typeof contentEl.querySelector !== "function") continue;
+      const actionList = contentEl.querySelector(".empty-state-action-list");
+      if (!actionList || actionList.querySelector("[data-fc-newtab-actions]")) continue;
+      const doc = contentEl.ownerDocument || document;
+      const group = doc.createElement("div");
+      group.className = "fc-newtab-actions";
+      group.setAttribute("data-fc-newtab-actions", "1");
+
+      const mkBtn = (label, iconKind, attrName, onClick) => {
+        const btn = doc.createElement("div");
+        btn.className = "empty-state-action fc-newtab-action";
+        btn.setAttribute("role", "button");
+        btn.setAttribute("tabindex", "0");
+        btn.setAttribute(attrName, "1");
+        const icon = fcGraphIconSvg(iconKind, doc, 14);
+        if (icon) btn.append(icon);
+        const span = doc.createElement("span");
+        span.textContent = label;
+        btn.append(span);
+        btn.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); onClick(); });
+        btn.addEventListener("keydown", (e) => {
+          if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onClick(); }
+        });
+        return btn;
+      };
+
+      group.append(
+        mkBtn("Відкрити Gantt View", "gantt", "data-fc-newtab-gantt", () => {
+          void this.activateZoneGraphView("domains", { layout: "gantt" });
+        }),
+        mkBtn("Створити файл з шаблона", "copy", "data-fc-newtab-template", () => {
+          this.openCreateFromTemplateModal(leaf);
+        }),
+      );
+      actionList.append(group);
+    }
+  }
+
+  renderZoneGraphPanel(container, { expanded = false, isTabView = false, initialMode = null, initialLayout = null, initialTag = undefined, onCloseModal = null } = {}) {
     const doc = container?.ownerDocument || (typeof document !== "undefined" ? document : null);
     if (!doc) return;
     const win = doc.defaultView || (typeof window !== "undefined" ? window : null);
     const SVG_NS = "http://www.w3.org/2000/svg";
     const MODE_ORDER = [
-      ["domains", "Напрями"],
+      ["domains", "Напрями (A–T)"],
       ["funnel", "Воронка"],
       ["hubs", "Осередки"],
       ["timeline", "Дати"],
       ["topics", "Теми"],
     ];
-    let mode = Object.hasOwn(FC_GRAPH_CATEGORIZATIONS, initialMode || this.zoneGraphMode)
-      ? (initialMode || this.zoneGraphMode)
+    const effectiveCfg = this.getEffectiveGraphConfig?.() || { defaultLayout: "gantt", defaultMode: "domains", defaultTag: "project" };
+    let mode = Object.hasOwn(FC_GRAPH_CATEGORIZATIONS, initialMode || this.zoneGraphMode || effectiveCfg.defaultMode)
+      ? (initialMode || this.zoneGraphMode || effectiveCfg.defaultMode)
       : "domains";
     let activeZone = null;
-    let activeTag = null;
+    let activeTag = initialTag !== undefined
+      ? (initialTag || null)
+      : (effectiveCfg.defaultTag ? effectiveCfg.defaultTag : null);
+    let defaultTagAutoChecked = initialTag !== undefined;
     let userIncludeTagNodes = false;
     let topicsTagNodesOverride = null;
     let connectedOnly = false;
@@ -12844,12 +13581,14 @@ module.exports = class FlightClubMarkdown extends Plugin {
     let query = "";
     let drawerOpen = false;
     let selectedNodeId = null;
-    let physicsLayout = "obsidian";
+    let physicsLayout = GRAPH_LAYOUT_ORDER.includes(initialLayout)
+      ? initialLayout
+      : (GRAPH_LAYOUT_ORDER.includes(effectiveCfg.defaultLayout) ? effectiveCfg.defaultLayout : "gantt");
     let ganttZoom = "months";
     const ganttCollapsedLanes = new Set();
     const ganttExpandedLanes = new Set();
     let ganttShowUndated = false;
-    let ganttScrollTodayNext = false;
+    let ganttScrollTodayNext = physicsLayout === "gantt";
     const forces = { center: 0.45, repel: 1.0, link: 1.0, distance: 85 };
     let listLimit = GRAPH_PAGE;
     let scale = 1, tx = 0, ty = 0;
@@ -12874,36 +13613,16 @@ module.exports = class FlightClubMarkdown extends Plugin {
       attr: { "data-fc-zone-graph": mode },
     });
 
-    // 1. Unified Slim Top Command Bar (Modes | Single Search | Filters, List, Refresh, Actions)
+    // 1. Decluttered Top Command Bar: [Гант | Зони] | Search | Фільтри | Список | Оновити | ⋮
     const toolbar = wrap.createDiv({ cls: "fc-zgraph-toolbar" });
-    const modeRow = toolbar.createDiv({ cls: "fc-zgraph-modes", attr: { role: "group", "aria-label": "Категоризація графа" } });
     const modeButtons = new Map();
 
-    const searchWrap = toolbar.createDiv({ cls: "fc-zgraph-search-wrap" });
-    const searchIcon = fcGraphIconSvg("search", doc, 14);
-    if (searchIcon) searchWrap.append(searchIcon);
-    const searchInput = searchWrap.createEl("input", {
-      cls: "fc-zgraph-search",
-      attr: {
-        type: "search",
-        placeholder: "Пошук: ім’я, #тег, майно, місто або дата…",
-        "aria-label": "Пошук: ім’я, #тег, майно, місто або дата",
-      },
-    });
-    const clearSearchBtn = searchWrap.createEl("button", {
-      text: "×",
-      cls: "fc-zgraph-search-clear",
-      attr: { type: "button", "aria-label": "Очистити пошук", title: "Очистити пошук" },
-    });
-    clearSearchBtn.hidden = true;
-
-    const toolbarRight = toolbar.createDiv({ cls: "fc-zgraph-toolbar-right" });
-    const layoutGroup = toolbarRight.createDiv({
+    const layoutGroup = toolbar.createDiv({
       cls: "fc-zgraph-layout-group",
-      attr: { role: "group", "aria-label": "Вигляд візуалізації" },
+      attr: { role: "group", "aria-label": "Основний вигляд" },
     });
     const layoutModeBtns = new Map();
-    for (const lKey of GRAPH_LAYOUT_ORDER) {
+    for (const lKey of ["gantt", "zones"]) {
       const meta = GRAPH_LAYOUT_META[lKey];
       const lBtn = layoutGroup.createEl("button", {
         cls: "fc-zgraph-layout-btn" + (physicsLayout === lKey ? " is-active" : ""),
@@ -12919,19 +13638,26 @@ module.exports = class FlightClubMarkdown extends Plugin {
       lBtn.createSpan({ text: meta.short, cls: "fc-zgraph-layout-lbl" });
       layoutModeBtns.set(lKey, lBtn);
     }
-    const layoutToggleBtn = layoutGroup.createEl("button", {
-      cls: "fc-zgraph-layout-cycle",
+
+    const searchWrap = toolbar.createDiv({ cls: "fc-zgraph-search-wrap" });
+    const searchIcon = fcGraphIconSvg("search", doc, 14);
+    if (searchIcon) searchWrap.append(searchIcon);
+    const searchInput = searchWrap.createEl("input", {
+      cls: "fc-zgraph-search",
       attr: {
-        type: "button",
-        "data-fc-toggle-physics-layout": "",
-        "data-fc-layout-current": physicsLayout,
-        "aria-pressed": String(physicsLayout === "obsidian"),
-        "aria-label": "Перемкнути вигляд: Фізика → Роадмап → Зони → Гантт",
-        title: "Перемкнути наступний вигляд (Фізика → Роадмап → Зони → Гантт)",
+        type: "search",
+        placeholder: "Пошук: проєкт, #тег, напрям або дата…",
+        "aria-label": "Пошук: проєкт, #тег, напрям або дата",
       },
     });
-    const cycleIconEl = fcGraphIconSvg("cycle", doc, 12);
-    if (cycleIconEl) layoutToggleBtn.append(cycleIconEl);
+    const clearSearchBtn = searchWrap.createEl("button", {
+      text: "×",
+      cls: "fc-zgraph-search-clear",
+      attr: { type: "button", "aria-label": "Очистити пошук", title: "Очистити пошук" },
+    });
+    clearSearchBtn.hidden = true;
+
+    const toolbarRight = toolbar.createDiv({ cls: "fc-zgraph-toolbar-right" });
 
     const filters = toolbarRight.createEl("details", { cls: "fc-zgraph-filters" });
     const filterLabel = filters.createEl("summary", { cls: "fc-zgraph-tool-btn fc-zgraph-filter-label" });
@@ -12940,23 +13666,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
     const filterLabelText = filterLabel.createSpan({ text: "Фільтри" });
     const filterPopover = filters.createDiv({ cls: "fc-zgraph-filter-popover" });
     const filterOptions = filterPopover.createDiv({ cls: "fc-zgraph-filter-options" });
-    const tagNodesToggle = filterOptions.createEl("button", {
-      text: "Вузли-теги",
-      cls: "fc-zgraph-toggle-pill" + (effectiveIncludeTagNodes() ? " is-active" : ""),
-      attr: {
-        type: "button",
-        "data-fc-toggle-tag-nodes": "",
-        "aria-pressed": String(effectiveIncludeTagNodes()),
-        title: "Показувати теги Obsidian як фізичні вузли-хаби, що притягують пов’язані нотатки",
-      },
-    });
-    const connectedToggle = filterOptions.createEl("button", {
-      text: "Зі зв’язками",
-      cls: "fc-zgraph-toggle-pill",
-      attr: { type: "button", "data-fc-toggle-connected-only": "", "aria-pressed": "false", title: "Приховати ізольовані нотатки без посилань" },
-    });
     const resetFiltersBtn = filterOptions.createEl("button", {
-      text: "Скинути",
+      text: "Скинути фільтри",
       cls: "fc-zgraph-toggle-pill fc-zgraph-reset-btn",
       attr: { type: "button", "data-fc-reset-filters": "" },
     });
@@ -13035,7 +13746,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
 
     const drawerBtn = toolbarRight.createEl("button", {
       cls: "fc-zgraph-tool-btn fc-zgraph-drawer-btn",
-      attr: { type: "button", "data-fc-drawer-toggle": "", "aria-pressed": "false", title: "Відкрити список нотаток та інспектор" },
+      attr: { type: "button", "data-fc-drawer-toggle": "", "aria-pressed": "false", title: "Відкрити список нотаток" },
     });
     const drawerIconEl = fcGraphIconSvg("list", doc, 13);
     if (drawerIconEl) drawerBtn.append(drawerIconEl);
@@ -13047,9 +13758,50 @@ module.exports = class FlightClubMarkdown extends Plugin {
     const refreshIconEl = fcGraphIconSvg("refresh", doc, 13);
     if (refreshIconEl) refreshBtn.append(refreshIconEl);
     refreshBtn.createSpan({ text: "Оновити" });
-    const actionsMenu = toolbarRight.createEl("details", { cls: "fc-zgraph-actions-menu" });
-    actionsMenu.createEl("summary", { text: "Дії ▾", cls: "fc-zgraph-tool-btn" });
-    const actionsPopover = actionsMenu.createDiv({ cls: "fc-zgraph-actions-popover" });
+
+    // ⋮ Three-dots dropdown menu holding Physics, Roadmap, Categorizations, Graph toggles, Export & ADMAX Editor
+    const actionsMenu = toolbarRight.createEl("details", { cls: "fc-zgraph-actions-menu", attr: { "data-fc-graph-more-menu": "" } });
+    const moreSummary = actionsMenu.createEl("summary", {
+      cls: "fc-zgraph-tool-btn fc-zgraph-more-btn",
+      attr: { "aria-label": "Додаткові види та дії", title: "Додаткові види, групування та налаштування" },
+    });
+    moreSummary.createSpan({ text: "⋮", cls: "fc-zgraph-more-dots" });
+    const actionsPopover = actionsMenu.createDiv({ cls: "fc-zgraph-actions-popover fc-zgraph-more-popover" });
+
+    actionsPopover.createDiv({ text: "Інші види", cls: "fc-zgraph-menu-heading" });
+    for (const extraLayoutKey of ["obsidian", "roadmap"]) {
+      const meta = GRAPH_LAYOUT_META[extraLayoutKey];
+      const extraBtn = actionsPopover.createEl("button", {
+        text: meta.label,
+        cls: "fc-zgraph-menu-item" + (physicsLayout === extraLayoutKey ? " is-active" : ""),
+        attr: { type: "button", "data-fc-layout-mode": extraLayoutKey, "aria-pressed": String(physicsLayout === extraLayoutKey) },
+      });
+      layoutModeBtns.set(extraLayoutKey, extraBtn);
+    }
+
+    actionsPopover.createDiv({ text: "Групування", cls: "fc-zgraph-menu-heading" });
+    for (const [mKey, mLbl] of MODE_ORDER) {
+      const mBtn = actionsPopover.createEl("button", {
+        text: mLbl,
+        cls: "fc-zgraph-menu-item" + (mode === mKey ? " is-active" : ""),
+        attr: { type: "button", "data-fc-graph-mode": mKey, "aria-pressed": String(mode === mKey) },
+      });
+      modeButtons.set(mKey, mBtn);
+    }
+
+    actionsPopover.createDiv({ text: "Параметри графа", cls: "fc-zgraph-menu-heading" });
+    const tagNodesToggle = actionsPopover.createEl("button", {
+      text: "Вузли-теги",
+      cls: "fc-zgraph-menu-item" + (effectiveIncludeTagNodes() ? " is-active" : ""),
+      attr: { type: "button", "data-fc-toggle-tag-nodes": "", "aria-pressed": String(effectiveIncludeTagNodes()) },
+    });
+    const connectedToggle = actionsPopover.createEl("button", {
+      text: "Лише зі зв’язками",
+      cls: "fc-zgraph-menu-item",
+      attr: { type: "button", "data-fc-toggle-connected-only": "", "aria-pressed": "false" },
+    });
+
+    actionsPopover.createDiv({ text: "Експорт та Obsidian", cls: "fc-zgraph-menu-heading" });
     const nativeBtn = actionsPopover.createEl("button", {
       text: "У граф Obsidian",
       cls: "fc-zgraph-menu-item",
@@ -13062,7 +13814,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
     });
     removeNativeBtn.hidden = !this.graphPreset;
     const canvasShowcaseBtn = actionsPopover.createEl("button", {
-      text: "Створити Canvas · Воронка (приклади)",
+      text: "Створити Canvas · Воронка",
       cls: "fc-zgraph-menu-item",
       attr: { type: "button", "data-fc-export-canvas": "showcase" },
     });
@@ -13072,7 +13824,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       attr: { type: "button", "data-fc-export-canvas": "shuffle" },
     });
     const canvasOverviewBtn = actionsPopover.createEl("button", {
-      text: "Створити Canvas · Огляд (по 4)",
+      text: "Створити Canvas · Огляд",
       cls: "fc-zgraph-menu-item",
       attr: { type: "button", "data-fc-export-canvas": "overview" },
     });
@@ -13097,6 +13849,33 @@ module.exports = class FlightClubMarkdown extends Plugin {
       expandBtn.addEventListener("click", () => {
         actionsMenu.open = false;
         this.openZoneGraphModal(mode);
+      });
+    }
+    if (this.accountIsAdmax) {
+      actionsPopover.createDiv({ text: "ADMAX", cls: "fc-zgraph-menu-heading" });
+      const admaxCfgBtn = actionsPopover.createEl("button", {
+        text: "Налаштувати граф (ADMAX)",
+        cls: "fc-zgraph-menu-item fc-zgraph-menu-item-accent",
+        attr: { type: "button", "data-fc-open-admax-graph-config": "" },
+      });
+      admaxCfgBtn.addEventListener("click", () => {
+        actionsMenu.open = false;
+        this.openAdmaxGraphConfigModal({
+          onSaved: (nextCfg) => {
+            if (destroyed) return;
+            if (nextCfg?.defaultLayout && GRAPH_LAYOUT_ORDER.includes(nextCfg.defaultLayout)) {
+              physicsLayout = nextCfg.defaultLayout;
+            }
+            if (nextCfg?.defaultMode && Object.hasOwn(FC_GRAPH_CATEGORIZATIONS, nextCfg.defaultMode)) {
+              mode = nextCfg.defaultMode;
+            }
+            activeTag = nextCfg?.defaultTag ? nextCfg.defaultTag : null;
+            defaultTagAutoChecked = true;
+            syncModeUi();
+            syncLayoutUi();
+            rebuild();
+          },
+        });
       });
     }
 
@@ -13422,27 +14201,12 @@ module.exports = class FlightClubMarkdown extends Plugin {
       if (!drawerOpen) return;
 
       drawerEl.empty?.();
-      const selected = selectedNodeId ? nodeById.get(selectedNodeId) : null;
       const head = drawerEl.createDiv({ cls: "fc-zgraph-drawer-head" });
-      if (selected) {
-        const backBtn = head.createEl("button", {
-          text: "← Список",
-          cls: "fc-zgraph-drawer-back",
-          attr: { type: "button", "data-fc-drawer-back": "" },
-        });
-        backBtn.addEventListener("click", () => {
-          selectedNodeId = null;
-          renderDrawer();
-          scheduleRender();
-        });
-        head.createSpan({ text: "Інспектор", cls: "fc-zgraph-drawer-title" });
-      } else {
-        const zoneLabel = activeZone ? model.zones.find((z) => z.id === activeZone)?.label : null;
-        head.createSpan({
-          text: zoneLabel ? `${zoneLabel} · ${filteredNotes.length}` : `Нотатки (${filteredNotes.length})`,
-          cls: "fc-zgraph-drawer-title",
-        });
-      }
+      const zoneLabel = activeZone ? model.zones.find((z) => z.id === activeZone)?.label : null;
+      head.createSpan({
+        text: zoneLabel ? `${zoneLabel} · ${filteredNotes.length}` : `Нотатки (${filteredNotes.length})`,
+        cls: "fc-zgraph-drawer-title",
+      });
       const closeBtn = head.createEl("button", {
         text: "×",
         cls: "fc-zgraph-drawer-close",
@@ -13456,84 +14220,6 @@ module.exports = class FlightClubMarkdown extends Plugin {
       });
 
       const body = drawerEl.createDiv({ cls: "fc-zgraph-drawer-body" });
-      if (selected) {
-        const zoneMeta = model.zones.find((z) => z.id === selected.zoneId);
-        if (zoneMeta) {
-          const zBadge = body.createDiv({ cls: "fc-zgraph-insp-zone" });
-          zBadge.style?.setProperty?.("--fc-z-color", zoneMeta.color);
-          zBadge.createSpan({ cls: "fc-zgraph-zone-dot" });
-          zBadge.createSpan({ text: zoneMeta.label });
-        }
-        body.createEl("h3", { text: selected.title, cls: "fc-zgraph-insp-title" });
-        if (selected.kind !== "tag") {
-          body.createDiv({ text: selected.path, cls: "fc-zgraph-insp-path" });
-        }
-        const metaItems = [selected.statusLabel, selected.dateLabel, selected.folder].filter(Boolean);
-        if (metaItems.length) {
-          const metaRow = body.createDiv({ cls: "fc-zgraph-insp-meta" });
-          for (const m of metaItems) metaRow.createSpan({ text: m, cls: "fc-zgraph-insp-chip" });
-        }
-        if (selected.kind === "tag" && selected.tagName) {
-          const tagFilterBtn = body.createEl("button", {
-            text: activeTag === selected.tagName ? `Скинути фільтр #${selected.tagName}` : `Фільтрувати за #${selected.tagName}`,
-            cls: "mod-cta fc-zgraph-insp-cta",
-            attr: { type: "button", "data-fc-inspector-tag-filter": selected.tagName },
-          });
-          tagFilterBtn.addEventListener("click", () => {
-            activeTag = activeTag === selected.tagName ? null : selected.tagName;
-            rebuild();
-          });
-        } else {
-          const openBtn = body.createEl("button", {
-            text: "Відкрити нотатку",
-            cls: "mod-cta fc-zgraph-insp-cta",
-            attr: { type: "button", "data-fc-inspector-open": "" },
-          });
-          openBtn.addEventListener("click", () => void openVaultPath(selected.path));
-        }
-
-        if (selected.tags?.length) {
-          const tagsBox = body.createDiv({ cls: "fc-zgraph-insp-section" });
-          tagsBox.createDiv({ text: "Теги", cls: "fc-zgraph-insp-label" });
-          const tagsList = tagsBox.createDiv({ cls: "fc-zgraph-insp-chips" });
-          for (const t of selected.tags.slice(0, 12)) {
-            const tb = tagsList.createEl("button", {
-              text: `#${t}`,
-              cls: "fc-zgraph-tag-pill" + (activeTag === t ? " is-active" : ""),
-              attr: { type: "button", "data-fc-inspector-tag": t },
-            });
-            tb.addEventListener("click", () => {
-              activeTag = activeTag === t ? null : t;
-              rebuild();
-            });
-          }
-        }
-
-        const nbIds = [...(adjacency.get(selected.id) || [])].filter((id) => id !== selected.id);
-        const neighbors = nbIds.map((id) => nodeById.get(id)).filter(Boolean)
-          .sort((a, b) => (b.degree || 0) - (a.degree || 0) || a.title.localeCompare(b.title, "uk"));
-        const nbBox = body.createDiv({ cls: "fc-zgraph-insp-section" });
-        nbBox.createDiv({ text: `Зв’язки (${neighbors.length})`, cls: "fc-zgraph-insp-label" });
-        if (!neighbors.length) {
-          nbBox.createDiv({ text: "Немає зв’язків у поточній вибірці.", cls: "fc-zgraph-insp-empty" });
-        } else {
-          const nbList = nbBox.createDiv({ cls: "fc-zgraph-insp-chips" });
-          for (const nb of neighbors.slice(0, 30)) {
-            const nBtn = nbList.createEl("button", {
-              text: nb.title,
-              cls: "fc-zgraph-insp-neighbor",
-              attr: { type: "button", "data-fc-inspector-neighbor": nb.id, title: nb.path },
-            });
-            nBtn.addEventListener("click", () => {
-              selectedNodeId = nb.id;
-              focusNode(nb.id);
-              renderDrawer();
-            });
-          }
-        }
-        return;
-      }
-
       const list = body.createEl("ul", { cls: "fc-zgraph-drawer-list", attr: { "aria-label": "Нотатки" } });
       if (!filteredNotes.length) {
         list.createEl("li", { text: "Нотаток за цим запитом немає.", cls: "fc-zgraph-drawer-empty" });
@@ -13555,12 +14241,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
           metaEl.createSpan({ cls: "fc-zgraph-drawer-zone-dot" });
           metaEl.createSpan({ text: meta.join(" · "), cls: "fc-zgraph-drawer-note-meta-txt" });
         }
-        rowBtn.addEventListener("click", () => {
-          selectedNodeId = note.id;
-          focusNode(note.id);
-          renderDrawer();
-          if (physicsLayout === "gantt") renderGanttView();
-        });
+        rowBtn.addEventListener("click", () => void openVaultPath(note.path));
         const quickOpen = li.createEl("button", {
           cls: "fc-zgraph-drawer-open",
           attr: { type: "button", "aria-label": `Відкрити ${note.title}`, title: "Відкрити нотатку" },
@@ -13765,6 +14446,18 @@ module.exports = class FlightClubMarkdown extends Plugin {
         if (tLine.style) tLine.style.left = `${todayPct.toFixed(3)}%`;
       };
 
+      const msToIso = (ms) => {
+        const d = new Date(ms);
+        const y = d.getUTCFullYear();
+        const m = String(d.getUTCMonth() + 1).padStart(2, "0");
+        const day = String(d.getUTCDate()).padStart(2, "0");
+        return `${y}-${m}-${day}`;
+      };
+      const msToUk = (ms) => {
+        const iso = msToIso(ms);
+        return `${iso.slice(8, 10)}.${iso.slice(5, 7)}.${iso.slice(0, 4)}`;
+      };
+
       const renderNoteRow = (note, color) => {
         const row = grid.createDiv({
           cls: "fc-zgraph-gantt-row" + (selectedNodeId === note.id ? " is-selected" : ""),
@@ -13779,13 +14472,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
         selectBtn.createSpan({ text: note.title, cls: "fc-zgraph-gantt-note-title" });
         const metaParts = [note.dateInfo?.label, note.statusLabel].filter(Boolean);
         if (metaParts.length) selectBtn.createSpan({ text: metaParts.join(" · "), cls: "fc-zgraph-gantt-note-meta" });
-        selectBtn.addEventListener("click", () => {
-          selectedNodeId = note.id;
-          drawerOpen = true;
-          renderDrawer();
-          renderGanttView();
-        });
-        selectBtn.addEventListener("dblclick", () => void openVaultPath(note.path));
+        selectBtn.addEventListener("click", () => void openVaultPath(note.path));
 
         const openIconBtn = lCell.createEl("button", {
           cls: "fc-zgraph-gantt-open-btn",
@@ -13800,27 +14487,115 @@ module.exports = class FlightClubMarkdown extends Plugin {
 
         const endMs = Number.isFinite(note.endMs) ? note.endMs : note.startMs;
         const barW = wPct(note.startMs, endMs);
-        const bar = track.createEl("button", {
+        const bar = track.createDiv({
           cls: "fc-zgraph-gantt-bar" + (selectedNodeId === note.id ? " is-selected" : ""),
           attr: {
-            type: "button",
-            title: `${note.title}\n${fmtSpan(note.startMs, endMs)}${note.projectLabel ? `\nПроєкт: ${note.projectLabel}` : ""}`,
+            role: "button",
+            tabindex: "0",
+            "data-fc-gantt-bar": note.path,
+            title: `${note.title}\n${fmtSpan(note.startMs, endMs)}\nТягніть краї для зміни project-start / project-deadline`,
           },
         });
         if (bar.style) {
           bar.style.left = `${xPct(note.startMs).toFixed(3)}%`;
           bar.style.width = `${barW.toFixed(3)}%`;
         }
+        const startHandle = bar.createSpan({
+          cls: "fc-gantt-handle is-start",
+          attr: { "data-fc-gantt-handle": "start", title: "Тягнути для зміни project-start" },
+        });
         if (barW >= 4.5) {
           bar.createSpan({ text: note.title, cls: "fc-zgraph-gantt-bar-lbl" });
         }
-        bar.addEventListener("click", () => {
-          selectedNodeId = note.id;
-          drawerOpen = true;
-          renderDrawer();
-          renderGanttView();
+        const endHandle = bar.createSpan({
+          cls: "fc-gantt-handle is-end",
+          attr: { "data-fc-gantt-handle": "end", title: "Тягнути для зміни project-deadline" },
         });
-        bar.addEventListener("dblclick", () => void openVaultPath(note.path));
+
+        let dragMoved = false;
+        const beginEdgeDrag = (edge, downEv) => {
+          downEv.preventDefault();
+          downEv.stopPropagation();
+          dragMoved = false;
+          const originX = downEv.clientX;
+          const origStart = note.startMs;
+          const origEnd = Number.isFinite(note.endMs) ? note.endMs : note.startMs;
+          const trackRect = track.getBoundingClientRect?.();
+          const effectiveTrackPx = (trackRect && trackRect.width > 40) ? trackRect.width : trackPx;
+          const msPerPx = spanMs / Math.max(1, effectiveTrackPx);
+          let curStart = origStart;
+          let curEnd = origEnd;
+
+          const dragPill = track.createSpan({ cls: "fc-gantt-drag-pill" });
+          bar.classList?.add?.("is-dragging");
+
+          const updatePreview = (clientX) => {
+            const dx = clientX - originX;
+            if (!dragMoved && Math.abs(dx) >= 3) dragMoved = true;
+            const deltaDays = Math.round((dx * msPerPx) / dayMs);
+            if (edge === "start") {
+              curStart = Math.min(origEnd, origStart + deltaDays * dayMs);
+            } else {
+              curEnd = Math.max(origStart, origEnd + deltaDays * dayMs);
+            }
+            if (bar.style) {
+              bar.style.left = `${xPct(curStart).toFixed(3)}%`;
+              bar.style.width = `${wPct(curStart, curEnd).toFixed(3)}%`;
+            }
+            const activeMs = edge === "start" ? curStart : curEnd;
+            dragPill.setText(`${edge === "start" ? "Старт" : "Дедлайн"}: ${msToUk(activeMs)}`);
+            if (dragPill.style) dragPill.style.left = `${xPct(activeMs).toFixed(3)}%`;
+          };
+
+          const onMove = (mv) => updatePreview(mv.clientX);
+          const onUp = async () => {
+            win?.removeEventListener?.("pointermove", onMove);
+            win?.removeEventListener?.("pointerup", onUp);
+            win?.removeEventListener?.("pointercancel", onUp);
+            bar.classList?.remove?.("is-dragging");
+            dragPill.remove?.();
+            if (!dragMoved) return;
+            const patch = edge === "start"
+              ? { "project-start": msToIso(curStart) }
+              : { "project-deadline": msToIso(curEnd) };
+            note.startMs = curStart;
+            note.endMs = curEnd;
+            const saved = await this.updateNoteFrontmatterDates(note.path, patch);
+            if (saved) {
+              const fieldName = edge === "start" ? "project-start" : "project-deadline";
+              new Notice(`Оновлено ${fieldName}: ${msToUk(edge === "start" ? curStart : curEnd)}`);
+              rebuild({ preserveViewport: true });
+            } else {
+              new Notice("Не вдалося оновити дату у властивостях нотатки.");
+              renderGanttView();
+            }
+          };
+          win?.addEventListener?.("pointermove", onMove);
+          win?.addEventListener?.("pointerup", onUp, { once: true });
+          win?.addEventListener?.("pointercancel", onUp, { once: true });
+        };
+
+        startHandle.addEventListener("pointerdown", (ev) => beginEdgeDrag("start", ev));
+        endHandle.addEventListener("pointerdown", (ev) => beginEdgeDrag("end", ev));
+        bar.addEventListener("click", (ev) => {
+          if (dragMoved) { dragMoved = false; return; }
+          if (ev.target === startHandle || ev.target === endHandle) return;
+          void openVaultPath(note.path);
+        });
+        bar.addEventListener("keydown", (ev) => {
+          if (ev.key === "Enter" || ev.key === " ") {
+            ev.preventDefault();
+            void openVaultPath(note.path);
+          }
+        });
+
+        if (Number.isFinite(note.redlineMs)) {
+          const rlEl = track.createSpan({
+            cls: "fc-zgraph-gantt-redline",
+            attr: { title: `Redline: ${msToUk(note.redlineMs)}` },
+          });
+          if (rlEl.style) rlEl.style.left = `${xPct(note.redlineMs).toFixed(3)}%`;
+        }
 
         if (Array.isArray(note.milestones) && note.milestones.length > 1) {
           for (const m of note.milestones.slice(0, 5)) {
@@ -13964,12 +14739,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
             cls: "fc-zgraph-gantt-undated-chip" + (selectedNodeId === u.id ? " is-selected" : ""),
             attr: { type: "button", title: u.path },
           });
-          chip.addEventListener("click", () => {
-            selectedNodeId = u.id;
-            drawerOpen = true;
-            renderDrawer();
-            renderGanttView();
-          });
+          chip.addEventListener("click", () => void openVaultPath(u.path));
         }
       }
 
@@ -14017,12 +14787,6 @@ module.exports = class FlightClubMarkdown extends Plugin {
         lBtn.classList.toggle("is-active", active);
         lBtn.setAttribute("aria-pressed", String(active));
       }
-      const nextIdx = (GRAPH_LAYOUT_ORDER.indexOf(physicsLayout) + 1) % GRAPH_LAYOUT_ORDER.length;
-      const nextMeta = GRAPH_LAYOUT_META[GRAPH_LAYOUT_ORDER[nextIdx]];
-      const curMeta = GRAPH_LAYOUT_META[physicsLayout] || GRAPH_LAYOUT_META.obsidian;
-      layoutToggleBtn.setAttribute("data-fc-layout-current", physicsLayout);
-      layoutToggleBtn.setAttribute("aria-pressed", String(physicsLayout === "obsidian"));
-      layoutToggleBtn.title = `Вигляд «${curMeta.label}» · Натисніть для «${nextMeta.label}»`;
       canvasEl.hidden = isGantt;
       controls.hidden = isGantt;
       watermark.hidden = isGantt;
@@ -14050,18 +14814,12 @@ module.exports = class FlightClubMarkdown extends Plugin {
       activeZone = null;
       selectedNodeId = null;
       listLimit = GRAPH_PAGE;
+      actionsMenu.open = false;
       syncModeUi();
       rebuild();
     };
 
-    for (const [key, label] of MODE_ORDER) {
-      const cat = FC_GRAPH_CATEGORIZATIONS[key];
-      const btn = modeRow.createEl("button", {
-        text: label,
-        cls: "fc-zgraph-mode-btn" + (mode === key ? " is-active" : ""),
-        attr: { type: "button", "aria-pressed": String(mode === key), "data-fc-graph-mode": key, title: cat?.desc || label },
-      });
-      modeButtons.set(key, btn);
+    for (const [key, btn] of modeButtons) {
       btn.addEventListener("click", () => switchMode(key));
     }
 
@@ -14085,6 +14843,23 @@ module.exports = class FlightClubMarkdown extends Plugin {
         prevPositions,
         forces,
       });
+      if (!defaultTagAutoChecked && activeTag && model.totalNotesCount === 0 && (model.rawRecords?.length || 0) > 0) {
+        defaultTagAutoChecked = true;
+        activeTag = null;
+        model = this.buildObsidianZoneGraphModel(mode, {
+          includeTagNodes: useTagNodes,
+          activeTag: null,
+          datePreset,
+          dateFrom,
+          dateTo,
+          monthBucket,
+          connectedOnly,
+          physicsLayout,
+          prevPositions,
+          forces,
+        });
+      }
+      defaultTagAutoChecked = true;
       // Deterministic gentle curve direction per edge
       for (let i = 0; i < model.edges.length; i++) {
         model.edges[i].curveDir = i % 2 === 0 ? 1 : -1;
@@ -14231,20 +15006,20 @@ module.exports = class FlightClubMarkdown extends Plugin {
 
     // Toolbar & Filter interactions
     for (const [lKey, lBtn] of layoutModeBtns) {
-      lBtn.addEventListener("click", () => setPhysicsLayout(lKey));
+      lBtn.addEventListener("click", () => {
+        actionsMenu.open = false;
+        setPhysicsLayout(lKey);
+      });
     }
-    layoutToggleBtn.addEventListener("click", () => {
-      const idx = GRAPH_LAYOUT_ORDER.indexOf(physicsLayout);
-      const next = GRAPH_LAYOUT_ORDER[(idx + 1) % GRAPH_LAYOUT_ORDER.length];
-      setPhysicsLayout(next);
-    });
     tagNodesToggle.addEventListener("click", () => {
+      actionsMenu.open = false;
       if (mode === "topics") topicsTagNodesOverride = !effectiveIncludeTagNodes();
       else userIncludeTagNodes = !userIncludeTagNodes;
       syncModeUi();
       rebuild();
     });
     connectedToggle.addEventListener("click", () => {
+      actionsMenu.open = false;
       connectedOnly = !connectedOnly;
       connectedToggle.classList.toggle("is-active", connectedOnly);
       connectedToggle.setAttribute("aria-pressed", String(connectedOnly));
@@ -14508,13 +15283,11 @@ module.exports = class FlightClubMarkdown extends Plugin {
         node.fy = null;
         nodeDrag = null;
         if (!moved) {
-          if ((e?.ctrlKey || e?.metaKey) && node.kind !== "tag") {
-            void openVaultPath(node.path);
+          if (node.kind === "tag" && node.tagName) {
+            activeTag = activeTag === node.tagName ? null : node.tagName;
+            rebuild();
           } else {
-            selectedNodeId = node.id;
-            drawerOpen = true;
-            renderDrawer();
-            scheduleRender();
+            void openVaultPath(node.path);
           }
         }
       }
@@ -15370,7 +16143,114 @@ module.exports = class FlightClubMarkdown extends Plugin {
       } finally { folderSelect.disabled = false; }
     });
 
-    // 3. Diagnostics & Hotkeys
+    // 3. Team Community Plugins (ADMAX & Team Sync)
+    const pluginsSection = wrap.createDiv({ cls: "fc-settings-section", attr: { "data-fc-settings-team-plugins": "" } });
+    pluginsSection.createEl("h3", { cls: "fc-settings-section-title", text: "Плагіни команди (Community Plugins)" });
+    const teamCount = (this.teamPluginsCatalog?.plugins || []).length;
+    pluginsSection.createEl("p", {
+      cls: "fc-sync-note",
+      text: teamCount > 0
+        ? `Спільний список містить ${teamCount} плагін(ів). Учасники встановлюють їх в один клік із безпечним переносом налаштувань.`
+        : "ADMAX може обрати встановлені Community Plugins та передати їхні безпечні налаштування команді.",
+    });
+    const pluginsGrid = pluginsSection.createDiv({ cls: "fc-deck-grid" });
+    if (this.accountIsAdmax) {
+      const admaxPlugBtn = fcAppendButton(pluginsGrid, {
+        text: "Налаштувати плагіни команди (ADMAX)",
+        icon: "plugin",
+        cls: "mod-cta fc-deck-btn",
+        attr: { "data-fc-settings-admax-plugins": "" },
+        onClick: () => void this.openAdmaxTeamPluginsModal(),
+      });
+      admaxPlugBtn.disabled = !hasToken || !this.accountVerified;
+    }
+    const installPlugBtn = fcAppendButton(pluginsGrid, {
+      text: teamCount > 0 ? `Встановити / оновити (${teamCount})` : "Перевірити плагіни команди",
+      icon: "pull",
+      cls: "fc-deck-btn",
+      attr: { "data-fc-settings-install-plugins": "" },
+      onClick: () => void this.openTeamPluginsInstallerModal(),
+    });
+    installPlugBtn.disabled = !hasToken || !this.accountVerified;
+    fcBalanceGrid(pluginsGrid);
+
+    // 4. Graph & Gantt View Configuration
+    const graphSection = wrap.createDiv({ cls: "fc-settings-section", attr: { "data-fc-settings-graph": "" } });
+    graphSection.createEl("h3", { cls: "fc-settings-section-title", text: "Граф та Gantt View" });
+    const effGraphCfg = this.getEffectiveGraphConfig();
+    graphSection.createEl("p", {
+      cls: "fc-sync-note",
+      text: `Стартовий вид: ${effGraphCfg.defaultLayout === "zones" ? "Зони" : "Гант"} · Тег за замовчуванням: ${effGraphCfg.defaultTag ? `#${effGraphCfg.defaultTag}` : "усі нотатки"} · Категорій: ${(effGraphCfg.categories || []).length}.`,
+    });
+    const graphGrid = graphSection.createDiv({ cls: "fc-deck-grid" });
+    fcAppendButton(graphGrid, {
+      text: "Відкрити Gantt View",
+      icon: "gantt",
+      cls: "fc-deck-btn",
+      attr: { "data-fc-settings-open-gantt": "" },
+      onClick: () => void this.activateZoneGraphView("domains", { layout: "gantt" }),
+    });
+    if (this.accountIsAdmax) {
+      const admaxGraphBtn = fcAppendButton(graphGrid, {
+        text: "Налаштувати граф та Gantt (ADMAX)",
+        icon: "sliders",
+        cls: "mod-cta fc-deck-btn",
+        attr: { "data-fc-settings-admax-graph": "" },
+        onClick: () => void this.openAdmaxGraphConfigModal(),
+      });
+      admaxGraphBtn.disabled = !hasToken || !this.accountVerified;
+    }
+    fcBalanceGrid(graphGrid);
+
+    // 5. Templates & Auto-Folder Routing
+    const tplSection = wrap.createDiv({ cls: "fc-settings-section", attr: { "data-fc-settings-template-rules": "" } });
+    tplSection.createEl("h3", { cls: "fc-settings-section-title", text: "Шаблони та автоматичні папки" });
+    const vaultTemplates = this.listVaultTemplates();
+    tplSection.createEl("p", {
+      cls: "fc-sync-note",
+      text: vaultTemplates.length > 0
+        ? `Знайдено шаблонів: ${vaultTemplates.length}. Оберіть папку, куди автоматично зберігатиметься нова нотатка з кожного шаблона.`
+        : "Додайте шаблони у папку «інше/Templates» (або «Templates»), щоб налаштувати автопапки для нових нотаток.",
+    });
+    if (vaultTemplates.length > 0) {
+      const allFolders = this.vaultFolders().filter((f) => !isTemplateOrArchivePath(f));
+      const tplListEl = tplSection.createDiv({ cls: "fc-settings-tpl-list" });
+      for (const tpl of vaultTemplates) {
+        const row = tplListEl.createDiv({ cls: "fc-settings-tpl-row" });
+        row.createSpan({ text: tpl.basename, cls: "fc-settings-tpl-name", attr: { title: tpl.path } });
+        const sel = row.createEl("select", { attr: { "data-fc-tpl-rule": tpl.basename, "aria-label": `Папка для шаблона ${tpl.basename}` } });
+        const currentDest = this.resolveTemplateTargetFolder(tpl);
+        const options = [...new Set(["", ...allFolders, ...(currentDest ? [currentDest] : [])])];
+        for (const folderPath of options) {
+          const opt = sel.createEl("option", {
+            text: folderPath || "Корінь Vault",
+            attr: { value: folderPath },
+          });
+          if (folderPath === currentDest) opt.selected = true;
+        }
+        sel.addEventListener("change", async () => {
+          const prev = { ...(this.vaultConfig.templateFolderRules || {}) };
+          this.vaultConfig.templateFolderRules = { ...prev, [tpl.basename]: sel.value };
+          try { await this.persist(); }
+          catch {
+            this.vaultConfig.templateFolderRules = prev;
+            sel.value = prev[tpl.basename] ?? currentDest;
+            new Notice("Не вдалося зберегти папку для шаблона.");
+          }
+        });
+      }
+    }
+    const tplGrid = tplSection.createDiv({ cls: "fc-deck-grid" });
+    fcAppendButton(tplGrid, {
+      text: "Створити файл з шаблона",
+      icon: "copy",
+      cls: "fc-deck-btn",
+      attr: { "data-fc-settings-create-template": "" },
+      onClick: () => this.openCreateFromTemplateModal(),
+    });
+    fcBalanceGrid(tplGrid);
+
+    // 6. Diagnostics & Hotkeys
     const diagSection = wrap.createDiv({ cls: "fc-settings-section" });
     diagSection.createEl("h3", { cls: "fc-settings-section-title", text: "Діагностика та швидкі клавіші" });
     const diagInfo = diagSection.createDiv({ cls: "fc-sync-note" });
@@ -15796,25 +16676,34 @@ module.exports = class FlightClubMarkdown extends Plugin {
         const canWriteDrive = Boolean(this.vaultConfig?.pairedCanEdit || this.accountIsAdmax);
         const isSyncBlocked = !hasToken || Boolean(this.driveDownloading || this.reviewSyncBusy || this.updatingPlugin || this.updater?.blocked());
 
-        const isSecCollapsed = (key) => Boolean(this.vaultConfig?.collapsedSections?.[key]);
-        const addCollapseToggle = (headEl, key, bodyEl) => {
+        const DEFAULT_COLLAPSED_SYNC_SECTIONS = new Set(["sync-pending", "sync-metrics", "sync-checkpoints"]);
+        const isSecCollapsed = (key) => {
+          const stored = this.vaultConfig?.collapsedSections?.[key];
+          return typeof stored === "boolean" ? stored : DEFAULT_COLLAPSED_SYNC_SECTIONS.has(key);
+        };
+        const addCollapseToggle = (headEl, key, bodyEl, cardEl = null) => {
           const collapsed = isSecCollapsed(key);
-          const btn = headEl.createEl("button", {
-            text: collapsed ? "▸" : "▾",
-            cls: "fc-collapse-chip fc-collapse-lg",
-            attr: {
-              type: "button",
-              "data-fc-collapse": key,
-              "aria-expanded": String(!collapsed),
-              title: collapsed ? "Розгорнути розділ" : "Згорнути розділ",
-            },
-          });
           if (bodyEl && collapsed) bodyEl.hidden = true;
-          btn.addEventListener("click", (e) => {
-            e.stopPropagation();
-            this.vaultConfig.collapsedSections = { ...(this.vaultConfig.collapsedSections || {}), [key]: !isSecCollapsed(key) };
-            void this.persist().catch(() => {});
-            this.refreshDockViews(true);
+          const btn = fcAppendChevronCollapseBtn(headEl, {
+            key,
+            collapsed,
+            title: collapsed ? "Розгорнути розділ" : "Згорнути розділ",
+            onClick: (e) => {
+              e.stopPropagation();
+              const nextCollapsed = !isSecCollapsed(key);
+              this.vaultConfig.collapsedSections = { ...(this.vaultConfig.collapsedSections || {}), [key]: nextCollapsed };
+              if (cardEl) {
+                cardEl.classList?.toggle?.("is-collapsed", nextCollapsed);
+                cardEl.setAttribute?.("data-collapsed", String(nextCollapsed));
+              }
+              if (bodyEl) bodyEl.hidden = nextCollapsed;
+              btn.setAttribute?.("aria-expanded", String(!nextCollapsed));
+              const nextTitle = nextCollapsed ? "Розгорнути розділ" : "Згорнути розділ";
+              btn.setAttribute?.("aria-label", nextTitle);
+              btn.setAttribute?.("title", nextTitle);
+              void this.persist().catch(() => {});
+              this.refreshDockViews();
+            },
           });
           return collapsed;
         };
@@ -15845,7 +16734,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
                   : "Готово";
         syncHeadRight.createSpan({ cls: badgeCls, text: badgeLabel });
         const syncBody = syncCard.createDiv({ cls: "fc-section-collapsible-body" });
-        addCollapseToggle(syncHeadRight, "sync-main", syncBody);
+        addCollapseToggle(syncHeadRight, "sync-main", syncBody, syncCard);
 
         if (this.vaultConfig?.pairedVolunteerScoped) {
           syncBody.createEl("div", {
@@ -15910,13 +16799,13 @@ module.exports = class FlightClubMarkdown extends Plugin {
           activeSyncBtn.addEventListener("click", () => this.openAndRevealFile(this.activeSyncPath));
         }
 
-        if (hasToken && !showSyncProgress && (bulkTrashBlockedAll.length > 0 || pendingDelAll > 10) && canWriteDrive && !this.vaultConfig?.pairedVolunteerScoped) {
+        if (hasToken && !showSyncProgress && (bulkTrashBlockedAll.length > 0 || pendingDelAll > 0) && canWriteDrive && !this.vaultConfig?.pairedVolunteerScoped) {
           const delCount = Math.max(pendingDelAll, bulkTrashBlockedAll.length);
           const bulkBanner = syncBody.createDiv({ cls: "fc-bulk-trash-banner", attr: { "data-fc-bulk-trash-banner": "" } });
-          bulkBanner.createEl("div", { cls: "fc-bulk-trash-title", text: `Видалено локально ${delCount} файлів (понад 10)` });
+          bulkBanner.createEl("div", { cls: "fc-bulk-trash-title", text: `Видалено локально ${delCount} файл(ів)` });
           bulkBanner.createEl("p", {
             cls: "fc-bulk-trash-desc",
-            text: "Масове видалення в Drive призупинено для захисту даних. Підтвердіть перенесення в кошик Drive або відновіть файли.",
+            text: "Підтвердіть перенесення видалених файлів у кошик Google Drive або відновіть їх із Drive.",
           });
           const sampleNames = [
             ...bulkTrashBlockedAll.map(e => String(e.path || "").split("/").at(-1) || e.path),
@@ -15974,7 +16863,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
             cls: "fc-structure-banner fc-dock-disclosure",
             attr: { "data-fc-structure-banner": "", ...(host?.structureExpanded ? { open: "" } : {}) },
           });
-          structBanner.createEl("summary", { cls: "fc-dock-details-summary", text: `Зміни папок · ${structSummaryAll.total}` });
+          structBanner.createEl("summary", { cls: "fc-dock-details-summary", text: `Зміни структури та видалення · ${structSummaryAll.total}` });
           structBanner.addEventListener("toggle", () => { if (host) host.structureExpanded = structBanner.open; });
           structBanner.createEl("p", { cls: "fc-sync-note", text: "Перейменування збережено локально. Надішліть або відкотіть структуру перед завершенням." });
           if (structSummaryAll.lines.length) {
@@ -16152,7 +17041,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
             onClick: () => this.openSyncResults("drive", pendingItems[0].reviewStatus === "conflict" ? "conflict" : "dirty"),
           });
           const ul = pendCard.createEl("ul", { cls: "fc-pending-changes-list" });
-          addCollapseToggle(pHeadRight, "sync-pending", ul);
+          addCollapseToggle(pHeadRight, "sync-pending", ul, pendCard);
           for (const item of pendingItems.slice(0, 6)) {
             const li = ul.createEl("li", { cls: "fc-pending-change-item", attr: { "data-tone": item.tone } });
             const info = li.createDiv({ cls: "fc-pending-change-info" });
@@ -16175,7 +17064,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
           const mHead = metricsCard.createDiv({ cls: "fc-deck-header fc-deck-header-collapsible" });
           mHead.createEl("h4", { cls: "fc-deck-title", text: "Стан синхронізації" });
           const mBody = metricsCard.createDiv({ cls: "fc-section-collapsible-body" });
-          addCollapseToggle(mHead, "sync-metrics", mBody);
+          addCollapseToggle(mHead, "sync-metrics", mBody, metricsCard);
           this.renderSyncMetrics(mBody);
           if (Array.isArray(this.recentSyncedEntries) && this.recentSyncedEntries.length > 0) {
             const feed = mBody.createDiv({ cls: "fc-sync-recent-feed" });
@@ -16201,7 +17090,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
           const cpHead = cpCard.createDiv({ cls: "fc-deck-header fc-deck-header-collapsible" });
           cpHead.createEl("h4", { cls: "fc-deck-title", text: "Чекпоїнти та звіти" });
           const cpBody = cpCard.createDiv({ cls: "fc-section-collapsible-body" });
-          addCollapseToggle(cpHead, "sync-checkpoints", cpBody);
+          addCollapseToggle(cpHead, "sync-checkpoints", cpBody, cpCard);
           if (checkpoints.length > 0) {
             const cpStrip = cpBody.createDiv({ cls: "fc-checkpoint-strip", attr: { "data-fc-sync-checkpoints": "" } });
             cpStrip.createSpan({ cls: "fc-checkpoint-label", text: "Чекпоїнти синхронізації" });
@@ -16317,20 +17206,24 @@ module.exports = class FlightClubMarkdown extends Plugin {
             quickLiveBtn.addEventListener("click", (e) => { e.stopPropagation(); void this.toggleLiveMode(); });
           }
 
-          const radarCollapseBtn = radarHeadRight.createEl("button", {
-            text: radarCollapsed ? "▸" : "▾",
-            cls: "fc-collapse-chip",
-            attr: { type: "button", "data-fc-collapse": "radar-card", "aria-expanded": String(!radarCollapsed) },
-          });
-          radarCollapseBtn.addEventListener("click", (e) => {
-            e.stopPropagation();
-            this.vaultConfig.radarCollapsed = !this.vaultConfig.radarCollapsed;
-            void this.persist().catch(() => {});
-            this.refreshDockViews(true);
-          });
-
           const radarBody = radarCard.createDiv({ cls: "fc-radar-body" });
           if (radarCollapsed) radarBody.hidden = true;
+          const radarCollapseBtn = fcAppendChevronCollapseBtn(radarHeadRight, {
+            key: "radar-card",
+            collapsed: radarCollapsed,
+            title: radarCollapsed ? "Розгорнути розділ" : "Згорнути розділ",
+            onClick: (e) => {
+              e.stopPropagation();
+              const nextCollapsed = !this.vaultConfig.radarCollapsed;
+              this.vaultConfig.radarCollapsed = nextCollapsed;
+              radarCard.classList?.toggle?.("is-collapsed", nextCollapsed);
+              radarCard.setAttribute?.("data-collapsed", String(nextCollapsed));
+              radarBody.hidden = nextCollapsed;
+              radarCollapseBtn.setAttribute?.("aria-expanded", String(!nextCollapsed));
+              void this.persist().catch(() => {});
+              this.refreshDockViews();
+            },
+          });
 
           if (hasToken && (activeLiveTarget || sharedPath)) {
             const selfPeer = this.selfLivePeer || {
@@ -16534,17 +17427,6 @@ module.exports = class FlightClubMarkdown extends Plugin {
           const liveHead = liveHero.createDiv({ cls: "fc-live-mode", attr: { "data-state": liveMode.state } });
           liveHead.createSpan({ cls: "fc-live-mode-indicator", attr: { "aria-hidden": "true" } });
           liveHead.createEl("strong", { text: liveMode.label });
-          const liveCollapseBtn = liveHead.createEl("button", {
-            text: liveHeroCollapsed ? "▸ Розгорнути" : "▾ Згорнути",
-            cls: "fc-collapse-chip",
-            attr: { type: "button", "data-fc-collapse": "live-hero", "aria-expanded": String(!liveHeroCollapsed) },
-          });
-          liveCollapseBtn.addEventListener("click", (e) => {
-            e.stopPropagation();
-            this.vaultConfig.liveHeroCollapsed = !this.vaultConfig.liveHeroCollapsed;
-            void this.persist().catch(() => {});
-            this.refreshDockViews(true);
-          });
           const guideText = sharedPath
             ? "Опублікований вольт (FlightClub Shared) синхронізується автоматично кожні 15 секунд."
             : liveMode.hint;
@@ -16560,6 +17442,23 @@ module.exports = class FlightClubMarkdown extends Plugin {
           });
           toggleLiveBtn.disabled = this.liveModeChanging;
           if (liveHeroCollapsed) toggleLiveBtn.hidden = true;
+          const liveCollapseBtn = fcAppendChevronCollapseBtn(liveHead, {
+            key: "live-hero",
+            collapsed: liveHeroCollapsed,
+            title: liveHeroCollapsed ? "Розгорнути Live Edit" : "Згорнути Live Edit",
+            onClick: (e) => {
+              e.stopPropagation();
+              const nextCollapsed = !this.vaultConfig.liveHeroCollapsed;
+              this.vaultConfig.liveHeroCollapsed = nextCollapsed;
+              liveHero.classList?.toggle?.("is-collapsed", nextCollapsed);
+              liveHero.setAttribute?.("data-collapsed", String(nextCollapsed));
+              liveGuideEl.hidden = nextCollapsed;
+              toggleLiveBtn.hidden = nextCollapsed;
+              liveCollapseBtn.setAttribute?.("aria-expanded", String(!nextCollapsed));
+              void this.persist().catch(() => {});
+              this.refreshDockViews();
+            },
+          });
         }
 
         // 3) Quick @ Mentions Search Card (preserved across live presence ticks to keep input focus & scroll)
@@ -17224,7 +18123,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       this.statusTextEl.setText(`FC · Синхронізація Drive…`);
       this.statusBarEl.setAttr("title", "Йде двостороння синхронізація з Google Drive");
     } else if (structSummary?.hasChanges && this.vaultConfig?.pairedCanEdit) {
-      this.statusTextEl.setText(`FC · 📁 Зміни папок (${structSummary.total})`);
+      this.statusTextEl.setText(`FC · Зміни структури (${structSummary.total})`);
       this.statusBarEl.setAttr("title", `FlightClub: ${structSummary.total} локальних змін структури папок очікують заливки на головний Google Drive (натисніть для відкриття панелі)`);
     } else if (driveId) {
       const peerCount = this.livePeers.length;
@@ -17958,7 +18857,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       cancelBtn.addEventListener("click", () => modal.close());
 
       const updateSaveLabel = () => {
-        saveBtn.setText(`💾 Зберегти спільний список (${draft.size})`);
+        saveBtn.setText(`Зберегти спільний список (${draft.size})`);
       };
 
       const clearBox = (el) => {
@@ -17994,13 +18893,13 @@ module.exports = class FlightClubMarkdown extends Plugin {
 
           const badges = head.createDiv({ cls: "fc-team-plugin-badges" });
           if (cat?.repo || selected?.repo) {
-            badges.createSpan({ cls: "fc-deck-badge fc-deck-badge-ok", text: "✅ Community Plugins" });
+            badges.createSpan({ cls: "fc-deck-badge fc-deck-badge-ok", text: "Community Plugins" });
           } else {
-            badges.createSpan({ cls: "fc-deck-badge fc-deck-badge-warn", text: "⚠️ Локальний" });
+            badges.createSpan({ cls: "fc-deck-badge fc-deck-badge-warn", text: "Локальний" });
           }
           badges.createSpan({
             cls: "fc-deck-badge",
-            text: item.isDesktopOnly ? "💻 Тільки ПК" : "📱+💻 Моб + ПК",
+            text: item.isDesktopOnly ? "Тільки ПК" : "Моб + ПК",
           });
           if (item.enabled) badges.createSpan({ cls: "fc-deck-badge fc-deck-badge-ok", text: "Увімкнено" });
 
@@ -18101,7 +19000,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
           this.teamPluginsRefreshTick = (this.teamPluginsRefreshTick || 0) + 1;
           this.refreshDockViews();
           const secNote = strippedTotal > 0 ? ` (приховано ${strippedTotal} секретних полів)` : "";
-          new Notice(`✅ Збережено ${payloadPlugins.length} плагінів команди${secNote}.`);
+          new Notice(`Збережено ${payloadPlugins.length} плагінів команди${secNote}.`);
           modal.close();
         } catch (err) {
           statusEl.setText(err instanceof Error ? err.message : "Помилка збереження.");
@@ -19047,6 +19946,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
         this.renderFileExplorerBadges();
         this.refreshDockViews();
         void this.loadTeamPluginsCatalog?.({ silent: true });
+      void this.loadTeamGraphConfig?.({ silent: true });
         new Notice("Прив’язку папки Drive підтверджено.");
       }).catch(error => {
         if (this.alive) new Notice(error.message);
