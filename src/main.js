@@ -9,7 +9,7 @@ const { MarkdownView, Menu, Modal, Notice, Platform, Plugin, TFile, TFolder, req
 /*__FC_PLUGIN_UPDATE__*/
 /*__FC_MARKDOWN_MEDIA__*/
 /*__FC_MARKDOWN_DIFF__*/
-const PLUGIN_VERSION = "1.16.0";
+const PLUGIN_VERSION = "1.16.1";
 const SHARED_FOLDER = "FlightClub Shared/";
 const SYNC_ARCHIVE_PREFIX = "FlightClub Sync Archive";
 const SYNC_ARCHIVE_PATH_RE = /^(?:(?:інше|other)\/)?(?:00\s+)?FlightClub Sync Archive(?:\/|$)/iu;
@@ -2868,6 +2868,98 @@ function mergeMarkdownText(base, local, remote) {
   while (i < ownHunks.length) combined.push(ownHunks[i++]);
   while (j < incomingHunks.length) combined.push(incomingHunks[j++]);
   try { return applyBaseHunks(base, combined); } catch { return null; }
+}
+
+function mapOffsetBetweenTexts(offset, fromText, toText, assoc = 1) {
+  const targetLen = typeof toText === "string" ? toText.length : 0;
+  const raw = Math.max(0, Number(offset) || 0);
+  if (typeof fromText !== "string" || typeof toText !== "string" || fromText === toText) {
+    return clampOffset(raw, targetLen);
+  }
+  const hunks = diffToHunks(fromText, toText);
+  if (!hunks.length) return clampOffset(raw, targetLen);
+  return clampOffset(transformOffsetThroughHunks(clampOffset(raw, fromText.length), hunks, assoc), targetLen);
+}
+
+function transformSingleChangeClient(op, accepted, tieBreakAfter) {
+  const aFrom = Math.max(0, accepted.from);
+  const aTo = Math.max(aFrom, accepted.to);
+  const aIns = accepted.insert.length;
+  const aDelta = aIns - (aTo - aFrom);
+  const bFrom = Math.max(0, op.from);
+  const bTo = Math.max(bFrom, op.to);
+  if (bFrom === bTo && aFrom === aTo && bFrom === aFrom) {
+    const shift = tieBreakAfter ? aIns : 0;
+    return { from: bFrom + shift, to: bTo + shift, insert: op.insert };
+  }
+  if (bTo < aFrom || (bTo === aFrom && (bFrom < bTo || !tieBreakAfter))) {
+    return { from: bFrom, to: bTo, insert: op.insert };
+  }
+  if (bFrom > aTo || (bFrom === aTo && aFrom < aTo)) {
+    return { from: bFrom + aDelta, to: bTo + aDelta, insert: op.insert };
+  }
+  if (bFrom === bTo) {
+    const pos = tieBreakAfter ? aFrom + aIns : aFrom;
+    return { from: pos, to: pos, insert: op.insert };
+  }
+  const newFrom = bFrom < aFrom ? bFrom : aFrom + aIns;
+  const newTo = bTo > aTo ? bTo + aDelta : aFrom + aIns;
+  return { from: Math.min(newFrom, newTo), to: Math.max(newFrom, newTo), insert: op.insert };
+}
+
+function transformChangesClient(incoming, accepted, tieBreakAfter = true) {
+  let current = incoming.map((c) => ({
+    from: Math.max(0, Math.floor(c.from)),
+    to: Math.max(0, Math.floor(c.to)),
+    insert: String(c.insert ?? ""),
+  }));
+  for (const acc of accepted) {
+    const next = [];
+    let runningAcc = {
+      from: Math.max(0, Math.floor(acc.from)),
+      to: Math.max(0, Math.floor(acc.to)),
+      insert: String(acc.insert ?? ""),
+    };
+    for (const inc of current) {
+      const incPrime = transformSingleChangeClient(inc, runningAcc, tieBreakAfter);
+      runningAcc = transformSingleChangeClient(runningAcc, inc, !tieBreakAfter);
+      next.push(incPrime);
+    }
+    current = next;
+  }
+  return current;
+}
+
+function applySequentialTextChanges(source, changes) {
+  let doc = source;
+  for (const ch of changes) {
+    const from = clampOffset(ch.from, doc.length);
+    const to = Math.max(from, clampOffset(ch.to, doc.length));
+    const ins = typeof ch.insert === "string" ? ch.insert : "";
+    doc = doc.slice(0, from) + ins + doc.slice(to);
+  }
+  return doc;
+}
+
+function mergeMarkdownLiveFallback(base, local, remote, tieBreakRight = true) {
+  if (typeof base !== "string") return null;
+  if (local === base || local === remote) return remote;
+  if (remote === base) return local;
+  const clean = mergeMarkdownText(base, local, remote);
+  if (clean !== null) return clean;
+  try {
+    const ownHunks = diffToHunks(base, local);
+    const remoteHunks = diffToHunks(base, remote);
+    if (!ownHunks.length) return remote;
+    if (!remoteHunks.length) return local;
+    const ownSeq = hunksToSequentialChanges(ownHunks);
+    const remoteSeq = hunksToSequentialChanges(remoteHunks);
+    const rebased = transformChangesClient(ownSeq, remoteSeq, tieBreakRight);
+    const merged = applySequentialTextChanges(remote, rebased);
+    return merged.length <= MAX_NOTE ? merged : null;
+  } catch {
+    return null;
+  }
 }
 
 async function contentHash(text) {
@@ -5886,8 +5978,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
 
   stopLiveSession() {
     const session = this.liveSession;
-    if (session?.isCanvas && session.mode === "live" && !session.conflict &&
-        (session.batch || session.canvasPendingEdit || Date.now() - session.lastTypedAt < 2_000) &&
+    if (session?.kind === "drive" && session.mode === "live" && !session.conflict &&
+        (session.batch || session.canvasPendingEdit || Date.now() - session.lastTypedAt < 2_500) &&
         this.presenceSessionAuthorized(session)) {
       this.dirtyDriveFiles ??= new Set();
       this.dirtyDriveFiles.add(session.file.path);
@@ -6050,8 +6142,9 @@ module.exports = class FlightClubMarkdown extends Plugin {
       timer: null,
       busy: false,
       joined: false,
-      forceRefresh: true,
+      forceRefresh: false,
       lastTypedAt: 0,
+      lastSelectionPingAt: 0,
       retryDelay: 0,
       pendingRemotePage: null,
       pendingRemoteRetries: 0,
@@ -6334,7 +6427,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
     return applied;
   }
 
-  async applyRawDriveContent(file, local, content, stillCurrent = () => true) {
+  async applyRawDriveContent(file, local, content, stillCurrent = () => true, options = {}) {
     if (!stillCurrent()) return false;
     const localNorm = String(local.raw ?? "").replace(/\r\n?/g, "\n");
     const targetNorm = String(content ?? "").replace(/\r\n?/g, "\n");
@@ -6403,8 +6496,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
     }
     const typedAt = this.lastEditorInputAt?.get(file.path);
     const modAt = this.lastLocalModifyAt?.get(file.path);
-    const recentTyping = typeof typedAt === "number" && Date.now() - typedAt < 350;
-    const recentModify = !local.editor && typeof modAt === "number" && Date.now() - modAt < 350;
+    const recentTyping = !options?.ignoreTypingCooldown && typeof typedAt === "number" && Date.now() - typedAt < 220;
+    const recentModify = !options?.ignoreTypingCooldown && !local.editor && typeof modAt === "number" && Date.now() - modAt < 220;
     if (recentTyping || recentModify) return false;
     this.markInternalSyncWrite?.(file.path);
     if (local.editor) {
@@ -6413,7 +6506,10 @@ module.exports = class FlightClubMarkdown extends Plugin {
       const currentEditorNorm = typeof currentEditorVal === "string" ? currentEditorVal.replace(/\r\n?/g, "\n") : null;
       if (view?.editor !== local.editor || view.getMode?.() === "preview" || currentEditorNorm !== localNorm) return false;
       const ok = this.applyEditorHunksPreservingCursor(local.editor, currentEditorVal, targetNorm, 0);
-      if (ok) this.dirtyDriveFiles?.delete?.(file.path);
+      if (ok) {
+        this.dirtyDriveFiles?.delete?.(file.path);
+        this.refreshCursorDecorations?.();
+      }
       return ok;
     }
     let applied = false;
@@ -6482,7 +6578,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
     }, 1_200);
   }
 
-  async receiveLivePage(session, page, acknowledgedText) {
+  async receiveLivePage(session, page, acknowledgedText, preRequestLocal = null) {
     if (session.kind === "drive") {
       if (!this.liveSessionAuthorized(session) || isSyncArchivePath(session.file?.path) || page?.fileId !== session.fileId || typeof page.content !== "string") return;
       const remoteText = page.content.replace(/\r\n?/g, "\n");
@@ -6499,6 +6595,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
         session.sha256 = page.sha256 ?? await contentHash(remoteText);
         session.conflict = null;
         session.pendingCanvasPage = null;
+        this.refreshCursorDecorations?.();
         await this.rememberDriveLiveBaseline(session.file, { fileId: session.fileId, version: session.revision, sha256: session.sha256 }, remoteText);
         return;
       }
@@ -6547,11 +6644,29 @@ module.exports = class FlightClubMarkdown extends Plugin {
             session.sha256 = remoteHash;
             session.conflict = null;
             session.pendingCanvasPage = null;
+            this.refreshCursorDecorations?.();
+            this.queueLiveCheck(session, 140);
             return;
           }
           const dirty = !isCanvas && this.isEditorDirty(session.file);
-          if (isCanvas ? matchesBaseline : !dirty && (matchesBaseline || (!baseline && !localNorm.trim()))) {
+          if (isCanvas ? matchesBaseline : !dirty && (matchesBaseline || localBodyNorm === remoteBodyNorm || (!baseline && !localNorm.trim()))) {
             base = localNorm;
+          } else if (!isCanvas && typeof preRequestLocal === "string" && preRequestLocal !== localNorm) {
+            const preNorm = preRequestLocal.replace(/\r\n?/g, "\n");
+            const preHash = await contentHash(preNorm);
+            const preBody = splitFrontmatter(preNorm).body;
+            const preBodyHash = preBody !== preNorm ? await contentHash(preBody) : null;
+            const preMatchesBaseline = Boolean(
+              preNorm === remoteText ||
+              preBody === remoteBodyNorm ||
+              (baseline && (
+                baseline.sha256 === preHash || baseline.remoteSha256 === preHash ||
+                (preBodyHash && (baseline.sha256 === preBodyHash || baseline.remoteSha256 === preBodyHash))
+              )),
+            );
+            if (preMatchesBaseline) {
+              base = preNorm;
+            }
           }
         }
       }
@@ -6573,10 +6688,18 @@ module.exports = class FlightClubMarkdown extends Plugin {
           }
         }
       } else {
-        merged = base === null ? null : mergeMarkdownText(base, localNorm, remoteText);
+        if (base === null) {
+          merged = null;
+        } else {
+          merged = mergeMarkdownText(base, localNorm, remoteText);
+          if (merged === null) {
+            merged = mergeMarkdownLiveFallback(base, localNorm, remoteText, true);
+          }
+        }
       }
       if (merged === null) {
         if (stillCurrent()) { session.conflict = page; session.pendingCanvasPage = null; session.pendingRemotePage = null; }
+        this.refreshCursorDecorations?.();
         return false;
       }
       if (merged !== localNorm && (!isCanvas || !FC_DRIVE_SYNC.canvasTextEquals(merged, localNorm))) {
@@ -6603,8 +6726,11 @@ module.exports = class FlightClubMarkdown extends Plugin {
       session.pendingRemotePage = null;
       session.pendingRemoteRetries = 0;
       if (isCanvas) session.lastObservedCanvasText = merged;
+      this.refreshCursorDecorations?.();
       if (merged === remoteText || (isCanvas && FC_DRIVE_SYNC.canvasTextEquals(merged, remoteText))) {
         await this.rememberDriveLiveBaseline(session.file, { fileId: session.fileId, version: session.revision, sha256: session.sha256 }, remoteText);
+      } else if (!isCanvas) {
+        this.queueLiveCheck(session, 140);
       }
       return true;
     }
@@ -6688,8 +6814,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
       if (queuedPage && liveWriting) {
         await this.receiveLivePage(session, queuedPage);
         if (session.pendingCanvasPage || session.pendingRemotePage) {
-          if ((session.pendingRemoteRetries || 0) <= 6) {
-            delay = 280;
+          if ((session.pendingRemoteRetries || 0) <= 10) {
+            delay = 180;
             return;
           }
           // Avoid deadlocking the poll loop forever if editor stayed busy; force a clean refresh on this tick.
@@ -6701,6 +6827,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
         current = await this.localNote(session.file);
       }
       let localComparable = isDrive ? String(current.raw ?? "").replace(/\r\n?/g, "\n") : current.body;
+      const preRequestLocal = localComparable;
       if (isDrive && session.isCanvas && liveWriting && !session.conflict && !session.batch) {
         localComparable = FC_DRIVE_SYNC.retainCanvasMedia(localComparable, current.diskRaw, session.base, session.canvasAttachments);
         this.queueCanvasAttachments(session, localComparable);
@@ -6727,10 +6854,24 @@ module.exports = class FlightClubMarkdown extends Plugin {
       const editor = local.editor;
       const fmLen = isDrive ? 0 : local.frontmatterBlock.length;
       const position = (part) => editor ? Math.max(0, editor.posToOffset(editor.getCursor(part)) - fmLen) : 0;
-      const selection = { anchor: position("anchor"), head: position("head") };
+      const rawSelection = { anchor: position("anchor"), head: position("head") };
+      const remoteRefForPresence = !batch && !session.isCanvas ? (session.conflict?.content ?? session.base) : null;
+      let selection = rawSelection;
+      if (typeof remoteRefForPresence === "string" && remoteRefForPresence !== localComparable) {
+        if (rawSelection.anchor === rawSelection.head) {
+          const pos = mapOffsetBetweenTexts(rawSelection.head, localComparable, remoteRefForPresence, 1);
+          selection = { anchor: pos, head: pos };
+        } else {
+          const lo = mapOffsetBetweenTexts(Math.min(rawSelection.anchor, rawSelection.head), localComparable, remoteRefForPresence, 1);
+          const hi = mapOffsetBetweenTexts(Math.max(rawSelection.anchor, rawSelection.head), localComparable, remoteRefForPresence, -1);
+          selection = rawSelection.anchor <= rawSelection.head
+            ? { anchor: Math.min(lo, hi), head: Math.max(lo, hi) }
+            : { anchor: Math.max(lo, hi), head: Math.min(lo, hi) };
+        }
+      }
       const presenceCtx = this.readActivePresenceContext?.(session.file, this.noteView?.(session.file)) || {};
       const presenceAction = liveWriting
-        ? (selection.anchor !== selection.head || presenceCtx.canvasNodeId ? "selecting" : Date.now() - session.lastTypedAt < 4_000 ? "typing" : "viewing")
+        ? (rawSelection.anchor !== rawSelection.head || presenceCtx.canvasNodeId ? "selecting" : Date.now() - session.lastTypedAt < 4_000 ? "typing" : "viewing")
         : "viewing";
       const basePayload = {
         clientId: this.clientId,
@@ -6748,7 +6889,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
             baseContent: batch.baseContent, canvasContent: batch.content,
           } : {
             ...basePayload, action: "drive_live_op", fileId: session.fileId, opId: batch.opId,
-            baseRev: batch.baseRev, changes: batch.changes || [batch.change],
+            baseRev: batch.baseRev, changes: batch.changes || [batch.change], asyncFlush: true,
           }) : {
             ...basePayload, action: "drive_live_presence", fileId: session.fileId,
             afterRev: session.liveRev ?? undefined, afterVersion: session.revision ?? undefined, afterSha256: session.sha256 ?? undefined,
@@ -6794,11 +6935,13 @@ module.exports = class FlightClubMarkdown extends Plugin {
             const acknowledgement = batch?.content ?? (replayed ? session.pendingCanvasAck : undefined);
             session.pendingCanvasAck = null;
             if (session.conflict) session.conflict = pagePayload;
-            else if (liveWriting) await this.receiveLivePage(session, pagePayload, acknowledgement);
+            else if (liveWriting) await this.receiveLivePage(session, pagePayload, acknowledgement, preRequestLocal);
             else {
+              session.base = pagePayload.content.replace(/\r\n?/g, "\n");
               session.liveRev = response.rev ?? session.liveRev;
               session.revision = response.version ?? session.revision;
               session.sha256 = response.sha256 ?? session.sha256;
+              this.refreshCursorDecorations?.();
             }
           } else if (batch) {
             session.base = batch.content;
@@ -6838,7 +6981,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
           session.mode = "live";
           void this.persist().catch(() => {});
           if (isDrive && typeof response.content === "string") {
-            await this.receiveLivePage(session, { fileId: response.fileId, rev: response.rev, version: response.version, sha256: response.sha256, content: response.content });
+            await this.receiveLivePage(session, { fileId: response.fileId, rev: response.rev, version: response.version, sha256: response.sha256, content: response.content }, undefined, preRequestLocal);
           } else if (!isDrive && response.page) {
             await this.receiveLivePage(session, response.page);
           }
@@ -6846,7 +6989,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
           this.renderLiveBanner();
           this.updateStatusBar();
           this.refreshDockViews();
-          delay = 500;
+          delay = 250;
         } else {
           if (!hasTwoPlusInDoc && this.liveManualPauseSlug === session.key) {
             this.liveManualPauseSlug = null;
@@ -6862,7 +7005,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
               now - session.canvasRemoteChangedAt < 6_000 || peerEditing;
             delay = session.pendingCanvasPage || batch ? 220 : activelyEditing ? 650 : 2_500;
           } else {
-            delay = session.pendingRemotePage ? 300 : batch ? 400 : next.length ? 650 : Date.now() - session.lastTypedAt < 5_000 ? 900 : 2_200;
+            delay = session.pendingRemotePage ? 220 : batch ? 160 : next.length ? 350 : Date.now() - session.lastTypedAt < 5_000 ? 600 : 1_100;
           }
         }
       } else if (isDrive && session.isCanvas && result.status === 409 &&
@@ -6877,11 +7020,11 @@ module.exports = class FlightClubMarkdown extends Plugin {
         session.batch = null;
         if (isDrive) {
           const acknowledgement = session.isCanvas && FC_DRIVE_SYNC.canvasTextEquals(response.content, batch.content) ? batch.content : undefined;
-          await this.receiveLivePage(session, { fileId: response.fileId, rev: response.rev, version: response.version, sha256: response.sha256, content: response.content }, acknowledgement);
+          await this.receiveLivePage(session, { fileId: response.fileId, rev: response.rev, version: response.version, sha256: response.sha256, content: response.content }, acknowledgement, preRequestLocal);
         } else {
           await this.receiveLivePage(session, response.page);
         }
-        delay = session.isCanvas ? 250 : 1_000;
+        delay = session.isCanvas ? 220 : 250;
         this.renderLiveBanner(); this.refreshDockViews(true);
       } else {
         this.liveConnected = false;
@@ -6908,7 +7051,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
     if (!session || session.file !== file || key !== slug || session.conflict) return;
     session.lastTypedAt = Date.now();
     if (session.isCanvas) session.canvasPendingEdit = true;
-    if (!session.busy) this.queueLiveCheck(session, session.isCanvas ? 180 : 450);
+    if (!session.busy) this.queueLiveCheck(session, session.isCanvas ? 160 : 140);
   }
 
   resolveSyncArchiveRoot() {
@@ -6926,23 +7069,18 @@ module.exports = class FlightClubMarkdown extends Plugin {
     const session = this.liveSession, remote = session?.conflict;
     if (!remote || !this.liveSessionAuthorized(session)) return;
     const mode = choice === true ? "remote" : choice === false ? "local" : (choice || "compare");
-    const isDrive = session.kind === "drive";
-    const current = () => this.liveSessionAuthorized(session) && (isDrive
-      ? (session.conflict?.version === remote.version && session.conflict?.sha256 === remote.sha256 && session.conflict?.content === remote.content)
-      : (session.conflict?.updated_at === remote.updated_at && session.conflict?.content === remote.content));
+    const current = () => this.liveSessionAuthorized(session) && Boolean(session.conflict);
     let local;
     try { local = await this.localNote(session.file); }
     catch { new Notice("Не вдалося прочитати локальну нотатку."); return; }
     if (!current()) return;
-    this.openLiveConflictModal(session, local, remote, mode, current);
+    this.openLiveConflictModal(session, local, session.conflict || remote, mode, current);
   }
 
   openLiveConflictModal(session, local, remote, defaultMode = "compare", current = null) {
     const isDrive = session.kind === "drive";
     const isCanvas = Boolean(session.isCanvas || local?.isCanvas);
-    const stillValid = current || (() => this.liveSessionAuthorized(session) && (isDrive
-      ? (session.conflict?.version === remote.version && session.conflict?.sha256 === remote.sha256 && session.conflict?.content === remote.content)
-      : (session.conflict?.updated_at === remote.updated_at && session.conflict?.content === remote.content)));
+    const stillValid = current || (() => this.liveSessionAuthorized(session) && Boolean(session.conflict));
     const localComparableInitial = isDrive
       ? (isCanvas
         ? FC_DRIVE_SYNC.retainCanvasMedia(String(local.raw ?? "").replace(/\r\n?/g, "\n"), local.diskRaw, session.base, session.canvasAttachments)
@@ -6954,7 +7092,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       ? FC_DRIVE_SYNC.summarizeCanvasDiff(localComparableInitial, remoteText, session.base)
       : null;
     const mdMerged = !isCanvas && typeof session.base === "string" && localComparableInitial !== remoteText
-      ? mergeMarkdownText(session.base, localComparableInitial, remoteText)
+      ? (mergeMarkdownText(session.base, localComparableInitial, remoteText) ?? mergeMarkdownLiveFallback(session.base, localComparableInitial, remoteText, true))
       : null;
     const smartMerged = isCanvas && typeof FC_DRIVE_SYNC.mergeCanvasBestEffort === "function"
       ? FC_DRIVE_SYNC.mergeCanvasBestEffort(session.base, localComparableInitial, remoteText, { prefer: "local" })
@@ -7106,12 +7244,12 @@ module.exports = class FlightClubMarkdown extends Plugin {
       const applyResolution = async (chosenMode) => {
         if (session.busy) {
           // Wait briefly if a background Live Edit poll is finishing so the button never feels dead/unclickable.
-          for (let wait = 0; wait < 15 && session.busy; wait++) {
+          for (let wait = 0; wait < 20 && session.busy; wait++) {
             await new Promise((r) => setTimeout(r, 100));
           }
         }
         if (!stillValid()) {
-          status.setText("Серверна версія вже змінилася. Закрийте й відкрийте порівняння ще раз.");
+          status.setText("Конфлікт уже вирішено або сесію Live Edit закрито.");
           return;
         }
         if (session.busy) {
@@ -7122,10 +7260,9 @@ module.exports = class FlightClubMarkdown extends Plugin {
         session.busy = true;
         status.setText("Застосовуємо вибраний варіант…");
         try {
+          const activeRemote = session.conflict || remote;
+          const activeRemoteText = String(activeRemote?.content ?? "").replace(/\r\n?/g, "\n");
           const freshLocal = await this.localNote(session.file);
-          if (isCanvas ? !FC_DRIVE_SYNC.canvasTextEquals(freshLocal.raw, local.raw) : freshLocal.raw !== local.raw) {
-            throw new Error("Локальний файл змінився під час перегляду. Відкрийте порівняння ще раз.");
-          }
           if (!stillValid() || !this.alive || this.dialog !== modal) return;
 
           const maybeArchivePrevious = async () => {
@@ -7147,16 +7284,30 @@ module.exports = class FlightClubMarkdown extends Plugin {
             return backup;
           };
 
-          if (chosenMode === "merge" && typeof smartMerged === "string") {
+          const freshNorm = isDrive
+            ? (isCanvas
+              ? FC_DRIVE_SYNC.retainCanvasMedia(String(freshLocal.raw ?? "").replace(/\r\n?/g, "\n"), freshLocal.diskRaw, session.base, session.canvasAttachments)
+              : String(freshLocal.raw ?? "").replace(/\r\n?/g, "\n"))
+            : String(freshLocal.body ?? "");
+
+          if (chosenMode === "merge") {
+            const liveMerged = isCanvas && typeof FC_DRIVE_SYNC.mergeCanvasBestEffort === "function"
+              ? FC_DRIVE_SYNC.mergeCanvasBestEffort(session.base, freshNorm, activeRemoteText, { prefer: "local" })
+              : (typeof session.base === "string"
+                ? (mergeMarkdownText(session.base, freshNorm, activeRemoteText) ?? mergeMarkdownLiveFallback(session.base, freshNorm, activeRemoteText, true))
+                : smartMerged);
+            if (typeof liveMerged !== "string") {
+              throw new Error("Не вдалося автоматично об'єднати версії. Оберіть «Зберегти мою версію» або «Прийняти версію з хмари».");
+            }
             const backup = await maybeArchivePrevious();
             const stillOpen = () => stillValid() && this.alive && this.dialog === modal;
             if (isDrive) {
-              const ok = await this.applyRawDriveContent(session.file, freshLocal, smartMerged, stillOpen);
+              const ok = await this.applyRawDriveContent(session.file, freshLocal, liveMerged, stillOpen, { ignoreTypingCooldown: true });
               if (!ok) throw new Error("Не вдалося оновити файл у пам’яті. Закрийте інші вікна редагування й повторіть.");
-              const freshHash = remote.sha256 ?? await contentHash(remoteText);
-              session.base = remoteText;
-              session.liveRev = remote.rev ?? session.liveRev;
-              session.revision = remote.version ?? session.revision;
+              const freshHash = activeRemote.sha256 ?? await contentHash(activeRemoteText);
+              session.base = activeRemoteText;
+              session.liveRev = activeRemote.rev ?? session.liveRev;
+              session.revision = activeRemote.version ?? session.revision;
               session.sha256 = freshHash;
               if (isCanvas) {
                 session.batch = {
@@ -7164,48 +7315,44 @@ module.exports = class FlightClubMarkdown extends Plugin {
                   baseRev: session.liveRev,
                   revision: session.revision,
                   baseSha256: session.sha256,
-                  baseContent: remoteText,
-                  content: smartMerged,
+                  baseContent: activeRemoteText,
+                  content: liveMerged,
                   isCanvas: true,
                 };
               } else {
-                const change = diffToChange(remoteText, smartMerged);
-                if (change && smartMerged.length <= MAX_NOTE) {
-                  session.batch = { opId: fcRandomUuid(), baseRev: session.liveRev, revision: session.revision, content: smartMerged, change };
-                } else if (smartMerged !== remoteText) {
+                const change = diffToChange(activeRemoteText, liveMerged);
+                if (change && liveMerged.length <= MAX_NOTE) {
+                  session.batch = { opId: fcRandomUuid(), baseRev: session.liveRev, revision: session.revision, content: liveMerged, change };
+                } else if (liveMerged !== activeRemoteText) {
                   throw new Error("Об’єднаний текст перевищує ліміт Live Edit.");
                 }
               }
             } else {
-              if (!await this.applyNoteContent(session.file, freshLocal, smartMerged, stillOpen)) {
+              if (!await this.applyNoteContent(session.file, freshLocal, liveMerged, stillOpen)) {
                 throw new Error("Не вдалося застосувати об’єднану версію нотатки. Повторіть спробу.");
               }
-              const change = diffToChange(remoteText, smartMerged);
-              if (change && smartMerged.length <= MAX_NOTE) {
-                session.batch = { opId: fcRandomUuid(), revision: remote.updated_at, content: smartMerged, change };
+              const change = diffToChange(activeRemoteText, liveMerged);
+              if (change && liveMerged.length <= MAX_NOTE) {
+                session.batch = { opId: fcRandomUuid(), revision: activeRemote.updated_at, content: liveMerged, change };
               }
-              session.base = remoteText;
-              session.revision = remote.updated_at;
+              session.base = activeRemoteText;
+              session.revision = activeRemote.updated_at;
             }
             session.conflict = null;
             session.pendingCanvasPage = null;
+            session.pendingRemotePage = null;
             new Notice(backup
               ? `Обидві версії об’єднано (резерв: ${backup})`
               : isCanvas ? "Версії Canvas об’єднано без втрати карток." : "Обидві версії документа об’єднано.");
           } else if (chosenMode === "local") {
-            const freshNorm = isDrive
-              ? (isCanvas
-                ? FC_DRIVE_SYNC.retainCanvasMedia(String(freshLocal.raw ?? "").replace(/\r\n?/g, "\n"), freshLocal.diskRaw, session.base, session.canvasAttachments)
-                : String(freshLocal.raw ?? "").replace(/\r\n?/g, "\n"))
-              : String(freshLocal.body ?? "");
             if (isDrive) {
-              const freshHash = remote.sha256 ?? await contentHash(remoteText);
-              session.base = remoteText;
-              session.liveRev = remote.rev ?? session.liveRev;
-              session.revision = remote.version ?? session.revision;
+              const freshHash = activeRemote.sha256 ?? await contentHash(activeRemoteText);
+              session.base = activeRemoteText;
+              session.liveRev = activeRemote.rev ?? session.liveRev;
+              session.revision = activeRemote.version ?? session.revision;
               session.sha256 = freshHash;
-              if (freshNorm === remoteText) {
-                await this.rememberDriveLiveBaseline(session.file, { fileId: session.fileId, version: session.revision, sha256: session.sha256 }, remoteText);
+              if (freshNorm === activeRemoteText) {
+                await this.rememberDriveLiveBaseline(session.file, { fileId: session.fileId, version: session.revision, sha256: session.sha256 }, activeRemoteText);
               } else if (isCanvas) {
                 if (freshNorm.length > MAX_NOTE) throw new Error("Розмір Canvas перевищує ліміт Live Edit.");
                 session.batch = {
@@ -7213,12 +7360,12 @@ module.exports = class FlightClubMarkdown extends Plugin {
                   baseRev: session.liveRev,
                   revision: session.revision,
                   baseSha256: session.sha256,
-                  baseContent: remoteText,
+                  baseContent: activeRemoteText,
                   content: freshNorm,
                   isCanvas: true,
                 };
               } else {
-                const change = diffToChange(remoteText, freshNorm);
+                const change = diffToChange(activeRemoteText, freshNorm);
                 if (change && freshNorm.length <= MAX_NOTE) {
                   session.batch = { opId: fcRandomUuid(), baseRev: session.liveRev, revision: session.revision, content: freshNorm, change };
                 } else {
@@ -7237,39 +7384,41 @@ module.exports = class FlightClubMarkdown extends Plugin {
                 }
               }
             } else {
-              if (freshNorm !== remoteText) {
-                const change = diffToChange(remoteText, freshNorm);
+              if (freshNorm !== activeRemoteText) {
+                const change = diffToChange(activeRemoteText, freshNorm);
                 if (!change || freshNorm.length > MAX_NOTE) throw new Error("Цей текст не можна відправити через Live Edit.");
-                session.batch = { opId: fcRandomUuid(), revision: remote.updated_at, content: freshNorm, change };
+                session.batch = { opId: fcRandomUuid(), revision: activeRemote.updated_at, content: freshNorm, change };
               }
-              session.base = remoteText;
-              session.revision = remote.updated_at;
+              session.base = activeRemoteText;
+              session.revision = activeRemote.updated_at;
             }
             session.conflict = null;
             session.pendingCanvasPage = null;
+            session.pendingRemotePage = null;
             new Notice("Вашу версію збережено й поставлено на синхронізацію.");
           } else {
             const backup = await maybeArchivePrevious();
             const stillOpen = () => stillValid() && this.alive && this.dialog === modal;
             if (isDrive) {
-              const ok = await this.applyRawDriveContent(session.file, freshLocal, remoteText, stillOpen);
+              const ok = await this.applyRawDriveContent(session.file, freshLocal, activeRemoteText, stillOpen, { ignoreTypingCooldown: true });
               if (!ok) throw new Error(backup ? `Файл змінився під час запису. Резерв: ${backup}` : "Файл змінився під час запису. Повторіть спробу.");
-              const freshHash = remote.sha256 ?? await contentHash(remoteText);
-              session.base = remoteText;
-              session.liveRev = remote.rev ?? session.liveRev;
-              session.revision = remote.version ?? session.revision;
+              const freshHash = activeRemote.sha256 ?? await contentHash(activeRemoteText);
+              session.base = activeRemoteText;
+              session.liveRev = activeRemote.rev ?? session.liveRev;
+              session.revision = activeRemote.version ?? session.revision;
               session.sha256 = freshHash;
               session.conflict = null;
               session.pendingCanvasPage = null;
-              await this.rememberDriveLiveBaseline(session.file, { fileId: session.fileId, version: session.revision, sha256: session.sha256 }, remoteText);
+              session.pendingRemotePage = null;
+              await this.rememberDriveLiveBaseline(session.file, { fileId: session.fileId, version: session.revision, sha256: session.sha256 }, activeRemoteText);
             } else {
-              if (!await this.applyNoteContent(session.file, freshLocal, remoteText, stillOpen)) {
+              if (!await this.applyNoteContent(session.file, freshLocal, activeRemoteText, stillOpen)) {
                 throw new Error(backup ? `Нотатка змінилася. Резервну копію збережено: ${backup}` : "Нотатка змінилася. Повторіть спробу.");
               }
-              session.base = remoteText;
-              session.revision = remote.updated_at;
+              session.base = activeRemoteText;
+              session.revision = activeRemote.updated_at;
               session.conflict = null;
-              await this.rememberBaseline(session.file, remote);
+              await this.rememberBaseline(session.file, activeRemote);
             }
             new Notice(backup ? `Прийнято версію з хмари (${backup})` : `Прийнято версію ${isDrive ? "з Google Drive" : "із сайту"}.`);
           }
@@ -7279,6 +7428,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
         } finally {
           session.busy = false;
           setBusy(false);
+          this.refreshCursorDecorations?.();
           this.queueLiveCheck(session, 0);
           this.renderLiveBanner();
           this.refreshDockViews(true);
@@ -8295,6 +8445,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
           return caret;
         }
       }
+      let cursorMapCache = { remote: null, local: null, hunks: null };
       function decorate(view) {
         const note = view.state.field(obsidian.editorInfoField, false);
         const session = owner.liveSession;
@@ -8306,13 +8457,48 @@ module.exports = class FlightClubMarkdown extends Plugin {
           ? 0
           : (!header && prefix.startsWith("---\n") && length > prefix.length
             ? splitFrontmatter(doc.toString()).frontmatterBlock.length : header.length);
-        const bound = (position) => Math.max(offset, Math.min(length, offset + Math.max(0, Number(position) || 0)));
+        const remoteRefRaw = session.conflict?.content ?? session.base;
+        const remoteRef = typeof remoteRefRaw === "string" ? remoteRefRaw.replace(/\r\n?/g, "\n") : null;
+        let toLocalHunks = null;
+        if (remoteRef !== null) {
+          const docText = doc.toString();
+          const localComparable = session.kind === "drive"
+            ? docText.replace(/\r\n?/g, "\n")
+            : docText.slice(offset).replace(/\r\n?/g, "\n");
+          if (remoteRef !== localComparable) {
+            if (cursorMapCache.remote === remoteRef && cursorMapCache.local === localComparable) {
+              toLocalHunks = cursorMapCache.hunks;
+            } else {
+              toLocalHunks = diffToHunks(remoteRef, localComparable);
+              cursorMapCache = { remote: remoteRef, local: localComparable, hunks: toLocalHunks };
+            }
+          }
+        }
+        const bound = (position, assoc = 1) => {
+          let rel = Math.max(0, Number(position) || 0);
+          if (toLocalHunks && toLocalHunks.length && remoteRef !== null) {
+            rel = transformOffsetThroughHunks(clampOffset(rel, remoteRef.length), toLocalHunks, assoc);
+          }
+          return Math.max(offset, Math.min(length, offset + Math.max(0, rel)));
+        };
         const visible = (from, to) => view.visibleRanges.some((range) => from <= range.to && to >= range.from);
         const decorations = [];
         for (const peer of owner.livePeers) {
           if (!/^#[0-9a-f]{6}$/i.test(peer.color)) continue;
-          const head = bound(peer.head), anchor = bound(peer.anchor);
-          const from = Math.min(head, anchor), to = Math.max(head, anchor);
+          const rawHead = Math.max(0, Number(peer.head) || 0);
+          const rawAnchor = Math.max(0, Number(peer.anchor) || 0);
+          let head, from, to;
+          if (rawHead === rawAnchor) {
+            head = bound(rawHead, 1);
+            from = head;
+            to = head;
+          } else {
+            const lo = bound(Math.min(rawHead, rawAnchor), 1);
+            const hi = bound(Math.max(rawHead, rawAnchor), -1);
+            from = Math.min(lo, hi);
+            to = Math.max(lo, hi);
+            head = rawHead >= rawAnchor ? to : from;
+          }
           if (from !== to && visible(from, to)) {
             decorations.push(Decoration.mark({ class: "fc-inline-selection", attributes: { style: "--fc-peer-color:" + peer.color } }).range(from, to));
           }
@@ -8325,6 +8511,17 @@ module.exports = class FlightClubMarkdown extends Plugin {
         update(update) {
           if (update.docChanged || update.viewportChanged || update.transactions.some((transaction) => transaction.effects.some((effect) => effect.is(refresh)))) {
             this.decorations = decorate(update.view);
+          }
+          if (update.selectionSet && !update.docChanged && !owner.liveApplyingRemote && owner.livePeers.length > 0) {
+            const note = update.view.state.field(obsidian.editorInfoField, false);
+            const session = owner.liveSession;
+            if (session && note?.file === session.file && !session.isCanvas && !session.busy) {
+              const now = Date.now();
+              if (now - (session.lastSelectionPingAt || 0) >= 260) {
+                session.lastSelectionPingAt = now;
+                owner.queueLiveCheck(session, 260);
+              }
+            }
           }
         }
         destroy() { editors.delete(this.view); }
@@ -20079,3 +20276,4 @@ module.exports = class FlightClubMarkdown extends Plugin {
     return task;
   }
 };
+module.exports._liveHelpers = { mapOffsetBetweenTexts, mergeMarkdownLiveFallback, mergeMarkdownText };
