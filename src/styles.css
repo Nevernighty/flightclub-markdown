@@ -15,7 +15,8 @@
 .fc-update-dialog,
 .fc-structure-modal,
 .fc-mention-panel,
-.fc-update-details {
+.fc-update-details,
+.fc-live-reenable-modal {
   --fc-bg-base: var(--background-primary);
   --fc-bg-surface: var(--background-secondary);
   --fc-bg-subtle: color-mix(in srgb, var(--background-secondary) 72%, var(--background-primary));
@@ -3014,9 +3015,48 @@ button.fc-btn-remote-keep.fc-btn-remote-keep {
   cursor: pointer;
 }
 
+.fc-live-avatar-stack.has-inline {
+  padding: 0;
+  border-color: transparent;
+  background: transparent;
+  gap: 5px;
+}
 .fc-live-avatar-btn:first-child { margin-left: 0; }
-.fc-live-avatar-btn.is-here { box-shadow: 0 0 0 1.5px var(--fc-ok); }
+.fc-live-avatar-btn.is-here {
+  width: auto;
+  height: 28px;
+  max-width: 240px;
+  padding: 2px 10px 2px 3px;
+  gap: 6px;
+  margin-left: 0;
+  border: 1px solid var(--fc-line-strong);
+  background: var(--fc-bg-surface);
+  box-shadow: none;
+}
+.fc-live-avatar-btn.is-here:hover {
+  border-color: var(--fc-ok);
+}
+.fc-live-avatar-btn.is-here.is-editing {
+  border-color: var(--fc-ok-line);
+  background: color-mix(in srgb, var(--fc-ok) 8%, var(--fc-bg-surface));
+}
+.fc-live-avatar-btn.is-here .fc-dock-avatar { flex-shrink: 0; }
 .fc-live-avatar-btn.is-opsec { box-shadow: 0 0 0 1.5px var(--fc-warn); }
+
+.fc-live-avatar-inline-tag {
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.2;
+  color: var(--fc-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 175px;
+  font-variant-numeric: tabular-nums;
+}
+.fc-live-avatar-inline-tag.is-editing {
+  color: var(--fc-ok);
+}
 
 .fc-dock-avatar,
 .fc-live-solo-avatar {
@@ -6441,5 +6481,218 @@ body .fc-tpl-row.fc-tpl-row.is-active {
   .fc-settings-tpl-row {
     grid-template-columns: minmax(0, 1fr);
     gap: 4px;
+  }
+}
+
+/* ── v1.16.2: Prominent Live Edit Card, Presence Activity & Re-enable Review ── */
+.fc-sync-live-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  border-radius: var(--fc-r-md);
+  border: 1px solid var(--fc-line);
+  border-left: 2.5px solid var(--fc-ok);
+  background: var(--fc-bg-surface);
+}
+.fc-sync-live-card.is-live {
+  border-color: var(--fc-ok-line);
+  border-left-color: var(--fc-ok);
+  background: color-mix(in srgb, var(--fc-ok) 6%, var(--fc-bg-surface));
+}
+.fc-sync-live-card.is-paused {
+  border-color: var(--fc-warn-line);
+  border-left-color: var(--fc-warn);
+  background: color-mix(in srgb, var(--fc-warn) 7%, var(--fc-bg-surface));
+}
+.fc-sync-live-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.fc-sync-live-head .fc-deck-badge {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.fc-sync-live-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--fc-text);
+}
+.fc-sync-live-title-wrap strong {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fc-live-state-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--fc-muted);
+}
+.fc-live-state-dot.is-live,
+.fc-live-state-dot.is-editing {
+  background: var(--fc-ok);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--fc-ok) 22%, transparent);
+}
+.fc-live-state-dot.is-editing {
+  animation: fc-pulse 1.3s ease-in-out infinite;
+}
+.fc-live-state-dot.is-paused {
+  background: var(--fc-warn);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--fc-warn) 22%, transparent);
+}
+.fc-sync-live-sub {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--fc-muted);
+}
+.fc-sync-live-drafts {
+  padding: 5px 8px;
+  border-radius: var(--fc-r-sm);
+  border: 1px solid var(--fc-warn-line);
+  background: color-mix(in srgb, var(--fc-warn) 8%, var(--fc-bg-base));
+  color: var(--fc-text);
+  font-size: 11px;
+  line-height: 1.35;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+body .fc-sync-live-btn.fc-sync-live-btn {
+  width: 100%;
+  min-height: 34px;
+  justify-content: center;
+  font-weight: 650;
+}
+
+.fc-online-refresh-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  min-width: 24px;
+  height: 24px;
+  padding: 0;
+}
+.fc-online-weak-net {
+  margin: 0 0 8px;
+  padding: 6px 9px;
+  border-radius: var(--fc-r-sm);
+  border: 1px solid var(--fc-warn-line);
+  background: var(--fc-warn-soft);
+  color: var(--fc-text);
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.fc-live-reenable-modal {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-width: 100%;
+}
+.fc-live-reenable-bulk {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+body .fc-live-bulk-btn.fc-live-bulk-btn {
+  flex: 1 1 140px;
+  min-height: 30px;
+  font-size: 11.5px;
+  justify-content: center;
+}
+.fc-live-reenable-list {
+  display: block;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 46dvh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border-top: 1px solid var(--fc-line);
+  border-bottom: 1px solid var(--fc-line);
+}
+.fc-live-reenable-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 4px;
+  border-bottom: 1px solid var(--fc-line);
+}
+.fc-live-reenable-row:last-child {
+  border-bottom: none;
+}
+.fc-live-reenable-row-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.fc-live-reenable-row-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.fc-live-reenable-row-meta strong {
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--fc-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fc-live-reenable-row-meta small {
+  font-size: 11px;
+  font-family: var(--fc-mono);
+  color: var(--fc-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fc-live-reenable-choices {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 5px;
+}
+body .fc-live-choice-btn.fc-live-choice-btn {
+  min-height: 29px;
+  padding: 4px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  justify-content: center;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+body .fc-live-choice-btn.fc-live-choice-btn.is-active {
+  border-color: var(--fc-accent-line);
+  background: var(--fc-accent-soft);
+  color: var(--fc-text);
+  box-shadow: inset 0 0 0 1px var(--fc-accent);
+}
+body .fc-live-choice-btn.fc-live-choice-btn:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+}
+@media (max-width: 520px) {
+  .fc-live-reenable-choices {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
