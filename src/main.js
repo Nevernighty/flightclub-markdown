@@ -9,7 +9,7 @@ const { MarkdownView, Menu, Modal, Notice, Platform, Plugin, TFile, TFolder, req
 /*__FC_PLUGIN_UPDATE__*/
 /*__FC_MARKDOWN_MEDIA__*/
 /*__FC_MARKDOWN_DIFF__*/
-const PLUGIN_VERSION = "1.17.5";
+const PLUGIN_VERSION = "1.17.6";
 const SHARED_FOLDER = "FlightClub Shared/";
 const SYNC_ARCHIVE_PREFIX = "FlightClub Sync Archive";
 const SYNC_ARCHIVE_PATH_RE = /^(?:(?:інше|other)\/)?(?:00\s+)?FlightClub Sync Archive(?:\/|$)/iu;
@@ -4319,6 +4319,14 @@ module.exports = class FlightClubMarkdown extends Plugin {
 
     this.registerEvent(
       this.app.workspace.on("file-menu", (menu, file) => {
+        if (file instanceof TFile && file.extension === "canvas") {
+          menu.addItem((item) =>
+            item
+              .setTitle("Перелінкувати медіа…")
+              .setIcon("link")
+              .onClick(() => void this.openCanvasRelink(file)),
+          );
+        }
         if (file instanceof TFolder) {
           menu.addSeparator();
           const folderDriveId = this.driveFolders?.get?.(file.path)?.id || null;
@@ -4452,6 +4460,16 @@ module.exports = class FlightClubMarkdown extends Plugin {
       id: "create-from-template",
       name: "Створити файл з шаблона (автопапка)",
       callback: () => this.openCreateFromTemplateModal(),
+    });
+    this.addCommand({
+      id: "relink-canvas-media",
+      name: "Перелінкувати медіа в Canvas",
+      checkCallback: (checking) => {
+        const file = this.app.workspace.getActiveFile?.();
+        if (!(file instanceof TFile) || file.extension !== "canvas") return false;
+        if (!checking) void this.openCanvasRelink(file);
+        return true;
+      },
     });
     this.addCommand({
       id: "open-bases-explorer",
@@ -10756,8 +10774,10 @@ module.exports = class FlightClubMarkdown extends Plugin {
     }
   }
 
-  isSuppressedDriveEvent(filePath) {
-    if (this.publishingDrive) return true;
+  isSuppressedDriveEvent(filePath, kind = "") {
+    // v1.17.6 (#16): a user delete during a push used to be swallowed here, so the file came back on the
+    // next sync. Deletes are suppressed only for paths the plugin itself just wrote or removed.
+    if (this.publishingDrive && kind !== "delete") return true;
     const exp = this.recentSyncWrites?.get(filePath);
     return typeof exp === "number" && exp > Date.now();
   }
@@ -10795,7 +10815,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       if (oldPath) this._noteTasksCache?.delete?.(oldPath);
       this.notifyGraphViewsVaultChanged?.();
     }
-    if (this.isSuppressedDriveEvent(file.path) || (oldPath && this.isSuppressedDriveEvent(oldPath))) return;
+    if (this.isSuppressedDriveEvent(file.path, kind) || (oldPath && this.isSuppressedDriveEvent(oldPath, kind))) return;
     const isFolder = (typeof TFolder === "function" && file instanceof TFolder) || Array.isArray(file.children);
     const isFile = !isFolder && ((typeof TFile === "function" && file instanceof TFile) || !file.children);
     const localRoot = String(this.vaultConfig?.localVaultRoot || "").trim();
@@ -11223,6 +11243,107 @@ module.exports = class FlightClubMarkdown extends Plugin {
     await this.persist().catch(() => {});
     report("Повертаємо структуру папок і видалені файли із Google Drive…");
     await this.startVaultDownload(report, { automatic: false, includePlatform: false, pushLocal: false, structureMode: "revert" });
+  }
+
+  // v1.17.6 · #15 Canvas media relink (DaVinci Resolve style): pick one folder, broken file nodes are matched by
+  // file name; several matches are offered for choice, never guessed.
+  async openCanvasRelink(file) {
+    if (!this.alive || !(file instanceof TFile) || file.extension !== "canvas") return;
+    const vault = this.app.vault;
+    const exists = path => vault.getAbstractFileByPath(path) instanceof TFile;
+    const plan = FC_DRIVE_SYNC.planCanvasMediaRelink;
+    const first = plan(await vault.read(file), { exists, candidates: [] });
+    if (!first.ok) { new Notice("Canvas пошкоджений: не вдалося прочитати вузли."); return; }
+    if (!first.total) { new Notice("У цьому Canvas усі медіа на місці."); return; }
+    const folders = this.vaultFolders();
+    const FuzzyBase = obsidian.FuzzySuggestModal;
+    const chooseFolder = () => new Promise(resolve => {
+      if (typeof FuzzyBase !== "function") { resolve(null); return; }
+      let picked = null;
+      const modal = new (class extends FuzzyBase {
+        getItems() { return folders; }
+        getItemText(item) { return item || "/ (корінь Vault)"; }
+        onChooseItem(item) { picked = item; }
+        onClose() { super.onClose?.(); setTimeout(() => resolve(picked), 0); }
+      })(this.app);
+      modal.setPlaceholder?.(`Папка з медіа для «${file.basename}» · зламаних посилань: ${first.total}`);
+      modal.open();
+    });
+    const folder = await chooseFolder();
+    if (folder === null || folder === undefined) return;
+    const inFolder = path => !folder || path.startsWith(folder + "/");
+    const candidates = vault.getAllLoadedFiles()
+      .filter(f => f instanceof TFile && inFolder(f.path) && !isSyncArchivePath(f.path) && !f.path.split("/").some(part => part.startsWith(".")))
+      .map(f => f.path);
+    const result = plan(await vault.read(file), { exists, candidates });
+    this.openCanvasRelinkReview(file, folder, result);
+  }
+
+  openCanvasRelinkReview(file, folder, result) {
+    const modal = new Modal(this.app);
+    modal.modalEl.addClass("fc-relink-modal");
+    modal.titleEl.setText("Перелінкувати медіа");
+    const body = modal.contentEl.createDiv({ cls: "fc-relink" });
+    body.createEl("p", { cls: "fc-relink-lead", text: `${file.basename} · папка «${folder || "/"}»` });
+    const stats = body.createDiv({ cls: "fc-relink-stats" });
+    for (const [label, value] of [["Знайдено", result.relinked.length], ["Треба обрати", result.ambiguous.length], ["Не знайдено", result.missing.length]]) {
+      const cell = stats.createDiv({ cls: "fc-relink-stat" });
+      cell.createSpan({ cls: "fc-relink-stat-label", text: label });
+      cell.createSpan({ cls: "fc-relink-stat-value", text: String(value) });
+    }
+    const choices = new Map(result.relinked.map(r => [r.nodeId, r.to]));
+    const section = (title, rows, render) => {
+      if (!rows.length) return;
+      body.createEl("h4", { cls: "fc-relink-section", text: title });
+      const list = body.createDiv({ cls: "fc-relink-list" });
+      for (const row of rows) render(list.createDiv({ cls: "fc-relink-row" }), row);
+    };
+    section("Знайдено за назвою", result.relinked, (el, row) => {
+      el.createDiv({ cls: "fc-relink-name", text: row.name });
+      el.createDiv({ cls: "fc-relink-path", text: row.to });
+    });
+    section("Кілька збігів: оберіть файл", result.ambiguous, (el, row) => {
+      el.createDiv({ cls: "fc-relink-name", text: row.name });
+      const select = el.createEl("select", { cls: "dropdown fc-relink-select" });
+      select.createEl("option", { text: "Не змінювати", value: "" });
+      for (const option of row.options) select.createEl("option", { text: option, value: option });
+      select.addEventListener("change", () => {
+        if (select.value) choices.set(row.nodeId, select.value);
+        else choices.delete(row.nodeId);
+        sync();
+      });
+    });
+    section("Не знайдено в папці", result.missing, (el, row) => {
+      el.createDiv({ cls: "fc-relink-name", text: row.name });
+      el.createDiv({ cls: "fc-relink-path is-muted", text: row.from });
+    });
+    const actions = body.createDiv({ cls: "fc-relink-actions" });
+    const cancel = actions.createEl("button", { text: "Скасувати" });
+    const apply = actions.createEl("button", { cls: "mod-cta fc-relink-apply" });
+    const sync = () => {
+      apply.setText(choices.size ? `Перелінкувати ${choices.size}` : "Немає що змінювати");
+      apply.disabled = !choices.size;
+    };
+    sync();
+    cancel.addEventListener("click", () => modal.close());
+    apply.addEventListener("click", async () => {
+      if (!choices.size) return;
+      apply.disabled = true;
+      let changed = 0;
+      try {
+        await this.app.vault.process(file, current => {
+          const next = FC_DRIVE_SYNC.applyCanvasMediaRelink(current, choices);
+          changed = next.changed;
+          return next.text;
+        });
+        new Notice(changed ? `Перелінковано: ${changed}` : "Canvas уже змінено, посилання не оновлено.");
+        modal.close();
+      } catch (error) {
+        apply.disabled = false;
+        new Notice("Не вдалося оновити Canvas: " + (error?.message || "помилка запису"));
+      }
+    });
+    modal.open();
   }
 
   openStructureSyncModal({ force = true } = {}) {
@@ -11941,6 +12062,12 @@ module.exports = class FlightClubMarkdown extends Plugin {
             markInternalPath: path => this.markInternalSyncWrite(path),
             pendingDeletes: this.pendingDriveDeletes || [],
             consumeDelete: fileId => { this.pendingDriveDeletes = (this.pendingDriveDeletes || []).filter(d => d.fileId !== fileId); },
+            recordDelete: d => {
+              if (!d?.fileId || !d?.path) return;
+              if ((this.pendingDriveDeletes || []).some(item => item.fileId === d.fileId)) return;
+              this.pendingDriveDeletes = [...(this.pendingDriveDeletes || []), d];
+              this.scheduleStructurePrompt?.();
+            },
             pendingMoves: this.pendingDriveMoves || [],
             consumeMove: move => {
               this.pendingDriveMoves = (this.pendingDriveMoves || []).filter(m =>
@@ -12425,6 +12552,11 @@ module.exports = class FlightClubMarkdown extends Plugin {
         docs_yaml_pending:"Цю версію з Google Docs уже збережено в архіві конфліктів: її YAML пошкоджено. Виправте Properties у Docs або перенесіть текст з архівної копії. Повторно плагін її не завантажує, доки на Drive не з’явиться нова версія.",
         deleted_on_drive:"Файл видалено з Google Drive; локальну резервну копію збережено в архіві.",
         bulk_trash_confirm:"Видалено понад 10 локальних файлів: масове видалення в Drive зупинено для безпеки. Натисніть «🗑️ Підтвердити видалення в Drive» нижче або «⬇️ Відновити файли з Drive».",
+        pending_delete_confirm:"Файл видалено локально. Він не повернеться: підтвердіть видалення в Drive або відновіть файл.",
+        trash_remote_edited:"Після вашого видалення файл змінив інший учасник. Підтвердіть видалення в Drive або відновіть нову версію.",
+        restored_remote_edit:"Файл було видалено локально, але інший учасник змінив його на Drive: відновлено нову версію.",
+        unlisted_on_drive:"Drive ще не показує цей файл у списку. Локальну копію збережено; повторна перевірка під час наступної синхронізації.",
+        moved_outside_sync_root:"Папку перенесено за межі кореня синхронізації. Drive не змінено, дублікат не завантажено. Структуру в Drive змінює ADMAX.",
         oversized:"Файл перевищує ліміт розміру синхронізації (1 МБ для тексту, 8 МБ для зображень).",
         read_only:"Акаунт має доступ лише для читання.",
         remote_move:"Файл переміщено на Google Drive.",

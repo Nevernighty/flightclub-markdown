@@ -16,6 +16,7 @@
 .fc-structure-modal,
 .fc-mention-panel,
 .fc-update-details,
+.fc-relink-modal,
 .fc-live-reenable-modal {
   --fc-bg-base: var(--background-primary);
   --fc-bg-surface: var(--background-secondary);
@@ -8340,4 +8341,31 @@ body .fc-daily-cal-day.fc-daily-cal-day:focus-visible {
   .fc-settings-people-row {
     grid-template-columns: minmax(0, 1fr);
   }
+}
+
+/* v1.17.6 · Canvas media relink: one hairline list, monochrome, one accent action. */
+.fc-relink-modal .modal-content { padding-top: 4px; }
+.fc-relink { display: flex; flex-direction: column; gap: 12px; font-size: 13px; line-height: 1.5; color: var(--fc-text); }
+.fc-relink-lead { margin: 0; color: var(--fc-muted); }
+.fc-relink-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); border-top: 1px solid var(--fc-line); border-bottom: 1px solid var(--fc-line); }
+.fc-relink-stat { display: flex; flex-direction: column; gap: 2px; padding: 10px 12px; }
+.fc-relink-stat + .fc-relink-stat { border-left: 1px solid var(--fc-line); }
+.fc-relink-stat-label { font-size: 12px; color: var(--fc-muted); }
+.fc-relink-stat-value { font-size: 18px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.fc-relink-section { margin: 4px 0 0; font-size: 13px; font-weight: 600; letter-spacing: -0.01em; }
+.fc-relink-list { display: flex; flex-direction: column; max-height: 260px; overflow-y: auto; }
+.fc-relink-row { display: flex; flex-direction: column; gap: 4px; padding: 8px 0; border-bottom: 1px solid var(--fc-line); min-width: 0; }
+.fc-relink-row:last-child { border-bottom: 0; }
+.fc-relink-name { font-weight: 500; overflow-wrap: anywhere; }
+.fc-relink-path { font-size: 12px; color: var(--fc-muted); overflow-wrap: anywhere; }
+.fc-relink-path.is-muted { color: var(--fc-faint); }
+.fc-relink-select { width: 100%; min-height: 36px; }
+.fc-relink-actions { display: flex; justify-content: flex-end; gap: 8px; padding-top: 12px; border-top: 1px solid var(--fc-line); }
+.fc-relink-actions button { min-height: 36px; padding: 0 16px; border-radius: var(--fc-r-md); }
+.fc-relink-modal .fc-relink-apply { background: var(--fc-accent); color: #fff; box-shadow: none; }
+.fc-relink-modal .fc-relink-apply:hover:not(:disabled) { background: var(--fc-accent-hover); }
+.fc-relink-modal .fc-relink-apply:disabled { opacity: 0.5; cursor: default; }
+@media (max-width: 480px) {
+  .fc-relink-stat { padding: 8px; }
+  .fc-relink-actions button { min-height: 44px; flex: 1; }
 }

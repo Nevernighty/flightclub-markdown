@@ -7,6 +7,8 @@ const {
   retainCanvasMedia,
   summarizeCanvasDiff,
   mergeCanvasBestEffort,
+  planCanvasMediaRelink,
+  applyCanvasMediaRelink,
 } = require("./canvas-sync.cjs");
 
 const { validPath } = require("./sync-plan.cjs");
@@ -1766,6 +1768,10 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     driveFolders = null, rememberFolder = () => {}, forgetFolder = () => {},
     pendingFolderOps = [], consumeFolderOp = () => {}, structureMode = "push",
     markInternalPath = () => {}, lastBindingRevision = null,
+    // v1.17.6: a tracked file that is missing locally and unchanged on Drive is a local delete whose event was
+    // lost (suppressed during a push, or deleted while Obsidian was closed). It is handed back as a pending
+    // delete for the structure prompt instead of being downloaded again.
+    recordDelete = () => {},
   } = {}) {
     const encoder = new TextEncoder();
     const isMdPath = p => /\.(?:md|markdown)$/i.test(String(p || ""));
@@ -2090,9 +2096,8 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
       counts.bindingTransition = true;
       for (const op of pendingFolderList) removeFolderOp(op);
       for (const m of pendingMoveList) removeMoveOp(m);
-      for (const d of (Array.isArray(pendingDeletes) ? [...pendingDeletes] : [])) {
-        if (d?.fileId) consumeDelete(d.fileId);
-      }
+      // v1.17.6: pending deletes survive a binding transition (file IDs are stable); they are held this cycle
+      // and their files are never downloaded again. Dropping them here resurrected deleted files.
       pendingFolderList.length = 0;
       pendingMoveList.length = 0;
     }
@@ -2288,6 +2293,12 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
         const relOld = stripPrefix(op.oldPath);
         const relNew = stripPrefix(op.newPath);
         const targetFolder = vault.getAbstractFileByPath(op.newPath);
+        if (relOld && !relNew && targetFolder instanceof TFolder && !isReservedSystemPath(op.newPath)) {
+          // v1.17.6: a folder dragged out of the sync root is not a Drive move. Drive stays as it is and the
+          // files are not downloaded back into the root (that produced the duplicated folders).
+          counts.deferred++;
+          emit("deferred", null, op.newPath, { reason: "moved_outside_sync_root", fromPath: op.oldPath, folder: true });
+        }
         if (!relNew || !validPath(relNew) || !(targetFolder instanceof TFolder) || isReservedSystemPath(op.newPath) || relOld === relNew) {
           removeFolderOp(op);
           continue;
@@ -2751,11 +2762,64 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
       for (const d of (Array.isArray(pendingDeletes) ? pendingDeletes : [])) {
         if (!d?.fileId) continue;
         // Prune deletes for files that are already gone from Google Drive so bulk-delete warnings never loop.
+        // A partial listing proves nothing, so the intent is kept until a complete one.
         if (!remoteById.has(d.fileId)) {
-          consumeDelete(d.fileId);
+          if (!listing.partial) consumeDelete(d.fileId);
           continue;
         }
         deleteByFileId.set(d.fileId, d);
+      }
+    }
+    // v1.17.6: deletes held through a binding transition, and tracked files whose local copy was moved out of the
+    // sync root (folder dragged to the vault root). Neither may be downloaded back into the root.
+    const heldDeleteIds = new Set();
+    if (bindingTransition) {
+      for (const d of (Array.isArray(pendingDeletes) ? [...pendingDeletes] : [])) {
+        if (!d?.fileId) continue;
+        // Still in the (new) binding: hold it. Gone with the old root: nothing left to delete.
+        if (remoteById.has(d.fileId)) heldDeleteIds.add(d.fileId);
+        else if (!listing.partial) consumeDelete(d.fileId);
+      }
+    }
+    const detachedById = new Map();
+    for (const [trackedPath, row] of entries) {
+      if (row?.userId !== identity.userId || row?.kind === "platform" || !row?.fileId) continue;
+      if (stripPrefix(trackedPath) !== null || isReservedSystemPath(trackedPath)) continue;
+      if (vault.getAbstractFileByPath(trackedPath) instanceof TFile) detachedById.set(row.fileId, trackedPath);
+    }
+    const GONE_CODES = new Set(["TRASHED", "NOT_FOUND", "FILE_NOT_FOUND", "OUTSIDE_VAULT"]);
+    // Honour a delete intent even when Drive bumped the version for metadata only; refuse when someone else
+    // changed the bytes since our baseline (unless the user confirmed a bulk delete).
+    async function trashForDeleteIntent(file, delIntent, known) {
+      const baselineSha = known?.remoteSha256 || delIntent?.remoteSha256 || known?.sha256 || delIntent?.sha256 || "";
+      const sameBytes = remote => allowBulkTrash || (SHA.test(baselineSha) && remote?.sha256 === baselineSha);
+      let version = String(file.revision?.version || "");
+      const versionMatches = version === String(delIntent?.version || "") || (known && version === String(known.version || ""));
+      if (!allowBulkTrash && !versionMatches) {
+        let remote;
+        try { remote = await downloadRemoteBytes(file); }
+        catch (err) { if (GONE_CODES.has(err?.code)) return "trashed"; throw err; }
+        if (!sameBytes(remote)) return "edited";
+        version = String(remote.revision?.version || version);
+      }
+      for (let attempt = 0; ; attempt++) {
+        try {
+          await call(identity, {}, {
+            action: "trash", fileId: file.id, bindingRevision: listing.bindingRevision,
+            requestId: safeRandomUuid(), expectedVersion: version,
+          });
+          return "trashed";
+        } catch (err) {
+          if (GONE_CODES.has(err?.code)) return "trashed";
+          if (err?.code !== "REVISION_CONFLICT" || attempt > 0) throw err;
+          let fresh;
+          try { fresh = await call(identity, { file: file.id, revision: listing.bindingRevision }); }
+          catch (probeErr) { if (GONE_CODES.has(probeErr?.code)) return "trashed"; throw probeErr; }
+          const freshVer = String(fresh?.revision?.version || "");
+          if (!VERSION.test(freshVer)) throw err;
+          if (!sameBytes(fresh)) return "edited";
+          version = freshVer;
+        }
       }
     }
     const deltaFiles = [];
@@ -2827,6 +2891,17 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
             continue;
           }
           if (!existing) {
+            if (heldDeleteIds.has(file.id)) {
+              counts.deferred++;
+              emit("deferred", file, localPath, { reason: "pending_delete_confirm" });
+              continue;
+            }
+            const movedTo = detachedById.get(file.id);
+            if (movedTo && structureMode !== "revert") {
+              counts.deferred++;
+              emit("deferred", file, localPath, { reason: "moved_outside_sync_root", movedTo });
+              continue;
+            }
             if (delIntent) {
               if (structureMode === "defer" || structureMode === "prompt") {
                 counts.deferred++;
@@ -2839,63 +2914,44 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
                   emit("conflict", file, localPath, { reason: "bulk_trash_confirm" });
                   continue;
                 }
-                const expectedVer = allowBulkTrash
-                  ? String(file.revision?.version || delIntent.version || "")
-                  : String(delIntent.version || "");
-                if (allowBulkTrash || String(file.revision?.version) === String(delIntent.version)) {
-                  try {
-                    await call(identity, {}, {
-                      action: "trash", fileId: file.id, bindingRevision: listing.bindingRevision,
-                      requestId: safeRandomUuid(), expectedVersion: expectedVer,
-                    });
-                    forget(localPath);
-                    consumeDelete(file.id);
-                    counts.trashedRemote++;
-                    emit("trashed_remote", file, localPath);
-                    continue;
-                  } catch (err) {
-                    if (err?.code === "TRASHED" || err?.code === "NOT_FOUND") {
-                      forget(localPath);
-                      consumeDelete(file.id);
-                      counts.trashedRemote++;
-                      emit("trashed_remote", file, localPath);
-                      continue;
-                    }
-                    if (err?.code === "REVISION_CONFLICT" && allowBulkTrash) {
-                      try {
-                        const fresh = await call(identity, { file: file.id, revision: listing.bindingRevision });
-                        const freshVer = String(fresh?.revision?.version || "");
-                        if (VERSION.test(freshVer)) {
-                          await call(identity, {}, {
-                            action: "trash", fileId: file.id, bindingRevision: listing.bindingRevision,
-                            requestId: safeRandomUuid(), expectedVersion: freshVer,
-                          });
-                          forget(localPath);
-                          consumeDelete(file.id);
-                          counts.trashedRemote++;
-                          emit("trashed_remote", file, localPath);
-                          continue;
-                        }
-                      } catch (retryErr) {
-                        if (retryErr?.code === "TRASHED" || retryErr?.code === "NOT_FOUND") {
-                          forget(localPath);
-                          consumeDelete(file.id);
-                          counts.trashedRemote++;
-                          emit("trashed_remote", file, localPath);
-                          continue;
-                        }
-                        throw retryErr;
-                      }
-                      counts.conflicts++;
-                      emit("conflict", file, localPath, { reason: "trash_revision_conflict" });
-                      continue;
-                    }
-                    if (err?.code !== "REVISION_CONFLICT") throw err;
-                  }
+                // v1.17.6: an explicit delete is never turned into a download. Either it is trashed (also when Drive
+                // only bumped the version) or, if someone else changed the bytes, it waits for the user.
+                const outcome = await trashForDeleteIntent(file, delIntent, known);
+                if (outcome === "trashed") {
+                  forget(localPath);
+                  consumeDelete(file.id);
+                  counts.trashedRemote++;
+                  emit("trashed_remote", file, localPath);
+                  continue;
                 }
+                counts.conflicts++;
+                emit("conflict", file, localPath, { reason: "trash_remote_edited" });
+                continue;
               }
             }
-            const remote = await downloadRemoteBytes(file);
+            let preDownloaded = null, restoredReason = null;
+            if (!delIntent && known && pushLocal && listing.canEdit && structureMode !== "revert") {
+              // v1.17.6 root cause of #16: tracked + missing locally + no captured intent used to mean "new on Drive".
+              const baselineSha = known.remoteSha256 || known.sha256 || "";
+              let unchanged = String(file.revision?.version) === String(known.version);
+              if (!unchanged) {
+                preDownloaded = await downloadRemoteBytes(file);
+                unchanged = SHA.test(baselineSha) && preDownloaded.sha256 === baselineSha;
+              }
+              if (unchanged) {
+                recordDelete({
+                  fileId: file.id, path: localPath, sourcePath: known.sourcePath || file.path,
+                  bindingRevision: listing.bindingRevision,
+                  version: String(preDownloaded?.revision?.version || file.revision?.version || known.version),
+                  sha256: known.sha256, remoteSha256: baselineSha, deletedAt: Date.now(), recovered: true,
+                });
+                counts.deferred++;
+                emit("deferred", file, localPath, { reason: "pending_delete_confirm", recovered: true });
+                continue;
+              }
+              restoredReason = "restored_remote_edit";
+            }
+            const remote = preDownloaded || await downloadRemoteBytes(file);
             const synced = await writeSyncedFile(localPath, remote.data, isTextKind(file.kind), file.id);
             const healed = await tryAutoHealRemoteMd(remote, file, localPath, synced.writtenSha256, synced.healedText);
             remember(localPath, {
@@ -2906,7 +2962,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
             if (delIntent) consumeDelete(file.id);
             counts.downloaded++; counts.saved++;
             const update = summarizeUpdate(null, synced.healedText ? encoder.encode(synced.healedText) : remote.data, localPath, file.kind);
-            emit("saved", file, localPath, { reason: healed.pushed ? "google_docs_yaml_healed" : "remote_new", actionDetails: update?.changes, actionExcerpts: update?.excerpts });
+            emit("saved", file, localPath, { reason: healed.pushed ? "google_docs_yaml_healed" : (restoredReason || "remote_new"), actionDetails: update?.changes, actionExcerpts: update?.excerpts });
             continue;
           }
 
@@ -3339,17 +3395,39 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     // 4) Drive deletions: when tree listing is complete, archive & remove tracked files deleted in Drive.
     if (!listing.partial) {
       const removedInStep4Dirs = [...revertedFromDirs];
+      // v1.17.6 root cause of the vanishing canvas: the device listing is filtered (download ACL, index lag,
+      // ambiguous names, Drive search lag), so "not listed" is not "deleted". Ask Drive for the file itself and
+      // only archive + remove when it answers trashed / not found. Unconfirmed files stay, with their baseline.
+      let probeBudget = 25;
+      const confirmGoneOnDrive = async fileId => {
+        // After a root binding switch the old root's files are outside the vault by definition (1.7.9 cleanup).
+        if (bindingTransition || !ID.test(String(fileId || ""))) return true;
+        if (probeBudget <= 0) return false;
+        probeBudget--;
+        try {
+          await call(identity, { file: String(fileId), revision: listing.bindingRevision });
+          return false;
+        } catch (err) {
+          if (err?.code === "AUTH_REQUIRED" || err?.code === "ROOT_BINDING_CHANGED") throw err;
+          return GONE_CODES.has(err?.code);
+        }
+      };
       for (const [trackedPath, row] of [...entries]) {
         if (!shouldContinue()) break;
         if (row?.userId !== identity.userId || row?.kind === "platform") continue;
         if (remoteById.has(row.fileId) || allSeenRemoteIds.has(row.fileId)) continue;
         const existing = vault.getAbstractFileByPath(trackedPath);
+        if (existing instanceof TFile && isEditorDirty(existing)) {
+          counts.deferred++;
+          emit("deferred", null, trackedPath, { reason: "open_editor" });
+          continue;
+        }
+        if (!(await confirmGoneOnDrive(row.fileId))) {
+          counts.deferred++;
+          emit("deferred", null, trackedPath, { reason: "unlisted_on_drive", fileId: row.fileId });
+          continue;
+        }
         if (existing instanceof TFile) {
-          if (isEditorDirty(existing)) {
-            counts.deferred++;
-            emit("deferred", null, trackedPath, { reason: "open_editor" });
-            continue;
-          }
           const localBytes = await vault.readBinary(existing);
           const backup = await writeArchiveBackup(row.sourcePath || trackedPath, localBytes, "deleted-on-drive");
           await removeLocal(existing);
@@ -3469,6 +3547,15 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
         }
         if (remoteByLocalKey.has(file.path.normalize("NFC").toLowerCase())) continue;
         if (lookup(file.path)?.fileId && remoteById.has(lookup(file.path).fileId)) continue;
+        // v1.17.6 (#16, root cause C): a file this account already tracks is a known Drive file, never a new one.
+        // When it is missing from the listing (trashed elsewhere, partial listing, ACL lag) it must not be uploaded
+        // again as a fresh copy: that resurrected files other people had just deleted.
+        const trackedRow = lookup(file.path);
+        if (trackedRow?.fileId && trackedRow.userId === identity.userId && trackedRow.kind !== "platform") {
+          counts.deferred++;
+          emit("deferred", null, file.path, { reason: "unlisted_on_drive", fileId: trackedRow.fileId });
+          continue;
+        }
         if (isEditorDirty(file)) {
           counts.deferred++;
           emit("deferred", null, file.path, { reason: "open_editor" });
@@ -4044,5 +4131,7 @@ module.exports = {
   retainCanvasMedia,
   summarizeCanvasDiff,
   mergeCanvasBestEffort,
+  planCanvasMediaRelink,
+  applyCanvasMediaRelink,
   mergeBaseYamlText,
 };

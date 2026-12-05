@@ -301,6 +301,48 @@ function mergeCanvasBestEffort(baseRaw, localRaw, remoteRaw, { prefer = "local" 
   return retainCanvasMedia(serialize({ ...meta, nodes: mergedNodes, edges: mergedEdges }), localRaw, remoteRaw);
 }
 
+// v1.17.6 · #15 Canvas media relink (DaVinci Resolve style): the user picks ONE folder, every broken file node is
+// matched by file name inside it. One match relinks; several are returned for the user to choose; none stays as is.
+const relinkKey = name => String(name || "").normalize("NFC").toLowerCase();
+const baseName = path => String(path || "").split("/").pop() || "";
+
+function planCanvasMediaRelink(raw, { exists = () => false, candidates = [] } = {}) {
+  const canvas = readCanvas(raw);
+  if (!canvas) return { ok: false, reason: "invalid_canvas", relinked: [], ambiguous: [], missing: [], total: 0 };
+  const byName = new Map();
+  for (const path of new Set((Array.isArray(candidates) ? candidates : []).filter(p => typeof p === "string" && p))) {
+    const key = relinkKey(baseName(path));
+    if (!byName.has(key)) byName.set(key, []);
+    byName.get(key).push(path);
+  }
+  const relinked = [], ambiguous = [], missing = [];
+  for (const node of canvas.nodes) {
+    if (node?.type !== "file" || typeof node.file !== "string" || !node.file || exists(node.file)) continue;
+    const name = baseName(node.file);
+    const matches = (byName.get(relinkKey(name)) || []).filter(p => p !== node.file).sort((a, b) => a.localeCompare(b, "uk"));
+    if (matches.length === 1) relinked.push({ nodeId: node.id, from: node.file, to: matches[0], name });
+    else if (matches.length > 1) ambiguous.push({ nodeId: node.id, from: node.file, name, options: matches });
+    else missing.push({ nodeId: node.id, from: node.file, name });
+  }
+  return { ok: true, relinked, ambiguous, missing, total: relinked.length + ambiguous.length + missing.length };
+}
+
+function applyCanvasMediaRelink(raw, choices) {
+  const canvas = readCanvas(raw);
+  if (!canvas) return { text: raw, changed: 0 };
+  const map = choices instanceof Map ? choices : new Map(Object.entries(choices || {}));
+  let changed = 0;
+  const nodes = canvas.nodes.map(node => {
+    const to = node?.type === "file" ? map.get(node.id) : null;
+    if (typeof to !== "string" || !to || to === node.file) return node;
+    changed++;
+    return { ...node, file: to };
+  });
+  if (!changed) return { text: raw, changed: 0 };
+  const indent = /\n\t/.test(String(raw)) ? "\t" : 2;
+  return { text: JSON.stringify({ ...canvas, nodes }, null, indent) + (String(raw).endsWith("\n") ? "\n" : ""), changed };
+}
+
 module.exports = {
   readCanvas,
   canvasTextEquals,
@@ -308,4 +350,6 @@ module.exports = {
   retainCanvasMedia,
   summarizeCanvasDiff,
   mergeCanvasBestEffort,
+  planCanvasMediaRelink,
+  applyCanvasMediaRelink,
 };
