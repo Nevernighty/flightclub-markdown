@@ -8085,10 +8085,13 @@ body .fc-zgraph-gantt-bar.fc-zgraph-gantt-bar.is-selected {
   overflow-wrap: anywhere;
 }
 .fc-task-suggest-hint {
-  font-family: var(--font-monospace);
-  font-variant-numeric: tabular-nums;
   font-size: 12px;
   color: var(--text-muted);
+  text-align: right;
+}
+.fc-task-suggest-hint.is-date {
+  font-family: var(--font-monospace);
+  font-variant-numeric: tabular-nums;
 }
 .suggestion-item.is-selected .fc-task-suggest-label {
   color: var(--text-normal);

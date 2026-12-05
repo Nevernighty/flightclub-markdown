@@ -3937,15 +3937,15 @@ const FlightClubTaskSuggest = FcEditorSuggestBase ? class extends FcEditorSugges
       items.push({ kind: "priority", group: "Пріоритет", label: "Високий", hint: "", value: "high" });
       items.push({ kind: "priority", group: "Пріоритет", label: "Низький", hint: "", value: "low" });
     }
-    if (!needle) return items;
-    return items.filter((it) => `${it.group} ${it.label}`.toLocaleLowerCase("uk").includes(needle));
+    const shown = needle ? items.filter((it) => `${it.group} ${it.label}`.toLocaleLowerCase("uk").includes(needle)) : items;
+    return shown.map((it, i) => ({ ...it, firstInGroup: i === 0 || shown[i - 1].group !== it.group }));
   }
   renderSuggestion(item, el) {
     el.classList?.add?.("fc-task-suggest-item");
     const row = el.createDiv({ cls: "fc-task-suggest-row", attr: { "data-fc-task-suggest": item.kind } });
-    row.createSpan({ text: item.group || "", cls: "fc-task-suggest-group" });
+    row.createSpan({ text: item.firstInGroup === false ? "" : (item.group || ""), cls: "fc-task-suggest-group" });
     row.createSpan({ text: item.label, cls: "fc-task-suggest-label" });
-    if (item.hint) row.createSpan({ text: item.hint, cls: "fc-task-suggest-hint" });
+    if (item.hint) row.createSpan({ text: item.hint, cls: "fc-task-suggest-hint" + (item.kind === "due" ? " is-date" : "") });
   }
   selectSuggestion(item) {
     const ctx = this.context;
@@ -18788,6 +18788,19 @@ module.exports = class FlightClubMarkdown extends Plugin {
         attr: { type: "button", "data-fc-assignee-chip": "" },
       });
       allChip.addEventListener("click", () => { activeAssigneeFilter = ""; renderAssigneesView(); });
+      for (const [k, g] of groups.entries()) {
+        if (!g.tasks.length) continue;
+        const chip = chipsWrap.createEl("button", {
+          cls: "fc-zgraph-zone-pill" + (activeAssigneeFilter === k ? " is-active" : ""),
+          attr: { type: "button", "data-fc-assignee-chip": g.name },
+        });
+        chip.createSpan({ text: g.name });
+        chip.createSpan({ text: String(g.tasks.length), cls: "fc-zgraph-zone-cnt" });
+        chip.addEventListener("click", () => {
+          activeAssigneeFilter = activeAssigneeFilter === k ? "" : k;
+          renderAssigneesView();
+        });
+      }
       if (unassigned.tasks.length) {
         const uChip = chipsWrap.createEl("button", {
           cls: "fc-zgraph-zone-pill" + (activeAssigneeFilter === "__unassigned__" ? " is-active" : ""),
