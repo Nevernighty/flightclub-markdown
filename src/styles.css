@@ -7900,3 +7900,376 @@ body .fc-base-view-btn.fc-base-view-btn:hover {
   }
   .fc-cal-cell { min-height: 70px; padding: 4px; }
 }
+
+/* ==========================================================================
+   v1.17.4 · Discord feedback (Vadym, #project-obsidian 03–04.12)
+   ========================================================================== */
+
+/* New Tab: our actions as Obsidian pill buttons on Signal Red */
+.fc-newtab-actions {
+  flex-direction: row;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+}
+body .fc-newtab-action.fc-newtab-action {
+  min-height: 32px;
+  padding: 5px 14px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: #ED2939;
+  color: #ffffff;
+  font-size: var(--font-ui-small, 13px);
+  font-weight: 600;
+}
+body .fc-newtab-action.fc-newtab-action:hover,
+body .fc-newtab-action.fc-newtab-action:focus-visible {
+  background: #FF3B4B;
+  border-color: transparent;
+  color: #ffffff;
+}
+body .fc-newtab-action.fc-newtab-action:focus-visible {
+  outline: 2px solid rgba(255, 255, 255, 0.6);
+  outline-offset: 2px;
+}
+body .fc-newtab-action.fc-newtab-action .fc-ui-icon {
+  color: #ffffff;
+}
+
+/* Clipped borders under sticky headers: selection rings are drawn inside the element,
+   so a sticky ruler or an overflow container never cuts their top edge. */
+.fc-zgraph-gantt-scroll {
+  scroll-padding-top: 56px;
+}
+body .fc-zgraph-gantt-bar.fc-zgraph-gantt-bar.is-selected {
+  box-shadow: inset 0 0 0 2px #ED2939, 0 2px 10px rgba(237, 41, 57, 0.3);
+}
+.fc-zgraph-gantt-bar.is-dragging {
+  outline: none;
+  box-shadow: inset 0 0 0 1px #ED2939;
+}
+.fc-zgraph-gantt-lane-row.is-drop-target {
+  outline: none;
+  box-shadow: inset 0 0 0 1px #ED2939;
+}
+.fc-zgraph-gantt-row.is-selected {
+  box-shadow: inset 2px 0 0 #ED2939;
+}
+.fc-zgraph-zones,
+.fc-assignee-chips,
+.fc-tasks-head-right {
+  padding-top: 2px;
+  padding-bottom: 2px;
+}
+.fc-zgraph-zone-pill:focus-visible,
+.fc-zgraph-gantt-ctrl-btn:focus-visible {
+  outline: 2px solid rgba(255, 255, 255, 0.55);
+  outline-offset: -2px;
+}
+
+/* «Виконавці»: compact person rows */
+.fc-assignee-sec-head.fc-assignee-person {
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 10px;
+  min-height: 48px;
+  padding: 8px 16px;
+  background: transparent;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+.fc-assignee-section.is-idle .fc-assignee-sec-head.fc-assignee-person {
+  border-bottom: 0;
+}
+.fc-assignee-avatar {
+  position: relative;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  background: #12151C;
+  color: #F4F6F9;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+.fc-assignee-avatar img {
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  object-fit: cover;
+  display: block;
+}
+.fc-assignee-avatar.is-empty {
+  background: transparent;
+  border: 1px dashed rgba(255, 255, 255, 0.22);
+  color: var(--text-muted);
+}
+.fc-assignee-initials {
+  font-size: 12px;
+  font-weight: 650;
+  letter-spacing: 0.02em;
+}
+.fc-assignee-online {
+  position: absolute;
+  right: -1px;
+  bottom: -1px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #34D399;
+  border: 2px solid var(--background-primary);
+}
+.fc-assignee-id {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 1px;
+}
+.fc-assignee-person .fc-assignee-sec-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+.fc-assignee-subtitle {
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+.fc-assignee-count {
+  min-width: 24px;
+  text-align: right;
+  font-family: var(--font-monospace);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.fc-assignee-section:not(.is-idle) .fc-assignee-count {
+  color: var(--text-normal);
+}
+.fc-assignee-section .fc-task-list-row {
+  padding-left: 58px;
+}
+@media (max-width: 520px) {
+  .fc-assignee-sec-head.fc-assignee-person {
+    grid-template-columns: 32px minmax(0, 1fr) auto;
+  }
+  .fc-assignee-person .fc-assignee-add {
+    grid-column: 2 / -1;
+    justify-self: start;
+    min-height: 32px;
+  }
+  .fc-assignee-section .fc-task-list-row {
+    padding-left: 16px;
+  }
+}
+
+/* Inline task menu («- [ ] », «/», «@») */
+.fc-task-suggest-row {
+  display: grid;
+  grid-template-columns: 84px minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 10px;
+  min-height: 28px;
+}
+.fc-task-suggest-group {
+  font-size: 12px;
+  color: var(--text-faint, #6B7280);
+}
+.fc-task-suggest-label {
+  font-size: 13.5px;
+  color: var(--text-normal);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.fc-task-suggest-hint {
+  font-family: var(--font-monospace);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.suggestion-item.is-selected .fc-task-suggest-label {
+  color: var(--text-normal);
+  font-weight: 600;
+}
+.fc-task-meta-inline {
+  display: inline-flex;
+  align-items: center;
+  margin: 0 2px;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-muted);
+  font-size: 0.86em;
+  line-height: 1.6;
+  white-space: nowrap;
+}
+.fc-task-meta-inline.is-due {
+  font-variant-numeric: tabular-nums;
+}
+.fc-task-meta-inline.is-high {
+  background: rgba(237, 41, 57, 0.16);
+  color: #FCA5A5;
+}
+.fc-task-date-picker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+}
+
+/* Daily Note calendar (modal + native side panel) */
+.fc-daily-modal-shell {
+  width: min(380px, 94vw);
+}
+.fc-daily-cal {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.fc-daily-cal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.fc-daily-cal-month {
+  font-size: 15px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  color: #ED2939;
+}
+.fc-daily-cal-nav {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+body .fc-daily-cal-nav-btn.fc-daily-cal-nav-btn {
+  min-width: 32px;
+  height: 28px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-muted);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+body .fc-daily-cal-nav-btn.fc-daily-cal-nav-btn:hover {
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-normal);
+}
+.fc-daily-cal-grid {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 2px;
+}
+.fc-daily-cal-wd {
+  padding: 4px 0;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-faint, #6B7280);
+}
+.fc-daily-cal-wd.is-daily {
+  color: var(--text-normal);
+  font-weight: 600;
+}
+body .fc-daily-cal-day.fc-daily-cal-day {
+  position: relative;
+  height: 40px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-muted);
+  font-family: var(--font-interface);
+  font-variant-numeric: tabular-nums;
+  font-size: 13px;
+  cursor: pointer;
+}
+body .fc-daily-cal-day.fc-daily-cal-day.is-weekend {
+  color: var(--text-faint, #6B7280);
+}
+body .fc-daily-cal-day.fc-daily-cal-day.is-daily {
+  color: var(--text-normal);
+  font-weight: 600;
+}
+body .fc-daily-cal-day.fc-daily-cal-day.is-daily::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  bottom: 5px;
+  width: 4px;
+  height: 4px;
+  margin-left: -2px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.35);
+}
+body .fc-daily-cal-day.fc-daily-cal-day.has-note::after {
+  background: #ED2939;
+}
+body .fc-daily-cal-day.fc-daily-cal-day:hover {
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-normal);
+}
+body .fc-daily-cal-day.fc-daily-cal-day.is-today {
+  background: #ED2939;
+  color: #ffffff;
+}
+body .fc-daily-cal-day.fc-daily-cal-day.is-today::after {
+  background: #ffffff;
+}
+body .fc-daily-cal-day.fc-daily-cal-day:focus-visible {
+  outline: 2px solid rgba(255, 255, 255, 0.6);
+  outline-offset: -2px;
+}
+.fc-daily-cal-legend,
+.fc-daily-cal-folder {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+.fc-daily-cal-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+.fc-daily-cal.is-compact .fc-daily-cal-day.fc-daily-cal-day {
+  height: 34px;
+}
+.fc-daily-side {
+  padding: 12px;
+}
+
+/* ADMAX: people labels */
+.fc-settings-people-list {
+  display: flex;
+  flex-direction: column;
+}
+.fc-settings-people-row {
+  display: grid;
+  grid-template-columns: minmax(120px, 1fr) minmax(0, 1fr) minmax(0, 1.3fr);
+  align-items: center;
+  gap: 8px;
+  padding: 8px 0;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+.fc-settings-people-name {
+  font-size: 13px;
+  color: var(--text-normal);
+  overflow-wrap: anywhere;
+}
+@media (max-width: 600px) {
+  .fc-settings-people-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
