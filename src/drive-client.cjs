@@ -235,6 +235,62 @@ function mergeBaseYamlText(baseRaw, localRaw, remoteRaw, { preferLocal = false }
   return parts.join("\n").replace(/\n*$/, "\n");
 }
 
+/**
+ * Wave 63 P0 («Ком'юніті SOP 1.0»): two-way union merge for a Markdown conflict without a stored base.
+ * Keeps every local line in order and inserts Drive-only lines where they sat between shared lines,
+ * so text typed on this device can never be replaced by an older Drive copy. The local frontmatter wins
+ * (it carries this device's binding props); a checkbox toggled on one side is not duplicated.
+ * Returns null when the notes are too different to merge line by line in reasonable time.
+ */
+function mergeMarkdownUnion(localText, remoteText, { maxCells = 4_000_000 } = {}) {
+  if (typeof localText !== "string" || typeof remoteText !== "string") return null;
+  const split = text => {
+    const m = /^---\n[\s\S]*?\n---(?:\n|$)/.exec(text);
+    return m ? [m[0], text.slice(m[0].length)] : ["", text];
+  };
+  const [localFm, localBody] = split(localText.replace(/\r\n?/g, "\n"));
+  const [remoteFm, remoteBody] = split(remoteText.replace(/\r\n?/g, "\n"));
+  const a = localBody.split("\n"), b = remoteBody.split("\n");
+  let head = 0;
+  while (head < a.length && head < b.length && a[head] === b[head]) head++;
+  let tail = 0;
+  while (tail < a.length - head && tail < b.length - head && a[a.length - 1 - tail] === b[b.length - 1 - tail]) tail++;
+  const am = a.slice(head, a.length - tail), bm = b.slice(head, b.length - tail);
+  const n = am.length, m = bm.length;
+  if ((n + 1) * (m + 1) > maxCells) return null;
+  const key = line => line.replace(/^(\s*(?:[-*+]|\d+[.)]) )\[[^\]]\] /, "$1[ ] ").trimEnd();
+  const ak = am.map(key), bk = bm.map(key);
+  const width = m + 1, lcs = new Uint32Array((n + 1) * width);
+  for (let i = n - 1; i >= 0; i--) {
+    for (let j = m - 1; j >= 0; j--) {
+      lcs[i * width + j] = ak[i] === bk[j] ? lcs[(i + 1) * width + j + 1] + 1
+        : Math.max(lcs[(i + 1) * width + j], lcs[i * width + j + 1]);
+    }
+  }
+  const out = [];
+  let i = 0, j = 0, gapA = [], gapB = [];
+  const flush = () => {
+    const seen = new Set(gapA.map(key));
+    out.push(...gapA);
+    for (const line of gapB) if (!seen.has(key(line)) || (key(line) === "" && line !== "")) out.push(line);
+    gapA = []; gapB = [];
+  };
+  while (i < n || j < m) {
+    if (i < n && j < m && ak[i] === bk[j]) {
+      flush();
+      out.push(am[i]); // local wording/checkbox state wins on shared lines
+      i++; j++;
+    } else if (j >= m || (i < n && lcs[(i + 1) * width + j] >= lcs[i * width + j + 1])) {
+      gapA.push(am[i++]);
+    } else {
+      gapB.push(bm[j++]);
+    }
+  }
+  flush();
+  const body = [...a.slice(0, head), ...out, ...a.slice(a.length - tail)].join("\n");
+  return (localFm || remoteFm) + body;
+}
+
 function statMeta(fileObj) {
   const mtime = fileObj?.stat?.mtime;
   const size = fileObj?.stat?.size;
@@ -3229,6 +3285,31 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
           if (await archiveIfUnrepairableDocsMd(remote, file, localPath, localNormText, known)) {
             continue;
           }
+          // Wave 63 P0: a Markdown note edited here and on Drive is merged, never replaced by the Drive copy.
+          // The merged note stays on disk; the base is set to the downloaded Drive revision without stat
+          // metadata, so the next cycle sees a plain local edit and uploads it through the normal push path.
+          const mergedMd = isMdPath(localPath) && isTextKind(file.kind) && pushLocal && listing.canEdit
+            && localNormText !== null && remoteConflictNorm !== null
+            ? mergeMarkdownUnion(localNormText, remoteConflictNorm)
+            : null;
+          if (typeof mergedMd === "string") {
+            const remoteBackup = await writeArchiveBackup(file.path, remote.data, "conflicts");
+            if (isEditorDirty(existing)) {
+              counts.deferred++;
+              emit("deferred", file, localPath, { reason: "open_editor" });
+              continue;
+            }
+            await writeSyncedFile(localPath, new TextEncoder().encode(mergedMd).buffer, true, file.id, { fallbackText: localNormText });
+            remember(localPath, {
+              userId: identity.userId, fileId: file.id, bindingRevision: listing.bindingRevision,
+              version: remote.revision.version, sha256: remote.sha256, remoteSha256: remote.sha256, kind: file.kind,
+              canEdit: Boolean(listing.canEdit), sourcePath: file.path, propsVersion: 3,
+            });
+            counts.archivedConflicts++;
+            counts.backups.push({ path: localPath, backupPath: remoteBackup, reason: "merged_markdown" });
+            emit("archived_conflict", file, localPath, { backupPath: remoteBackup, reason: "merged_markdown" });
+            continue;
+          }
           const backup = await writeArchiveBackup(file.path, localBytes, "conflicts");
           const synced = await writeSyncedFile(localPath, remote.data, isTextKind(file.kind), file.id, { fallbackText: localNormText });
           const healed = await tryAutoHealRemoteMd(remote, file, localPath, synced.writtenSha256, synced.healedText);
@@ -3950,6 +4031,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
 
 module.exports = {
   createDriveClient,
+  mergeMarkdownUnion,
   extractEmbeddedDriveIdFromText,
   hashBytes,
   md5Hex,

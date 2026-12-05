@@ -9,7 +9,7 @@ const { MarkdownView, Menu, Modal, Notice, Platform, Plugin, TFile, TFolder, req
 /*__FC_PLUGIN_UPDATE__*/
 /*__FC_MARKDOWN_MEDIA__*/
 /*__FC_MARKDOWN_DIFF__*/
-const PLUGIN_VERSION = "1.17.2";
+const PLUGIN_VERSION = "1.17.3";
 const SHARED_FOLDER = "FlightClub Shared/";
 const SYNC_ARCHIVE_PREFIX = "FlightClub Sync Archive";
 const SYNC_ARCHIVE_PATH_RE = /^(?:(?:інше|other)\/)?(?:00\s+)?FlightClub Sync Archive(?:\/|$)/iu;
@@ -9839,7 +9839,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
   vaultFolders() {
     const folders = new Set(["", this.vaultConfig.localVaultRoot]);
     for (const file of this.app.vault.getAllLoadedFiles()) {
-      if (file instanceof TFolder && file.path && file.path !== "/" && !file.path.split("/").some(part => part.startsWith("."))) {
+      // Wave 63: «FlightClub Sync Archive/conflicts|manual-pull/…» are backups, never a destination for new notes.
+      if (file instanceof TFolder && file.path && file.path !== "/" && !file.path.split("/").some(part => part.startsWith(".")) && !isSyncArchivePath(file.path)) {
         folders.add(file.path);
       }
     }
@@ -9898,7 +9899,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
     if (!this.alive || this.directAuth?.busy || this.pairSaving) return;
     const identifier = String(rawIdentifier ?? this.directAuth?.identifier ?? "").trim();
     if (identifier.length < 3) {
-      this.directAuth = { ...(this.directAuth || {}), step: "input", identifier, busy: false, error: "Введіть email, телефон (+380…) або @telegram." };
+      this.directAuth = { ...(this.directAuth || {}), step: "input", identifier, busy: false, error: "Введіть email, телефон з кодом країни (+380…, +48…) або @telegram." };
       this.refreshDockViews();
       return;
     }
@@ -19155,13 +19156,13 @@ module.exports = class FlightClubMarkdown extends Plugin {
     } else {
       box.createEl("p", {
         cls: "fc-direct-auth-sub",
-        text: "Введіть email, телефон (+380…) або @telegram — надішлемо 6-значний код у Telegram, WhatsApp або на пошту.",
+        text: "Введіть email, телефон з кодом країни (+380…, +48…) або @telegram — надішлемо 6-значний код у Telegram, WhatsApp або на пошту.",
       });
       const idInput = box.createEl("input", {
         cls: "fc-direct-auth-input",
         attr: {
           type: "text",
-          placeholder: "Email, +380… або @telegram",
+          placeholder: "Email, +380… / +48… або @telegram",
           "aria-label": "Email, телефон або Telegram",
           "data-fc-direct-identifier": "",
         },
