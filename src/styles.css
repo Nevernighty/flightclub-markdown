@@ -7324,16 +7324,17 @@ body .fc-cal-item.fc-cal-item:hover { background: rgba(255, 255, 255, 0.1); }
 }
 .fc-task-list-row {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   gap: 10px;
-  padding: 10px 16px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+  min-height: 44px;
+  padding: 8px 16px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
 }
-.fc-task-list-row:hover { background: rgba(255, 255, 255, 0.025); }
+.fc-task-list-row:hover { background: rgba(255, 255, 255, 0.03); }
 .fc-task-list-row.is-done { opacity: 0.52; }
 .fc-task-list-row.is-done .fc-task-row-text { text-decoration: line-through; }
 .fc-task-cb {
-  margin-top: 2px;
+  margin: 0;
   flex-shrink: 0;
   cursor: pointer;
 }
@@ -7341,8 +7342,11 @@ body .fc-cal-item.fc-cal-item:hover { background: rgba(255, 255, 255, 0.1); }
   flex: 1 1 auto;
   min-width: 0;
   display: flex;
-  flex-direction: column;
-  gap: 4px;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 14px;
 }
 .fc-task-row-text {
   font-size: 13.5px;
@@ -7356,7 +7360,7 @@ body .fc-task-prio-btn-dot.fc-task-prio-btn-dot {
   width: 18px;
   height: 18px;
   min-height: 18px;
-  margin-top: 2px;
+  margin: 0;
   padding: 0;
   border: 0;
   border-radius: 50%;
@@ -7369,34 +7373,55 @@ body .fc-task-prio-btn-dot.fc-task-prio-btn-dot:hover {
   background: rgba(255, 255, 255, 0.08);
 }
 body .fc-task-row-text-btn.fc-task-row-text-btn {
-  padding: 0;
+  flex: 1 1 220px;
+  min-width: 0;
+  display: inline-flex;
+  align-items: flex-start;
+  justify-content: flex-start;
+  align-self: center;
+  padding: 2px 0;
   min-height: 0;
   height: auto;
   border: 0;
+  border-radius: 0;
   background: transparent;
+  color: var(--text-normal);
+  font-weight: 500;
   text-align: left;
+  white-space: normal;
+  word-break: break-word;
   cursor: pointer;
   box-shadow: none;
 }
 body .fc-task-row-text-btn.fc-task-row-text-btn:hover {
   color: #ffffff;
+  text-decoration: underline;
+  text-decoration-color: rgba(255, 255, 255, 0.28);
+  text-underline-offset: 3px;
 }
 .fc-task-inline-select,
 .fc-task-inline-date {
-  height: 24px;
-  padding: 1px 6px;
-  border-radius: 3px;
-  border: 1px solid rgba(255, 255, 255, 0.1);
+  height: 26px;
+  padding: 2px 8px;
+  border-radius: 2px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
   background: rgba(255, 255, 255, 0.03);
   color: var(--text-muted);
-  font-size: 11.5px;
+  font-size: 12px;
 }
 .fc-task-inline-date {
   font-family: var(--font-monospace);
+  font-variant-numeric: tabular-nums;
 }
 .fc-task-inline-date.is-overdue {
   border-color: rgba(237, 41, 57, 0.45);
   color: #FCA5A5;
+}
+.fc-tasks-empty-box {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
 }
 .fc-tasks-quick-bar {
   display: flex;
@@ -7432,23 +7457,63 @@ body .fc-task-row-text-btn.fc-task-row-text-btn:hover {
   margin-bottom: 4px;
 }
 .fc-task-row-meta {
-  display: flex;
+  display: inline-flex;
   align-items: center;
   flex-wrap: wrap;
+  justify-content: flex-end;
   gap: 6px;
+  flex-shrink: 0;
 }
 body .fc-task-project-link.fc-task-project-link {
-  padding: 1px 6px;
-  border-radius: 3px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 2px;
   border: 1px solid rgba(255, 255, 255, 0.12);
   background: rgba(255, 255, 255, 0.04);
   color: var(--text-normal);
-  font-size: 11.5px;
+  font-size: 12px;
+  box-shadow: none;
   cursor: pointer;
 }
 body .fc-task-project-link.fc-task-project-link:hover {
   border-color: #ED2939;
   color: #ffffff;
+}
+/* Native-search-like task jump highlight fallback for Reading mode */
+@keyframes fcTaskJumpPulse {
+  0% { background-color: rgba(212, 186, 74, 0.42); }
+  70% { background-color: rgba(212, 186, 74, 0.28); }
+  100% { background-color: transparent; }
+}
+.fc-task-jump-highlight {
+  border-radius: 4px;
+  background-color: rgba(212, 186, 74, 0.34);
+  animation: fcTaskJumpPulse 2.8s ease-out forwards;
+}
+@media (max-width: 680px) {
+  .fc-task-list-row {
+    align-items: flex-start;
+  }
+  .fc-task-cb,
+  body .fc-task-prio-btn-dot.fc-task-prio-btn-dot {
+    margin-top: 3px;
+  }
+  .fc-task-row-body {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+  }
+  body .fc-task-row-text-btn.fc-task-row-text-btn {
+    flex: 0 0 auto;
+    width: 100%;
+    align-self: flex-start;
+  }
+  .fc-task-row-meta {
+    justify-content: flex-start;
+  }
 }
 .fc-task-meta-chip {
   font-size: 11.5px;

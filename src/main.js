@@ -9,7 +9,7 @@ const { MarkdownView, Menu, Modal, Notice, Platform, Plugin, TFile, TFolder, req
 /*__FC_PLUGIN_UPDATE__*/
 /*__FC_MARKDOWN_MEDIA__*/
 /*__FC_MARKDOWN_DIFF__*/
-const PLUGIN_VERSION = "1.17.4";
+const PLUGIN_VERSION = "1.17.5";
 const SHARED_FOLDER = "FlightClub Shared/";
 const SYNC_ARCHIVE_PREFIX = "FlightClub Sync Archive";
 const SYNC_ARCHIVE_PATH_RE = /^(?:(?:інше|other)\/)?(?:00\s+)?FlightClub Sync Archive(?:\/|$)/iu;
@@ -874,7 +874,7 @@ const GRAPH_LAYOUT_META = {
   gantt: { id: "gantt", label: "Гант", short: "Гант", desc: "Діаграма Ганта по проєктах, напрямах і датах" },
   calendar: { id: "calendar", label: "Календар", short: "Календар", desc: "Місячний календар проєктів, подій і задач" },
   tasks: { id: "tasks", label: "Мої задачі", short: "Мої задачі", desc: "Усі задачі у Vault, призначені на вас" },
-  assignees: { id: "assignees", label: "Виконавці", short: "Виконавці", desc: "Задачі та проєкти по виконавцях команди Obsidian" },
+  assignees: { id: "assignees", label: "Команда", short: "Команда", desc: "Задачі та проєкти по команді Obsidian" },
   zones: { id: "zones", label: "Зони", short: "Зони", desc: "Структуровані кольорові зони за напрямами" },
   obsidian: { id: "obsidian", label: "Фізика", short: "Фізика", desc: "Вільний силовий граф зв’язків з фізикою Obsidian" },
   roadmap: { id: "roadmap", label: "Роадмап", short: "Роадмап", desc: "Хронологічна лінія за датами з чекпоїнтами років" },
@@ -15068,7 +15068,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       const layoutLbl = formGrid.createEl("label", { cls: "fc-deck-field" });
       layoutLbl.createSpan({ text: "Вигляд за замовчуванням" });
       const layoutSel = layoutLbl.createEl("select", { attr: { "data-fc-graph-cfg-layout": "" } });
-      for (const [k, l] of [["gantt", "Гант"], ["calendar", "Календар"], ["tasks", "Мої задачі"], ["assignees", "Виконавці"], ["zones", "Зони"], ["obsidian", "Фізика"], ["roadmap", "Роадмап"]]) {
+      for (const [k, l] of [["gantt", "Гант"], ["calendar", "Календар"], ["tasks", "Мої задачі"], ["assignees", "Команда"], ["zones", "Зони"], ["obsidian", "Фізика"], ["roadmap", "Роадмап"]]) {
         const opt = layoutSel.createEl("option", { text: l, attr: { value: k } });
         if (k === cur.defaultLayout) opt.selected = true;
       }
@@ -16582,7 +16582,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
     let calendarMode = "month";
     let calShowDone = false;
     let tasksShowDone = false;
-    let tasksScopeMode = "auto";
+    let tasksScopeMode = "mine";
     let tasksPriorityFilter = "all";
     let activeAssigneeFilter = "";
     let tasksShowChecklists = plugin.vaultConfig?.tasksShowChecklists === true;
@@ -16980,7 +16980,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
 
     const assigneesEl = stage.createDiv({
       cls: "fc-zgraph-assignees-view",
-      attr: { "data-fc-assignees-view": "", role: "region", "aria-label": "Виконавці FlightClub" },
+      attr: { "data-fc-assignees-view": "", role: "region", "aria-label": "Команда FlightClub" },
     });
     assigneesEl.hidden = true;
 
@@ -17246,6 +17246,132 @@ module.exports = class FlightClubMarkdown extends Plugin {
       const leaf = this.app?.workspace?.getLeaf?.("tab") || this.app?.workspace?.getLeaf?.(false);
       try {
         if (leaf?.openFile) await leaf.openFile(targetFile, { active: true });
+        onCloseModal?.();
+        return true;
+      } catch {
+        new Notice("Не вдалося відкрити нотатку.");
+        return false;
+      }
+    };
+
+    const resolveTaskHighlightRange = (rawText, task) => {
+      const text = String(rawText || "");
+      const lines = text.split("\n");
+      const needle = String(task?.text || "").trim();
+      const rawLineIdx = Number.isInteger(task?.line) ? task.line : -1;
+      const isTaskLine = (ln) => /^\s*[-*+]\s+\[[ xX]\]\s+/.test(ln || "");
+      let lineIdx = -1;
+      if (rawLineIdx >= 0 && rawLineIdx < lines.length) {
+        const candidate = lines[rawLineIdx] || "";
+        if (!needle || candidate.includes(needle) || isTaskLine(candidate)) {
+          lineIdx = rawLineIdx;
+        }
+      }
+      if (lineIdx < 0 && needle) {
+        lineIdx = lines.findIndex((ln) => isTaskLine(ln) && ln.includes(needle));
+      }
+      if (lineIdx < 0 && needle) {
+        lineIdx = lines.findIndex((ln) => ln.includes(needle));
+      }
+      if (lineIdx < 0) lineIdx = Math.max(0, Math.min(rawLineIdx >= 0 ? rawLineIdx : 0, Math.max(0, lines.length - 1)));
+      const lineStr = lines[lineIdx] || "";
+      let lineStart = 0;
+      for (let i = 0; i < lineIdx; i++) lineStart += lines[i].length + 1;
+      let chFrom = 0;
+      let chTo = lineStr.length;
+      if (needle) {
+        const idx = lineStr.indexOf(needle);
+        if (idx >= 0) {
+          chFrom = idx;
+          chTo = idx + needle.length;
+        } else {
+          const m = lineStr.match(/^(\s*[-*+]\s+\[[ xX]\]\s+)/);
+          chFrom = m ? m[1].length : 0;
+          chTo = lineStr.length;
+        }
+      } else {
+        const m = lineStr.match(/^(\s*[-*+]\s+\[[ xX]\]\s+)/);
+        chFrom = m ? m[1].length : 0;
+        chTo = lineStr.length;
+      }
+      if (chTo <= chFrom) {
+        chFrom = 0;
+        chTo = Math.max(1, lineStr.length);
+      }
+      return {
+        lineIdx,
+        chFrom,
+        chTo,
+        absStart: lineStart + chFrom,
+        absEnd: lineStart + chTo,
+        rawText: text,
+      };
+    };
+
+    const flashTaskInLeaf = (leaf, range) => {
+      if (!leaf || !range) return;
+      const view = leaf.view;
+      const editor = view?.editor;
+      try {
+        if (editor) {
+          const from = { line: range.lineIdx, ch: range.chFrom };
+          const to = { line: range.lineIdx, ch: range.chTo };
+          editor.setCursor?.(from);
+          editor.scrollIntoView?.({ from, to }, true);
+        }
+      } catch {}
+      try {
+        view?.previewMode?.applyScroll?.(range.lineIdx);
+      } catch {}
+      const applyDomFlash = () => {
+        const container = view?.containerEl || view?.contentEl;
+        if (!container?.querySelector) return;
+        const prev = container.querySelectorAll?.(".fc-task-jump-highlight");
+        if (prev) for (const el of prev) el.classList?.remove?.("fc-task-jump-highlight");
+        const targetEl =
+          container.querySelector(`[data-line="${range.lineIdx}"]`) ||
+          container.querySelector(`.markdown-preview-view li.task-list-item[data-line="${range.lineIdx}"]`);
+        if (targetEl?.classList) {
+          targetEl.classList.add("fc-task-jump-highlight");
+          targetEl.scrollIntoView?.({ block: "center", behavior: "smooth" });
+          setTimeout(() => targetEl.classList?.remove?.("fc-task-jump-highlight"), 2800);
+        }
+      };
+      if (typeof setTimeout === "function") setTimeout(applyDomFlash, 80);
+    };
+
+    const openVaultTask = async (task) => {
+      const notePath = task?.filePath || task?.projectPath;
+      if (!notePath) return false;
+      const targetFile = this.app?.vault?.getAbstractFileByPath?.(notePath);
+      if (!targetFile) {
+        new Notice("Нотатку не знайдено у Vault. Оновіть граф.");
+        return false;
+      }
+      let rawText = "";
+      try {
+        rawText = (await this.app?.vault?.cachedRead?.(targetFile)) ?? (await this.app?.vault?.read?.(targetFile)) ?? "";
+      } catch {}
+      const range = resolveTaskHighlightRange(rawText, task);
+      const leaf = this.app?.workspace?.getLeaf?.("tab") || this.app?.workspace?.getLeaf?.(false);
+      try {
+        if (leaf?.openFile) {
+          await leaf.openFile(targetFile, {
+            active: true,
+            eState: {
+              line: range.lineIdx,
+              cursor: {
+                from: { line: range.lineIdx, ch: range.chFrom },
+                to: { line: range.lineIdx, ch: range.chTo },
+              },
+              match: {
+                content: range.rawText,
+                matches: [[range.absStart, range.absEnd]],
+              },
+            },
+          });
+        }
+        flashTaskInLeaf(leaf, range);
         onCloseModal?.();
         return true;
       } catch {
@@ -18015,8 +18141,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
               }
             });
             tCell.createSpan({ cls: `fc-task-prio-dot is-${task.priority || "medium"}`, attr: { title: `Пріоритет: ${task.priority}` } });
-            const tTxt = tCell.createSpan({ text: task.text, cls: "fc-gantt-task-text", attr: { title: task.text } });
-            tTxt.addEventListener("click", () => void openVaultPath(note.path));
+            const tTxt = tCell.createSpan({ text: task.text, cls: "fc-gantt-task-text", attr: { title: `Відкрити задачу: ${task.text}` } });
+            tTxt.addEventListener("click", () => void openVaultTask(task));
             if (task.assignee) tCell.createSpan({ text: task.assignee, cls: "fc-gantt-task-assignee" });
             if (task.dueDate) tCell.createSpan({ text: `${task.dueDate.slice(8, 10)}.${task.dueDate.slice(5, 7)}`, cls: "fc-gantt-task-due" });
 
@@ -18032,7 +18158,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
                 },
               });
               if (dot.style) dot.style.left = `${xPct(task.dueMs).toFixed(3)}%`;
-              dot.addEventListener("click", () => void openVaultPath(note.path));
+              dot.addEventListener("click", () => void openVaultTask(task));
             }
           }
           const addSubRow = grid.createDiv({ cls: "fc-zgraph-gantt-task-add-row" });
@@ -18422,9 +18548,9 @@ module.exports = class FlightClubMarkdown extends Plugin {
             const openBtn = taskRowLine.createEl("button", {
               text: it.title,
               cls: "fc-cal-task-open",
-              attr: { type: "button" },
+              attr: { type: "button", title: `Перейти до задачі в нотатці: ${it.path}` },
             });
-            openBtn.addEventListener("click", () => void openVaultPath(it.path));
+            openBtn.addEventListener("click", () => void openVaultTask(it.task));
             if (it.task.assignee || it.note?.title) {
               taskPill.createSpan({
                 text: [it.task.assignee, it.note?.title].filter(Boolean).join(" · "),
@@ -18499,9 +18625,9 @@ module.exports = class FlightClubMarkdown extends Plugin {
       const titleBtn = body.createEl("button", {
         text: task.text,
         cls: "fc-task-row-text fc-task-row-text-btn",
-        attr: { type: "button", title: `Відкрити нотатку: ${task.projectPath}` },
+        attr: { type: "button", "data-fc-task-open-line": String(task.line ?? 0), title: `Перейти до задачі в нотатці: ${task.filePath || task.projectPath}` },
       });
-      titleBtn.addEventListener("click", () => void openVaultPath(task.projectPath));
+      titleBtn.addEventListener("click", () => void openVaultTask(task));
 
       const meta = body.createDiv({ cls: "fc-task-row-meta" });
       const projBtn = meta.createEl("button", {
@@ -18561,10 +18687,33 @@ module.exports = class FlightClubMarkdown extends Plugin {
     const renderMyTasksView = () => {
       if (!model || physicsLayout !== "tasks") return;
       tasksEl.empty?.();
+      const normPerson = (v) => String(v || "").normalize("NFKC").replace(/\s+/g, " ").trim().toLocaleLowerCase("uk");
       const myName = String(plugin.vaultConfig?.pairedUser || "").trim();
       const myId = String(plugin.vaultConfig?.pairedUserId || "").trim().toLowerCase();
-      const myNameLower = myName.toLowerCase();
-      const myFirst = myNameLower.split(/\s+/)[0] || "";
+      const obsidianUsers = getObsidianAssigneeOptions();
+      const myUserEntry = obsidianUsers.find((u) =>
+        (myId && u.id && String(u.id).toLowerCase() === myId) ||
+        (myName && (normPerson(u.name) === normPerson(myName) || normPerson(u.displayLabel) === normPerson(myName))),
+      );
+      const myDisplayName = myUserEntry?.displayLabel || myName || myUserEntry?.name || "";
+      const myExactAliases = new Set(
+        [myName, myUserEntry?.name, myUserEntry?.displayLabel].map(normPerson).filter(Boolean),
+      );
+      const myFirstTokens = new Set(
+        [...myExactAliases].map((a) => a.split(" ")[0]).filter((tok) => tok && tok.length >= 3),
+      );
+      const otherExactAliases = new Set();
+      const otherFirstTokens = new Set();
+      for (const u of obsidianUsers) {
+        if (myUserEntry && u === myUserEntry) continue;
+        if (myId && u.id && String(u.id).toLowerCase() === myId) continue;
+        for (const alias of [u.name, u.displayLabel].map(normPerson).filter(Boolean)) {
+          if (myExactAliases.has(alias)) continue;
+          otherExactAliases.add(alias);
+          const first = alias.split(" ")[0];
+          if (first && first.length >= 3) otherFirstTokens.add(first);
+        }
+      }
       const needle = query.trim().toLocaleLowerCase("uk");
 
       const scopedTasksRaw = getAllVaultTasks().filter((t) => {
@@ -18578,19 +18727,23 @@ module.exports = class FlightClubMarkdown extends Plugin {
       const hiddenChecklistCount = scopedTasksRaw.length - allTasksRaw.length;
 
       const isMine = (t) => {
-        if (myId && t.assigneeUserId && t.assigneeUserId === myId) return true;
-        if (!myNameLower) return false;
-        const a = String(t.assignee || "").toLowerCase();
+        const taskUid = String(t.assigneeUserId || "").trim().toLowerCase();
+        if (myId && taskUid) return taskUid === myId;
+        const a = normPerson(t.assignee);
         if (!a) return false;
-        return a === myNameLower || a.includes(myNameLower) || (myFirst.length >= 3 && a.includes(myFirst));
+        if (myExactAliases.has(a)) return true;
+        if (otherExactAliases.has(a)) return false;
+        const parts = a.split(" ");
+        if (parts.length === 1 && myFirstTokens.has(parts[0]) && !otherFirstTokens.has(parts[0])) {
+          return true;
+        }
+        return false;
       };
 
       const mineTasks = allTasksRaw.filter(isMine);
-      const unassignedTasks = allTasksRaw.filter((t) => !String(t.assignee || "").trim());
-      // Auto-select scope: if user has assigned tasks, show mine; otherwise show all Markdown [ ] tasks so it never looks empty!
-      const effectiveScope = tasksScopeMode === "auto"
-        ? (mineTasks.length > 0 ? "mine" : "all")
-        : tasksScopeMode;
+      const unassignedTasks = allTasksRaw.filter((t) => !String(t.assignee || "").trim() && !String(t.assigneeUserId || "").trim());
+      // v1.17.5: «Мої задачі» always stays on «mine» by default — never silently dumps another teammate's tasks.
+      const effectiveScope = tasksScopeMode === "all" || tasksScopeMode === "unassigned" ? tasksScopeMode : "mine";
 
       const filtered = (effectiveScope === "mine"
         ? mineTasks
@@ -18603,7 +18756,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       const leftInfo = head.createDiv({ cls: "fc-tasks-head-left" });
       leftInfo.createSpan({
         text: effectiveScope === "mine"
-          ? (myName ? `Мої задачі · ${myName}` : "Мої задачі")
+          ? (myDisplayName ? `Мої задачі · ${myDisplayName}` : "Мої задачі")
           : effectiveScope === "unassigned"
             ? "Задачі без виконавця"
             : "Усі задачі [ ] у Markdown",
@@ -18614,8 +18767,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
       const rightCtrl = head.createDiv({ cls: "fc-tasks-head-right" });
       const scopeGrp = rightCtrl.createDiv({ cls: "fc-zgraph-gantt-zoom-group", attr: { role: "group", "aria-label": "Обсяг задач" } });
       for (const [sk, sl] of [
-        ["all", `Усі [ ] (${allTasksRaw.length})`],
         ["mine", `Мої (${mineTasks.length})`],
+        ["all", `Усі (${allTasksRaw.length})`],
         ["unassigned", `Без виконавця (${unassignedTasks.length})`],
       ]) {
         const sb = scopeGrp.createEl("button", {
@@ -18706,12 +18859,22 @@ module.exports = class FlightClubMarkdown extends Plugin {
 
       const listWrap = tasksEl.createDiv({ cls: "fc-tasks-list" });
       if (!filtered.length) {
-        listWrap.createDiv({
+        const emptyBox = listWrap.createDiv({ cls: "fc-zgraph-gantt-empty fc-tasks-empty-box" });
+        emptyBox.createSpan({
           text: effectiveScope === "all"
-            ? "У нотатках Markdown поки немає чекбоксів - [ ] за цим фільтром. Додайте задачу вище."
-            : "У цій вкладці поки немає задач. Перемкніть на «Усі [ ]» або додайте нову задачу вище.",
-          cls: "fc-zgraph-gantt-empty",
+            ? "У нотатках Markdown поки немає задач за цим фільтром. Додайте задачу вище."
+            : effectiveScope === "mine"
+              ? "На тебе поки не призначено активних задач."
+              : "Немає задач без виконавця за цим фільтром.",
         });
+        if (effectiveScope !== "all" && allTasksRaw.length > 0) {
+          const showAllBtn = emptyBox.createEl("button", {
+            text: `Показати всі задачі (${allTasksRaw.length})`,
+            cls: "fc-zgraph-gantt-ctrl-btn",
+            attr: { type: "button", "data-fc-tasks-switch-all": "" },
+          });
+          showAllBtn.addEventListener("click", () => { tasksScopeMode = "all"; renderMyTasksView(); });
+        }
         return;
       }
       for (const t of filtered) renderTaskItemRow(listWrap, t);
@@ -18781,7 +18944,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       }
 
       const head = assigneesEl.createDiv({ cls: "fc-tasks-head" });
-      const chipsWrap = head.createDiv({ cls: "fc-assignee-chips", attr: { role: "group", "aria-label": "Фільтр виконавців" } });
+      const chipsWrap = head.createDiv({ cls: "fc-assignee-chips", attr: { role: "group", "aria-label": "Фільтр команди" } });
       const allChip = chipsWrap.createEl("button", {
         text: `Усі (${groups.size})`,
         cls: "fc-zgraph-zone-pill" + (!activeAssigneeFilter ? " is-active" : ""),
