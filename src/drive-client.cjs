@@ -314,6 +314,8 @@ const reasons = {
   AUTH_REQUIRED: "Підтвердьте підключення акаунта FlightClub.",
   ROOT_BINDING_REQUIRED: "На сайті ще не вибрано папку FlightClub Vault.",
   ROOT_BINDING_CHANGED: "Папку Vault змінено. Спочатку оновіть копію з Drive.",
+  INVALID_ROOT: "Папку Vault переміщено на Google Drive. Спробуйте оновити синхронізацію ще раз або звірте прив’язку на сайті.",
+  VAULT_FOLDER_INVALID: "Папку Vault не знайдено в дозволеному Shared Drive. Перевірте прив’язку на сайті.",
   INDEX_OR_ACCESS: "Drive повернув файли, але індекс або правила доступу приховали їх. Адміністратор має оновити індекс Drive.",
   REVISION_CONFLICT: "Файл у Drive змінився. Звірте версії перед публікацією.",
   FILE_ALREADY_EXISTS: "Файл з такою назвою вже існує у Google Drive.",
@@ -1916,7 +1918,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     const counts = {
       saved: 0, downloaded: 0, uploaded: 0, created: 0, movedLocal: 0, movedRemote: 0,
       foldersMovedRemote: 0, foldersCreatedRemote: 0, foldersTrashedRemote: 0,
-      prunedEmptyFolders: 0, trashedRemote: 0, archivedConflicts: 0, archivedRemoteDelete: 0,
+      prunedEmptyFolders: 0, trashedRemote: 0, archivedConflicts: 0, archivedRemoteDelete: 0, migratedArchive: 0,
       duplicateLocalCopies: 0,
       unchanged: 0, fastSkipped: 0, dirty: 0, deferred: 0, conflicts: 0, skipped: 0,
       available: remoteFiles.length, partial: Boolean(listing.partial),
@@ -2643,6 +2645,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     }
 
     // 2) Process Drive-side moves/renames (and clean zero-duplicate structureMode === "revert") before per-file download/upload.
+    const moveJobs = [];
     for (const file of files) {
       if (!shouldContinue() || handledMoveIds.has(file.id) || deferredStructureIds.has(file.id)) continue;
       const desiredPath = joinPrefix(file.path);
@@ -2677,82 +2680,99 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
         emit("deferred", file, oldPath, { reason: "open_editor" });
         continue;
       }
-      try {
-        const localBytes = await vault.readBinary(oldFile);
-        const localHash = await hashBytes(localBytes);
-        const localMd5 = md5Hex(localBytes);
-        const displaced = vault.getAbstractFileByPath(desiredPath);
-        if (displaced instanceof TFile) {
-          const dispBytes = await vault.readBinary(displaced);
-          const dispHash = await hashBytes(dispBytes);
-          if (dispHash !== localHash) {
-            const backup = await writeArchiveBackup(file.path, dispBytes, "conflicts");
-            counts.backups.push({ path: desiredPath, backupPath: backup, reason: "remote_move_displaced" });
+      moveJobs.push({ file, desiredPath, oldPath, oldBase, oldFile });
+    }
+    if (moveJobs.length > 0) {
+      let moveDone = 0;
+      report(0, moveJobs.length, "restructure", moveJobs[0]?.desiredPath || null);
+      for (const job of moveJobs) {
+        if (!shouldContinue()) break;
+        const { file, desiredPath, oldPath, oldBase, oldFile } = job;
+        if (moveDone > 0 && moveDone % 6 === 0 && typeof setTimeout === "function") {
+          await new Promise(resolve => setTimeout(resolve, 0));
+          if (!shouldContinue()) break;
+        }
+        report(moveDone, moveJobs.length, "restructure", desiredPath);
+        try {
+          const localBytes = await vault.readBinary(oldFile);
+          const localHash = await hashBytes(localBytes);
+          const displaced = vault.getAbstractFileByPath(desiredPath);
+          if (displaced instanceof TFile) {
+            const dispBytes = await vault.readBinary(displaced);
+            const dispHash = await hashBytes(dispBytes);
+            if (dispHash !== localHash) {
+              const backup = await writeArchiveBackup(file.path, dispBytes, "conflicts");
+              counts.backups.push({ path: desiredPath, backupPath: backup, reason: "remote_move_displaced" });
+            }
+            await removeLocal(displaced);
           }
-          await removeLocal(displaced);
-        }
-        const parentOfOld = oldPath.includes("/") ? oldPath.slice(0, oldPath.lastIndexOf("/")) : "";
-        let unmodified = Boolean(
-          (oldBase?.sha256 && localHash === oldBase.sha256) ||
-          (oldBase?.remoteSha256 && localHash === oldBase.remoteSha256) ||
-          (file.revision?.md5Checksum && localMd5 === String(file.revision.md5Checksum).toLowerCase()),
-        );
-        let downloadedRemote = null;
-        if (!unmodified && structureMode === "revert" && !oldBase) {
-          downloadedRemote = await downloadRemoteBytes(file);
-          if (localHash === downloadedRemote.sha256) {
-            unmodified = true;
-          } else if (isTextKind(file.kind) && isMdPath(desiredPath)) {
-            try {
-              const localNorm = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(localBytes).replace(/\r\n?/g, "\n");
-              const remoteNorm = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(downloadedRemote.data).replace(/\r\n?/g, "\n");
-              const injectedNorm = applyMdProps(desiredPath, remoteNorm, file.id, { fallbackText: localNorm }).text.replace(/\r\n?/g, "\n");
-              if (localNorm === remoteNorm || localNorm === injectedNorm) unmodified = true;
-            } catch {}
+          const parentOfOld = oldPath.includes("/") ? oldPath.slice(0, oldPath.lastIndexOf("/")) : "";
+          let unmodified = Boolean(
+            (oldBase?.sha256 && localHash === oldBase.sha256) ||
+            (oldBase?.remoteSha256 && localHash === oldBase.remoteSha256),
+          );
+          if (!unmodified && file.revision?.md5Checksum) {
+            unmodified = md5Hex(localBytes) === String(file.revision.md5Checksum).toLowerCase();
           }
+          let downloadedRemote = null;
+          if (!unmodified && structureMode === "revert" && !oldBase) {
+            downloadedRemote = await downloadRemoteBytes(file);
+            if (localHash === downloadedRemote.sha256) {
+              unmodified = true;
+            } else if (isTextKind(file.kind) && isMdPath(desiredPath)) {
+              try {
+                const localNorm = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(localBytes).replace(/\r\n?/g, "\n");
+                const remoteNorm = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(downloadedRemote.data).replace(/\r\n?/g, "\n");
+                const injectedNorm = applyMdProps(desiredPath, remoteNorm, file.id, { fallbackText: localNorm }).text.replace(/\r\n?/g, "\n");
+                if (localNorm === remoteNorm || localNorm === injectedNorm) unmodified = true;
+              } catch {}
+            }
+          }
+          if (unmodified) {
+            await renameLocal(oldFile, desiredPath);
+            forget(oldPath);
+            const nextFileObj = vault.getAbstractFileByPath(desiredPath) || oldFile;
+            remember(desiredPath, {
+              ...(oldBase || {}),
+              userId: identity.userId,
+              fileId: file.id,
+              bindingRevision: listing.bindingRevision,
+              version: String(downloadedRemote?.revision?.version || oldBase?.version || file.revision?.version || "1"),
+              sha256: localHash,
+              remoteSha256: downloadedRemote?.sha256 || oldBase?.remoteSha256 || localHash,
+              kind: file.kind,
+              canEdit: Boolean(listing.canEdit),
+              sourcePath: file.path,
+              propsVersion: 3,
+              ...statMeta(nextFileObj),
+            });
+            if (parentOfOld) revertedFromDirs.push(parentOfOld);
+            counts.movedLocal++;
+            emit("moved_local", file, desiredPath, { fromPath: oldPath });
+          } else {
+            // Drive moved file (or revert) while local edited: Drive wins, local draft archived safely, oldPath removed (zero duplicates).
+            const backup = await writeArchiveBackup(oldPath, localBytes, "conflicts");
+            const remote = downloadedRemote || await downloadRemoteBytes(file);
+            const synced = await writeSyncedFile(desiredPath, remote.data, isTextKind(file.kind), file.id);
+            await removeLocal(oldFile);
+            forget(oldPath);
+            remember(desiredPath, {
+              userId: identity.userId, fileId: file.id, bindingRevision: listing.bindingRevision,
+              version: remote.revision.version, sha256: synced.writtenSha256, remoteSha256: remote.sha256, kind: file.kind,
+              canEdit: Boolean(listing.canEdit), sourcePath: file.path, propsVersion: 3, ...statMeta(synced.fileObj),
+            });
+            if (parentOfOld) revertedFromDirs.push(parentOfOld);
+            counts.archivedConflicts++;
+            counts.backups.push({ path: desiredPath, backupPath: backup, reason: "remote_move" });
+            emit("archived_conflict", file, desiredPath, { backupPath: backup, reason: "remote_move" });
+          }
+        } catch (error) {
+          if (error?.code === "AUTH_REQUIRED" || error?.code === "ROOT_BINDING_CHANGED") throw error;
+          counts.skipped++;
+          emit("skipped", file, desiredPath, { reason: error?.code || "move_failed" });
+        } finally {
+          report(++moveDone, moveJobs.length, "restructure", desiredPath);
         }
-        if (unmodified) {
-          await renameLocal(oldFile, desiredPath);
-          forget(oldPath);
-          const nextFileObj = vault.getAbstractFileByPath(desiredPath) || oldFile;
-          remember(desiredPath, {
-            ...(oldBase || {}),
-            userId: identity.userId,
-            fileId: file.id,
-            bindingRevision: listing.bindingRevision,
-            version: String(downloadedRemote?.revision?.version || oldBase?.version || file.revision?.version || "1"),
-            sha256: localHash,
-            remoteSha256: downloadedRemote?.sha256 || oldBase?.remoteSha256 || localHash,
-            kind: file.kind,
-            canEdit: Boolean(listing.canEdit),
-            sourcePath: file.path,
-            propsVersion: 3,
-            ...statMeta(nextFileObj),
-          });
-          if (parentOfOld) revertedFromDirs.push(parentOfOld);
-          counts.movedLocal++;
-          emit("moved_local", file, desiredPath, { fromPath: oldPath });
-        } else {
-          // Drive moved file (or revert) while local edited: Drive wins, local draft archived safely, oldPath removed (zero duplicates).
-          const backup = await writeArchiveBackup(oldPath, localBytes, "conflicts");
-          const remote = downloadedRemote || await downloadRemoteBytes(file);
-          const synced = await writeSyncedFile(desiredPath, remote.data, isTextKind(file.kind), file.id);
-          await removeLocal(oldFile);
-          forget(oldPath);
-          remember(desiredPath, {
-            userId: identity.userId, fileId: file.id, bindingRevision: listing.bindingRevision,
-            version: remote.revision.version, sha256: synced.writtenSha256, remoteSha256: remote.sha256, kind: file.kind,
-            canEdit: Boolean(listing.canEdit), sourcePath: file.path, propsVersion: 3, ...statMeta(synced.fileObj),
-          });
-          if (parentOfOld) revertedFromDirs.push(parentOfOld);
-          counts.archivedConflicts++;
-          counts.backups.push({ path: desiredPath, backupPath: backup, reason: "remote_move" });
-          emit("archived_conflict", file, desiredPath, { backupPath: backup, reason: "remote_move" });
-        }
-      } catch (error) {
-        if (error?.code === "AUTH_REQUIRED" || error?.code === "ROOT_BINDING_CHANGED") throw error;
-        counts.skipped++;
-        emit("skipped", file, desiredPath, { reason: error?.code || "move_failed" });
       }
     }
 
@@ -2962,7 +2982,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
             if (delIntent) consumeDelete(file.id);
             counts.downloaded++; counts.saved++;
             const update = summarizeUpdate(null, synced.healedText ? encoder.encode(synced.healedText) : remote.data, localPath, file.kind);
-            emit("saved", file, localPath, { reason: healed.pushed ? "google_docs_yaml_healed" : (restoredReason || "remote_new"), actionDetails: update?.changes, actionExcerpts: update?.excerpts });
+            emit("saved", file, localPath, { reason: healed.pushed ? "google_docs_yaml_healed" : (restoredReason || "remote_new"), ...(bindingTransition ? { bindingTransition: true } : {}), actionDetails: update?.changes, actionExcerpts: update?.excerpts });
             continue;
           }
 
@@ -3015,7 +3035,8 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
               emit("unchanged", file, localPath, { reason: "adopted" });
               continue;
             }
-            // Check if local already has injected YAML and matches Drive bytes when injected (LF-normalized)
+            // Check if local already has injected YAML and matches Drive bytes when injected (LF-normalized),
+            // including checkpoint copies where only system drive_url/site_url changed to the new fileId.
             if (isMdPath(localPath) && remoteNormText !== null) {
               const remoteInjected = applyMdProps(localPath, remoteNormText, file.id, { fallbackText: localNormText });
               const remoteInjectedNorm = remoteInjected.text.replace(/\r\n?/g, "\n");
@@ -3029,6 +3050,25 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
                 counts.unchanged++;
                 emit("unchanged", file, localPath, { reason: "adopted_with_props" });
                 continue;
+              }
+              if (localNormText !== null) {
+                const localReboundNorm = applyMdProps(localPath, localNormText, file.id).text.replace(/\r\n?/g, "\n");
+                if (localReboundNorm === remoteInjectedNorm) {
+                  const reboundBytes = encoder.encode(remoteInjectedNorm);
+                  const reboundFile = await writeLocalBytes(
+                    localPath,
+                    reboundBytes.buffer.slice(reboundBytes.byteOffset, reboundBytes.byteOffset + reboundBytes.byteLength),
+                    true,
+                  );
+                  remember(localPath, {
+                    userId: identity.userId, fileId: file.id, bindingRevision: listing.bindingRevision,
+                    version: remote.revision.version, sha256: remoteInjectedSha, remoteSha256: remote.sha256, kind: file.kind,
+                    canEdit: Boolean(listing.canEdit), sourcePath: file.path, propsVersion: 3, ...statMeta(reboundFile),
+                  });
+                  counts.unchanged++;
+                  emit("unchanged", file, localPath, { reason: "adopted_rebound_props" });
+                  continue;
+                }
               }
             }
             if (isEditorDirty(existing)) {
@@ -3429,11 +3469,12 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
         }
         if (existing instanceof TFile) {
           const localBytes = await vault.readBinary(existing);
-          const backup = await writeArchiveBackup(row.sourcePath || trackedPath, localBytes, "deleted-on-drive");
+          const backup = await writeArchiveBackup(row.sourcePath || trackedPath, localBytes, bindingTransition ? "migrated-root" : "deleted-on-drive");
           await removeLocal(existing);
           counts.archivedRemoteDelete++;
-          counts.backups.push({ path: trackedPath, backupPath: backup, reason: "deleted_on_drive" });
-          emit("archived_delete", null, trackedPath, { backupPath: backup });
+          if (bindingTransition) counts.migratedArchive++;
+          counts.backups.push({ path: trackedPath, backupPath: backup, reason: bindingTransition ? "root_migrated" : "deleted_on_drive" });
+          emit("archived_delete", null, trackedPath, { backupPath: backup, ...(bindingTransition ? { bindingTransition: true } : {}) });
         }
         const parentDir = trackedPath.includes("/") ? trackedPath.slice(0, trackedPath.lastIndexOf("/")) : "";
         if (parentDir) removedInStep4Dirs.push(parentDir);

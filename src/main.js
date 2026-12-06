@@ -9,7 +9,7 @@ const { MarkdownView, Menu, Modal, Notice, Platform, Plugin, TFile, TFolder, req
 /*__FC_PLUGIN_UPDATE__*/
 /*__FC_MARKDOWN_MEDIA__*/
 /*__FC_MARKDOWN_DIFF__*/
-const PLUGIN_VERSION = "1.17.8";
+const PLUGIN_VERSION = "1.17.9";
 const FC_PRESENCE_BUCKET_LABEL = {
   online: "онлайн",
   day: "на днях",
@@ -5589,7 +5589,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
     const isOwnBadgeNode = (node) =>
       Boolean(node?.hasAttribute && (node.hasAttribute("data-fc-tree-badge") || node.hasAttribute("data-fc-tree-status") || node.hasAttribute("data-fc-tree-sync")));
     this.fileExplorerObserver = new MutationObserver((mutations) => {
-      if (!this.alive || scheduled) return;
+      if (!this.alive || scheduled || this.driveDownloading) return;
       const hasAnyBadges = Boolean(this.unreviewedUpdates?.size || this.driveFiles?.size);
       if (!hasAnyBadges) return;
       const relevant = mutations.some((m) => {
@@ -12341,19 +12341,50 @@ module.exports = class FlightClubMarkdown extends Plugin {
     return count;
   }
 
-  updateImportProgress(stage, current, total) {
-    this.importProgress = {stage,current,total};
+  updateImportProgress(stage, current, total, phase = "drive") {
+    this.importProgress = { stage, current, total, phase };
+    const ratio = total > 0 ? Math.max(0, Math.min(1, current / total)) : -1;
     const roots = this.app.workspace.getLeavesOfType(DOCK_VIEW_TYPE).map(leaf => leaf.view?.contentEl).filter(Boolean);
     if (this.mobileImportRoot) roots.push(this.mobileImportRoot);
     for (const root of roots) {
       const progress = root.querySelector("[data-fc-import-progress]");
-      if (!progress) continue;
-      progress.hidden = !this.driveDownloading;
-      progress.setAttribute("aria-label", stage);
-      if (total > 0) {
-        progress.max = total;
-        progress.value = current;
-      } else progress.removeAttribute("value");
+      if (progress) {
+        progress.hidden = !this.driveDownloading;
+        progress.setAttribute("aria-label", stage);
+        if (total > 0) {
+          progress.max = total;
+          progress.value = current;
+        } else progress.removeAttribute("value");
+      }
+      const stageBar = root.querySelector("[data-fc-sync-stage-bar]");
+      if (stageBar) {
+        stageBar.hidden = !this.driveDownloading;
+        stageBar.setAttribute("data-phase", phase || "drive");
+        const fill = stageBar.querySelector("[data-fc-sync-rail-fill]");
+        if (fill) {
+          if (ratio >= 0) {
+            fill.classList?.remove?.("is-indeterminate");
+            fill.style.transform = `scaleX(${Math.max(0.03, ratio).toFixed(4)})`;
+          } else {
+            fill.classList?.add?.("is-indeterminate");
+            fill.style.transform = "";
+          }
+        }
+        const countEl = stageBar.querySelector("[data-fc-sync-stage-count]");
+        if (countEl) {
+          countEl.textContent = total > 0 ? `${current} / ${total}` : "Перевірка";
+        }
+        const labelEl = stageBar.querySelector("[data-fc-sync-stage-label]");
+        if (labelEl) labelEl.textContent = stage;
+        for (const stepEl of stageBar.querySelectorAll?.("[data-fc-sync-step]") || []) {
+          const stepKey = stepEl.getAttribute("data-fc-sync-step");
+          const stepOrder = { restructure: 1, drive: 2, upload: 2, platform: 3 };
+          const curOrd = stepOrder[phase] ?? 1;
+          const elOrd = stepOrder[stepKey] ?? 1;
+          stepEl.classList?.toggle?.("is-active", elOrd === curOrd);
+          stepEl.classList?.toggle?.("is-done", elOrd < curOrd);
+        }
+      }
     }
   }
 
@@ -12377,13 +12408,14 @@ module.exports = class FlightClubMarkdown extends Plugin {
     const hadExistingBaselines = (this.driveFiles?.size || 0) > 0;
     const remoteUpdates = [];
     let lastTreeHighlightAt = 0;
-    const updateActiveSyncVisual = (activePath) => {
+    const updateActiveSyncVisual = (activePath, phase = "drive") => {
       if (typeof activePath !== "string" || !activePath) return;
       this.activeSyncPath = activePath;
       const now = Date.now();
-      if (now - lastTreeHighlightAt < 140) return;
+      if (now - lastTreeHighlightAt < 160) return;
       lastTreeHighlightAt = now;
-      this.renderFileExplorerBadges();
+      // Avoid thrashing File Explorer DOM during bulk folder restructures; badges refresh cleanly once sync finishes.
+      if (phase !== "restructure") this.renderFileExplorerBadges();
       for (const leaf of this.app.workspace?.getLeavesOfType?.(DOCK_VIEW_TYPE) || []) {
         const linkEl = leaf.view?.contentEl?.querySelector?.("[data-fc-active-sync-link]");
         if (linkEl) {
@@ -12431,7 +12463,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
             reason: entry.reason || null,
             remoteVersion: entry.remoteVersion ?? null,
           });
-          if (entry.status !== "moved_local" && entry.status !== "archived_delete") {
+          if (entry.status !== "moved_local" && entry.status !== "archived_delete" && !entry.bindingTransition) {
             const baseAction = entry.reason === "remote_new" ? "Новий документ у Drive" : "Оновлено документ у Drive";
             this.recordUnreviewedSiteUpdate(entry.path, {
               count: 1,
@@ -12525,11 +12557,13 @@ module.exports = class FlightClubMarkdown extends Plugin {
                 this._quietSync = false;
                 this.refreshDockViews();
               }
-              if (activePath) updateActiveSyncVisual(activePath);
-              const label = phase === "upload" ? "Відправка в Drive" : "Оновлення змін Drive";
+              if (activePath) updateActiveSyncVisual(activePath, phase);
+              const label = phase === "restructure"
+                ? "Перенесення структури"
+                : phase === "upload" ? "Відправка в Drive" : "Оновлення змін Drive";
               const phaseChanged = phase !== lastPhase;
               lastPhase = phase;
-              this.updateImportProgress(label, current, total);
+              this.updateImportProgress(label, current, total, phase || "drive");
               const shortName = activePath ? ` · ${activePath.split("/").at(-1)}` : "";
               update(total > 0 ? `${label} · ${current} / ${total}${shortName}` : `${label} · усе актуально`, !phaseChanged);
             },
@@ -12583,6 +12617,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       };
       this.syncVaultSourceMeta(result.source, result.rootId, result.available);
       const parts = [
+        result.movedLocal ? `${result.movedLocal} переміщено за структурою` : null,
         result.downloaded || result.saved ? `${result.downloaded ?? result.saved} завантажено` : null,
         uploadedTotal ? `${uploadedTotal} відправлено в Drive` : null,
         result.trashedRemote ? `${result.trashedRemote} перенесено в кошик` : null,
@@ -12608,7 +12643,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
             pushItemVisibility: pushLocal && this.vaultConfig.pairedCanEdit,
             onEntry,
             report: (current, total) => {
-              this.updateImportProgress("Об’єкти FlightClub",current,total);
+              this.updateImportProgress("Об’єкти FlightClub", current, total, "platform");
               update(`Об’єкти FlightClub · ${current} / ${total}`,true);
             },
           });
@@ -12724,12 +12759,15 @@ module.exports = class FlightClubMarkdown extends Plugin {
       const section = container.createDiv({ cls: "fc-sync-metrics" });
       const up = (drive.uploaded || 0) + (drive.created || 0) + (drive.movedRemote || 0);
       const down = drive.downloaded ?? drive.saved ?? 0;
-      const issues = (drive.conflicts || 0) + (drive.archivedConflicts || 0) + (drive.archivedRemoteDelete || 0);
+      const movedLocal = drive.movedLocal || 0;
+      const migratedArch = drive.migratedArchive || 0;
+      const issues = (drive.conflicts || 0) + (drive.archivedConflicts || 0) + Math.max(0, (drive.archivedRemoteDelete || 0) - migratedArch);
       const dirty = drive.dirty || 0;
       const skipped = drive.skipped || 0;
       const unchanged = drive.unchanged || 0;
       const actions = section.createDiv({ cls: "fc-sync-metric-actions", attr: { role: "group", "aria-label": "Drive · результати синхронізації" } });
       const chips = [
+        ...(movedLocal > 0 ? [{ status: "changed", text: `Структура · ${movedLocal}`, tone: "ok", title: "Файли автоматично перенесено за новою структурою Google Drive" }] : []),
         { status: "saved", text: `Завантажено · ${down}`, tone: down > 0 ? "saved" : "quiet" },
         ...(up > 0 ? [{ status: "uploaded", text: `Відправлено · ${up}`, tone: "uploaded" }] : []),
         { status: "unchanged", text: `Актуальні · ${unchanged}`, tone: "ok" },
@@ -21453,7 +21491,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
     const dirtyCountAll = this.dirtyDriveFiles?.size || 0;
     const pendingDelAll = this.pendingDriveDeletes?.length || 0;
     const bulkTrashBlockedAll = (this.syncActivity || []).filter(e => e?.reason === "bulk_trash_confirm");
-    const conflictIssueCountAll = (this.syncTotals?.drive?.conflicts || 0) + (this.syncTotals?.drive?.archivedConflicts || 0) + (this.syncTotals?.drive?.archivedRemoteDelete || 0);
+    const conflictIssueCountAll = (this.syncTotals?.drive?.conflicts || 0) + (this.syncTotals?.drive?.archivedConflicts || 0) + Math.max(0, (this.syncTotals?.drive?.archivedRemoteDelete || 0) - (this.syncTotals?.drive?.migratedArchive || 0));
     const syncIssueCountAll = conflictIssueCountAll + dirtyCountAll + pendingDelAll + (this.syncTotals?.drive?.dirty || 0) + (structSummaryAll.total || 0);
     const hasSyncAlert = Boolean(this.drivePreview?.desync?.hasDesync || syncIssueCountAll > 0 || bulkTrashBlockedAll.length > 0);
     const teamPluginsAll = this.teamPluginsCatalog?.plugins || [];
@@ -21922,13 +21960,48 @@ module.exports = class FlightClubMarkdown extends Plugin {
         }
 
         const progress = syncBody.createEl("progress", {
-          cls: "fc-import-progress",
+          cls: "fc-import-progress fc-sr-only",
           attr: { "data-fc-import-progress": "", "aria-label": this.importProgress?.stage || "Синхронізація Drive" },
         });
         progress.hidden = !this.driveDownloading;
         if (this.importProgress?.total > 0) {
           progress.max = this.importProgress.total;
           progress.value = this.importProgress.current;
+        }
+        const stagePhase = this.importProgress?.phase || "drive";
+        const stageRatio = this.importProgress?.total > 0
+          ? Math.max(0.03, Math.min(1, this.importProgress.current / this.importProgress.total))
+          : -1;
+        const stageBar = syncBody.createDiv({
+          cls: "fc-sync-stage-bar",
+          attr: { "data-fc-sync-stage-bar": "", "data-phase": stagePhase },
+        });
+        stageBar.hidden = !this.driveDownloading;
+        const stageHead = stageBar.createDiv({ cls: "fc-sync-stage-head" });
+        stageHead.createSpan({
+          cls: "fc-sync-stage-label",
+          text: this.importProgress?.stage || "Синхронізація Drive",
+          attr: { "data-fc-sync-stage-label": "" },
+        });
+        stageHead.createSpan({
+          cls: "fc-sync-stage-count",
+          text: this.importProgress?.total > 0 ? `${this.importProgress.current} / ${this.importProgress.total}` : "Перевірка",
+          attr: { "data-fc-sync-stage-count": "" },
+        });
+        const stageRail = stageBar.createDiv({ cls: "fc-sync-rail" });
+        const stageFill = stageRail.createDiv({
+          cls: "fc-sync-rail-fill" + (stageRatio < 0 ? " is-indeterminate" : ""),
+          attr: { "data-fc-sync-rail-fill": "" },
+        });
+        if (stageRatio >= 0) stageFill.style.transform = `scaleX(${stageRatio.toFixed(4)})`;
+        const stageSteps = stageBar.createDiv({ cls: "fc-sync-phases" });
+        const curOrd = { restructure: 1, drive: 2, upload: 2, platform: 3 }[stagePhase] ?? 1;
+        for (const [key, title, ord] of [["restructure", "Структура", 1], ["drive", "Файли", 2], ["platform", "Завершення", 3]]) {
+          stageSteps.createSpan({
+            cls: "fc-sync-phase-pill" + (ord === curOrd ? " is-active" : ord < curOrd ? " is-done" : ""),
+            text: title,
+            attr: { "data-fc-sync-step": key },
+          });
         }
         if (showSyncProgress && this.activeSyncPath) {
           const activeSyncBtn = syncBody.createEl("button", {
