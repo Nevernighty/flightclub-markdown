@@ -3262,6 +3262,15 @@ button.fc-btn-remote-keep.fc-btn-remote-keep {
 .fc-sync-review-preview pre { white-space: pre-wrap; font-size: 11.5px; }
 .fc-sync-review-confirm:not(:empty) { margin-block: 10px; padding: 10px; border: 1px solid var(--fc-accent); border-radius: var(--fc-r-md); }
 .fc-sync-review-confirm button { margin: 4px; }
+.fc-sync-conflict-resolver { display: grid; gap: 10px; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--fc-line); }
+.fc-sync-conflict-resolver h4 { margin: 0; font-size: 13px; }
+.fc-sync-conflict-copies { display: grid; gap: 8px; }
+.fc-sync-conflict-copy { display: grid; gap: 4px; padding: 10px; border: 1px solid var(--fc-line); border-radius: var(--fc-r-md); background: var(--fc-bg-surface); }
+.fc-sync-conflict-copy.is-canonical { border-color: var(--fc-line-strong); }
+.fc-sync-conflict-copy-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.fc-sync-conflict-meta { font-size: 11px; color: var(--fc-muted); }
+.fc-sync-conflict-diff { border: 1px solid var(--fc-line); border-radius: var(--fc-r-md); padding: 8px 10px; background: var(--fc-bg-base); }
+.fc-sync-conflict-diff summary { cursor: pointer; font-size: 12px; color: var(--fc-muted); }
 
 /* Team Plugins & Event Publish Modals */
 .fc-team-plugins-modal,

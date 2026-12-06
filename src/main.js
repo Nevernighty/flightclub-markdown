@@ -9,7 +9,7 @@ const { MarkdownView, Menu, Modal, Notice, Platform, Plugin, TFile, TFolder, req
 /*__FC_PLUGIN_UPDATE__*/
 /*__FC_MARKDOWN_MEDIA__*/
 /*__FC_MARKDOWN_DIFF__*/
-const PLUGIN_VERSION = "1.17.9";
+const PLUGIN_VERSION = "1.17.10";
 const FC_PRESENCE_BUCKET_LABEL = {
   online: "онлайн",
   day: "на днях",
@@ -11512,16 +11512,23 @@ module.exports = class FlightClubMarkdown extends Plugin {
       fileDeletes.push(d);
     }
 
+    const baseLabel = (p) => String(p || "").split("/").filter(Boolean).at(-1) || String(p || "");
+    const pairLabel = (oldPath, newPath) => {
+      const oldName = baseLabel(oldPath);
+      const newName = baseLabel(newPath);
+      return oldName && newName && oldName !== newName ? `${oldName} → ${newName}` : (newName || oldName);
+    };
     const total = folderRenames.length + folderCreates.length + folderDeletes.length + fileMoves.length + fileDeletes.length;
     const lines = [
-      ...folderRenames.map(op => ({ kind: "rename_folder", badge: "Папка", text: `${op.oldPath} → ${op.newPath}` })),
-      ...folderCreates.map(op => ({ kind: "create_folder", badge: "Нова папка", text: op.path })),
-      ...fileMoves.map(m => ({ kind: "move_file", badge: "Переміщено", text: `${m.oldPath} → ${m.newPath}` })),
-      ...folderDeletes.map(op => ({ kind: "delete_folder", badge: "Видалено папку", text: op.path })),
-      ...fileDeletes.map(d => ({ kind: "delete_file", badge: "Видалено файл", text: d.path })),
+      ...folderRenames.map(op => ({ kind: "rename_folder", badge: "Папка", text: pairLabel(op.oldPath, op.newPath), fullText: `${op.oldPath} → ${op.newPath}` })),
+      ...folderCreates.map(op => ({ kind: "create_folder", badge: "Нова папка", text: baseLabel(op.path), fullText: op.path })),
+      ...fileMoves.map(m => ({ kind: "move_file", badge: "Переміщено", text: pairLabel(m.oldPath, m.newPath), fullText: `${m.oldPath} → ${m.newPath}` })),
+      ...folderDeletes.map(op => ({ kind: "delete_folder", badge: "Видалено папку", text: baseLabel(op.path), fullText: op.path })),
+      ...fileDeletes.map(d => ({ kind: "delete_file", badge: "Видалено файл", text: baseLabel(d.path), fullText: d.path })),
     ];
     const items = lines.map(l => `${l.badge}: ${l.text}`);
-    const signature = items.join("\n");
+    const fullItems = lines.map(l => `${l.badge}: ${l.fullText}`);
+    const signature = fullItems.join("\n");
     return {
       hasChanges: total > 0,
       total,
@@ -11532,6 +11539,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       fileDeletes,
       lines,
       items,
+      fullItems,
       signature,
     };
   }
@@ -11795,11 +11803,15 @@ module.exports = class FlightClubMarkdown extends Plugin {
         text: "Захист активний: фонова синхронізація не відновлюватиме видалені файли й не повертатиме старі папки, поки ви не оберете дію.",
       });
       const list = root.createEl("ul", { cls: "fc-structure-list" });
-      for (const line of summary.items.slice(0, 16)) {
-        list.createEl("li", { text: line });
+      const displayRows = Array.isArray(summary.lines) && summary.lines.length
+        ? summary.lines.slice(0, 16).map(line => ({ text: `${line.badge}: ${line.text}`, title: `${line.badge}: ${line.fullText || line.text}` }))
+        : (summary.items || []).slice(0, 16).map(line => ({ text: line, title: line }));
+      for (const row of displayRows) {
+        list.createEl("li", { text: row.text, attr: { title: row.title } });
       }
-      if (summary.items.length > 16) {
-        list.createEl("li", { text: `…та ще ${summary.items.length - 16} змін` });
+      if ((summary.lines?.length || summary.items?.length || 0) > 16) {
+        const restCount = (summary.lines?.length || summary.items?.length || 0) - 16;
+        list.createEl("li", { text: `…та ще ${restCount} змін` });
       }
       const actions = root.createDiv({ cls: "fc-structure-actions" });
       const pushBtn = actions.createEl("button", {
@@ -13216,7 +13228,375 @@ module.exports = class FlightClubMarkdown extends Plugin {
             } catch {}
           }
         }
-        if (["ambiguous_path","path_collision","duplicate_binding","unsupported"].includes(entry.reason)) return;
+        if (entry.reason === "unsupported") return;
+        if (["ambiguous_path", "path_collision", "duplicate_binding"].includes(entry.reason)) {
+          const resolver = detail.createDiv({
+            cls: "fc-sync-conflict-resolver",
+            attr: { "data-fc-special-conflict": entry.reason },
+          });
+          const confirmBox = resolver.createDiv({ cls: "fc-sync-review-confirm" });
+          const archiveRoot = this.resolveSyncArchiveRoot();
+          const ensureArchiveDirs = async (dirPath) => {
+            const parts = String(dirPath || "").split("/").filter(Boolean);
+            for (let i = 1; i <= parts.length; i++) {
+              const fp = parts.slice(0, i).join("/");
+              if (!this.app.vault.getAbstractFileByPath(fp)) {
+                this.markInternalSyncWrite?.(fp);
+                await this.app.vault.createFolder(fp);
+              }
+            }
+          };
+          const archiveLocalCopy = async (localPath, { removeOriginal = true } = {}) => {
+            const af = this.app.vault.getAbstractFileByPath(localPath);
+            if (!(af instanceof TFile)) return null;
+            const rawBytes = await this.app.vault.readBinary(af);
+            const stamp = new Date().toISOString().replace(/[:.]/g, "-") + "-" + Math.random().toString(36).slice(2, 6);
+            const cleanRel = String(localPath).split("/").filter(seg => seg && seg !== "." && seg !== "..").join("/");
+            const candidate = `${archiveRoot}/conflict-resolved/${stamp}/${cleanRel}`;
+            const baseLeaf = cleanRel.split("/").at(-1) || "note.md";
+            const backupPath = candidate.length <= 230
+              ? candidate
+              : `${archiveRoot}/conflict-resolved/${stamp}-${baseLeaf.slice(-100)}`;
+            const parentDir = backupPath.includes("/") ? backupPath.slice(0, backupPath.lastIndexOf("/")) : archiveRoot;
+            await ensureArchiveDirs(parentDir);
+            this.markInternalSyncWrite?.(backupPath);
+            await this.app.vault.createBinary(backupPath, rawBytes);
+            if (removeOriginal) {
+              this.markInternalSyncWrite?.(localPath);
+              if (typeof this.app.vault.trash === "function") await this.app.vault.trash(af, false);
+              else if (typeof this.app.vault.delete === "function") await this.app.vault.delete(af);
+            }
+            return backupPath;
+          };
+          const finishSpecialConflict = async (message, { triggerDownload = false, queuePush = false } = {}) => {
+            if (!sameAccount()) return;
+            if (Array.isArray(this.lastDuplicateCopies) && entry.fileId) {
+              this.lastDuplicateCopies = this.lastDuplicateCopies.filter(d => d?.fileId !== entry.fileId);
+            }
+            const totals = initialEntry ? null : this.syncTotals?.[channel];
+            const counter = entry.status === "conflict" ? "conflicts" : entry.status;
+            if (totals && counter !== "saved") {
+              totals[counter] = Math.max(0, (totals[counter] || 0) - 1);
+              totals.saved = (totals.saved || 0) + 1;
+            }
+            entry.resolved = true;
+            entry.status = "saved";
+            entry.reason = null;
+            selectedEntries.delete(entry);
+            await this.persist().catch(() => {});
+            confirmBox.empty();
+            status.setText(message);
+            new Notice(message);
+            this.refreshDockViews();
+            if (queuePush) this.queuePublishCheck();
+            if (open) { draw(); status.setAttribute("tabindex", "-1"); status.focus(); }
+            if (triggerDownload) {
+              void this.startVaultDownload(undefined, { pushLocal: false, showResults: false });
+            }
+          };
+          const askConfirm = (explanation, triggerBtn, runAction) => {
+            if (!current() || busy) return;
+            confirmBox.empty();
+            confirmBox.createEl("p", { text: explanation });
+            const confirmBtn = confirmBox.createEl("button", { text: "Підтвердити дію", cls: "mod-cta", attr: { type: "button", "data-fc-special-confirm": "" } });
+            const cancelBtn = confirmBox.createEl("button", { text: "Скасувати", attr: { type: "button" } });
+            cancelBtn.addEventListener("click", () => { if (!busy) { confirmBox.empty(); triggerBtn.focus(); } });
+            confirmBtn.focus();
+            confirmBtn.addEventListener("click", async () => {
+              if (!current() || busy) return;
+              if (this.driveDownloading || this.publishingDrive) {
+                status.setText("Зачекайте завершення поточної синхронізації та повторіть дію.");
+                return;
+              }
+              busy = true;
+              this.reviewSyncBusy = true;
+              select.disabled = search.disabled = more.disabled = refresh.disabled = true;
+              for (const ctl of resolver.querySelectorAll("button")) ctl.disabled = true;
+              try {
+                await runAction();
+              } catch (err) {
+                if (current()) status.setText(err?.message || "Не вдалося вирішити конфлікт.");
+              } finally {
+                busy = false;
+                this.reviewSyncBusy = false;
+                select.disabled = search.disabled = more.disabled = refresh.disabled = false;
+                if (open && !entry.resolved) {
+                  for (const ctl of resolver.querySelectorAll("button")) ctl.disabled = false;
+                }
+              }
+            });
+          };
+
+          if (entry.reason === "duplicate_binding") {
+            const boundMap = new Map();
+            for (const [p, row] of this.driveFiles || []) {
+              if (!row || row.kind === "platform") continue;
+              if (entry.fileId && row.fileId !== entry.fileId) continue;
+              if (this.vaultConfig?.pairedUserId && row.userId && row.userId !== this.vaultConfig.pairedUserId) continue;
+              boundMap.set(p, row);
+            }
+            if (entry.path && !boundMap.has(entry.path) && this.app.vault.getAbstractFileByPath(entry.path) instanceof TFile) {
+              boundMap.set(entry.path, null);
+            }
+            const candidates = [...boundMap.entries()].map(([p, row]) => {
+              const af = this.app.vault.getAbstractFileByPath(p);
+              const exists = af instanceof TFile;
+              return {
+                path: p,
+                row,
+                file: exists ? af : null,
+                exists,
+                isCanonical: p === entry.path,
+                size: exists && typeof af.stat?.size === "number" ? af.stat.size : null,
+                mtime: exists && typeof af.stat?.mtime === "number" ? af.stat.mtime : null,
+              };
+            }).sort((a, b) => Number(b.isCanonical) - Number(a.isCanonical) || Number(b.exists) - Number(a.exists) || a.path.localeCompare(b.path, "uk"));
+
+            resolver.createEl("h4", { text: "Вирішення дублікатів у цьому вікні" });
+            resolver.createEl("p", {
+              cls: "fc-sync-review-note",
+              text: `Оберіть, яку локальну копію залишити активною. Усі інші копії будуть безпечно перенесені до «${archiveRoot}/conflict-resolved» перед очищенням.`,
+            });
+
+            if (candidates.length > 0) {
+              const copyList = resolver.createDiv({ cls: "fc-sync-conflict-copies" });
+              for (const cand of candidates) {
+                const card = copyList.createDiv({ cls: "fc-sync-conflict-copy" + (cand.isCanonical ? " is-canonical" : "") });
+                const top = card.createDiv({ cls: "fc-sync-conflict-copy-head" });
+                const leaf = String(cand.path).split("/").filter(Boolean).at(-1) || cand.path;
+                top.createEl("strong", { text: leaf });
+                if (cand.isCanonical) top.createSpan({ text: "Шлях Drive", cls: "fc-sync-status-pill is-saved" });
+                if (!cand.exists) top.createSpan({ text: "Файл відсутній (застаріла прив’язка)", cls: "fc-sync-status-pill is-quiet" });
+                card.createEl("div", { text: cand.path, cls: "fc-sync-review-path" });
+                if (cand.exists) {
+                  const metaParts = [];
+                  if (cand.size !== null) metaParts.push(`${new Intl.NumberFormat("uk-UA").format(cand.size)} байт`);
+                  if (cand.mtime) metaParts.push(`змінено ${formatEditorTimestamp(new Date(cand.mtime).toISOString())}`);
+                  if (metaParts.length) card.createEl("small", { text: metaParts.join(" · "), cls: "fc-sync-conflict-meta" });
+                }
+                const rowActions = card.createDiv({ cls: "fc-sync-review-actions" });
+                if (cand.exists) {
+                  const openBtn = rowActions.createEl("button", { text: "Відкрити", attr: { type: "button" } });
+                  openBtn.addEventListener("click", () => { if (current()) this.openAndRevealFile(cand.path); });
+                  const keepBtn = rowActions.createEl("button", {
+                    text: "Залишити цю копію (інші в архів)",
+                    cls: cand.isCanonical ? "mod-cta fc-btn-local-keep" : "fc-btn-local-keep",
+                    attr: { type: "button", "data-fc-resolve-keep": cand.path },
+                  });
+                  keepBtn.addEventListener("click", () => {
+                    const others = candidates.filter(c => c.path !== cand.path);
+                    askConfirm(
+                      `Активною залишиться «${cand.path}». Зайвих копій/прив’язок для очищення: ${others.length}. Усі наявні зайві файли спершу збережуться в архів.`,
+                      keepBtn,
+                      async () => {
+                        let archivedCount = 0;
+                        const templateRow = cand.row || candidates.find(c => c.row)?.row || null;
+                        for (const other of others) {
+                          if (other.exists) {
+                            await archiveLocalCopy(other.path, { removeOriginal: true });
+                            archivedCount++;
+                          }
+                          this.driveFiles?.delete(other.path);
+                        }
+                        if (!this.driveFiles?.has(cand.path) && templateRow) {
+                          this.driveFiles?.set(cand.path, { ...templateRow });
+                        }
+                        await finishSpecialConflict(
+                          `Конфлікт вирішено: залишено «${leaf}»${archivedCount ? `, зайві копії (${archivedCount}) збережено в архів` : ""}.`,
+                          { queuePush: true },
+                        );
+                      },
+                    );
+                  });
+                }
+              }
+
+              const existingTextCopies = candidates.filter(c => c.exists && /\.(?:md|markdown|canvas|txt|json)$/i.test(c.path));
+              if (existingTextCopies.length >= 2) {
+                try {
+                  const [textA, textB] = await Promise.all([
+                    this.app.vault.read(existingTextCopies[0].file),
+                    this.app.vault.read(existingTextCopies[1].file),
+                  ]);
+                  if (current() && generation === epoch) {
+                    const diffDetails = resolver.createEl("details", { cls: "fc-sync-conflict-diff" });
+                    diffDetails.createEl("summary", {
+                      text: textA === textB
+                        ? "Порівняння 2 локальних копій: вміст повністю однаковий"
+                        : "Порівняння 2 локальних копій: є відмінності (натисніть, щоб переглянути)",
+                    });
+                    renderUnifiedDiff(
+                      diffDetails,
+                      existingTextCopies[0].path,
+                      existingTextCopies[1].path,
+                      textA,
+                      textB,
+                    );
+                  }
+                } catch {}
+              }
+            }
+
+            const bottomActions = resolver.createDiv({ cls: "fc-sync-review-actions fc-sync-review-actions-top" });
+            const acceptDriveBtn = bottomActions.createEl("button", {
+              text: "Прийняти версію з Google Drive (усі дублі в архів)",
+              cls: candidates.some(c => c.exists) ? "fc-btn-remote-keep" : "mod-cta fc-btn-remote-keep",
+              attr: { type: "button", "data-fc-resolve-drive": "" },
+            });
+            acceptDriveBtn.addEventListener("click", () => {
+              askConfirm(
+                "Усі локальні дублікати цього файлу будуть перенесені в архів синхронізації, а чиста актуальна версія завантажиться з Google Drive.",
+                acceptDriveBtn,
+                async () => {
+                  let archivedCount = 0;
+                  for (const cand of candidates) {
+                    if (cand.exists) {
+                      await archiveLocalCopy(cand.path, { removeOriginal: true });
+                      archivedCount++;
+                    }
+                    this.driveFiles?.delete(cand.path);
+                  }
+                  await finishSpecialConflict(
+                    `Дублікати (${archivedCount}) перенесено в архів. Завантажуємо актуальну версію з Google Drive…`,
+                    { triggerDownload: true },
+                  );
+                },
+              );
+            });
+
+            if (candidates.length > 1) {
+              const unbindBtn = bottomActions.createEl("button", {
+                text: "Прибрати лише зайві прив’язки (файли не чіпати)",
+                attr: { type: "button", "data-fc-resolve-unbind": "" },
+              });
+              unbindBtn.addEventListener("click", () => {
+                const keepTarget = candidates.find(c => c.isCanonical && c.exists) || candidates.find(c => c.exists) || candidates[0];
+                askConfirm(
+                  `Залишиться прив’язка лише для «${keepTarget.path}». Інші файли залишаться у вашому Vault як звичайні локальні нотатки.`,
+                  unbindBtn,
+                  async () => {
+                    for (const cand of candidates) {
+                      if (cand.path !== keepTarget.path) this.driveFiles?.delete(cand.path);
+                    }
+                    await finishSpecialConflict(
+                      `Зайві прив’язки прибрано. З Google Drive синхронізуватиметься «${keepTarget.path}».`,
+                      { queuePush: true },
+                    );
+                  },
+                );
+              });
+            }
+          } else if (entry.reason === "path_collision") {
+            const directExisting = this.app.vault.getAbstractFileByPath(entry.path);
+            const caseAlias = !directExisting && typeof this.app.vault.getFiles === "function"
+              ? this.app.vault.getFiles().find(f => f.path.normalize("NFC").toLowerCase() === entry.path.normalize("NFC").toLowerCase() && f.path !== entry.path)
+              : null;
+            const occupant = directExisting || caseAlias;
+            const occupantPath = occupant?.path || entry.path;
+            const isFolderOccupant = occupant && !(occupant instanceof TFile);
+
+            resolver.createEl("h4", { text: "Вирішення колізії шляху" });
+            resolver.createEl("p", {
+              cls: "fc-sync-review-note",
+              text: isFolderOccupant
+                ? `Шлях «${occupantPath}» зайнятий папкою. Перейменуйте папку в Obsidian або на Google Drive, після чого повторіть перевірку.`
+                : caseAlias
+                  ? `У Vault вже існує файл із іншим регістром букв: «${caseAlias.path}». Оберіть, залишити локальний файл чи замінити його версією з Drive (попередня копія збережеться в архіві).`
+                  : `Шлях «${entry.path}» зайнятий іншим локальним файлом. Оберіть, зберегти локальний файл чи перенести його в архів і завантажити версію з Google Drive.`,
+            });
+            const colActions = resolver.createDiv({ cls: "fc-sync-review-actions fc-sync-review-actions-top" });
+            if (!isFolderOccupant) {
+              const takeDriveBtn = colActions.createEl("button", {
+                text: "Архівувати локальний і завантажити з Drive",
+                cls: "mod-cta fc-btn-remote-keep",
+                attr: { type: "button", "data-fc-resolve-collision-drive": "" },
+              });
+              takeDriveBtn.addEventListener("click", () => {
+                askConfirm(
+                  `Локальний файл «${occupantPath}» буде збережено у «${archiveRoot}/conflict-resolved», після чого завантажиться файл із Google Drive.`,
+                  takeDriveBtn,
+                  async () => {
+                    if (occupant instanceof TFile) {
+                      await archiveLocalCopy(occupantPath, { removeOriginal: true });
+                    }
+                    this.driveFiles?.delete(occupantPath);
+                    if (occupantPath !== entry.path) this.driveFiles?.delete(entry.path);
+                    await finishSpecialConflict(
+                      "Локальний файл перенесено в архів. Завантажуємо версію з Google Drive…",
+                      { triggerDownload: true },
+                    );
+                  },
+                );
+              });
+
+              const keepLocalBtn = colActions.createEl("button", {
+                text: "Залишити локальний файл (скинути конфлікт)",
+                cls: "fc-btn-local-keep",
+                attr: { type: "button", "data-fc-resolve-collision-local": "" },
+              });
+              keepLocalBtn.addEventListener("click", () => {
+                askConfirm(
+                  `Локальний файл «${occupantPath}» залишиться без змін, а конфліктна стара прив’язка буде очищена.`,
+                  keepLocalBtn,
+                  async () => {
+                    const bound = this.driveFiles?.get(occupantPath);
+                    if (bound && entry.fileId && bound.fileId !== entry.fileId) {
+                      this.driveFiles.delete(occupantPath);
+                    }
+                    await finishSpecialConflict(
+                      `Залишено локальний файл «${occupantPath}».`,
+                      { queuePush: true },
+                    );
+                  },
+                );
+              });
+            }
+            const retryColBtn = colActions.createEl("button", {
+              text: "Перевірити повторно",
+              attr: { type: "button", "data-fc-resolve-collision-retry": "" },
+            });
+            retryColBtn.addEventListener("click", () => {
+              modal.close();
+              void this.startVaultDownload(undefined, { pushLocal: false, showResults: true });
+            });
+          } else if (entry.reason === "ambiguous_path") {
+            resolver.createEl("h4", { text: "Кілька файлів з однаковою назвою на Google Drive" });
+            resolver.createEl("p", {
+              cls: "fc-sync-review-note",
+              text: `На Google Drive існують два файли за однаковим шляхом «${entry.path}». Перейменуйте або приберіть дублікат у Google Drive, а потім натисніть «Перевірити повторно».`,
+            });
+            const ambActions = resolver.createDiv({ cls: "fc-sync-review-actions fc-sync-review-actions-top" });
+            const retryAmbBtn = ambActions.createEl("button", {
+              text: "Перевірити повторно",
+              cls: "mod-cta",
+              attr: { type: "button", "data-fc-resolve-ambiguous-retry": "" },
+            });
+            retryAmbBtn.addEventListener("click", () => {
+              modal.close();
+              void this.startVaultDownload(undefined, { pushLocal: false, showResults: true });
+            });
+            if (this.app.vault.getAbstractFileByPath(entry.path) instanceof TFile) {
+              const backupLocalBtn = ambActions.createEl("button", {
+                text: "Зберегти локальну копію в архів",
+                attr: { type: "button", "data-fc-resolve-ambiguous-archive": "" },
+              });
+              backupLocalBtn.addEventListener("click", () => {
+                askConfirm(
+                  `Створить безпечну резервну копію «${entry.path}» у «${archiveRoot}/conflict-resolved», не змінюючи сам файл.`,
+                  backupLocalBtn,
+                  async () => {
+                    const backupPath = await archiveLocalCopy(entry.path, { removeOriginal: false });
+                    confirmBox.empty();
+                    const msg = backupPath ? `Резервну копію збережено: ${backupPath}` : "Файл не знайдено локально.";
+                    status.setText(msg);
+                    new Notice(msg);
+                  },
+                );
+              });
+            }
+          }
+          return;
+        }
         try {
           const snapshot=await this.driveClient.inspect(entry,path=>this.driveFiles.get(path));
           if (!current() || generation !== epoch) return;
@@ -13385,7 +13765,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
               updateBatchBar();
             });
           }
-          const button=rowTop.createEl("button",{text:(entry.resolved ? "✓ " : "") + entry.path,cls:"fc-sync-review-row-btn",attr:{type:"button"}});
+          const shortName = String(entry.path || entry.fileId || "").split("/").filter(Boolean).at(-1) || entry.path;
+          const button=rowTop.createEl("button",{text:(entry.resolved ? "✓ " : "") + shortName,cls:"fc-sync-review-row-btn",attr:{type:"button",title:entry.path}});
           const metaRow = row.createDiv({ cls: "fc-sync-review-row-meta" });
           metaRow.createSpan({ text: badge[0], cls: "fc-sync-status-pill " + badge[1] });
           if (entry.reason && entry.reason !== "unsupported") row.createEl("small", { text: reasons[entry.reason] || entry.reason });
@@ -20820,7 +21201,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
     }
     for (const line of structSummary?.lines || []) {
       items.push({
-        path: line.text || "",
+        path: line.fullText || line.text || "",
         name: line.text || "Зміна структури",
         tone: "dirty",
         meta: line.badge || "Переміщення / перейменування папки",
@@ -22086,7 +22467,9 @@ module.exports = class FlightClubMarkdown extends Plugin {
           structBanner.createEl("p", { cls: "fc-sync-note", text: "Перейменування збережено локально. Надішліть або відкотіть структуру перед завершенням." });
           if (structSummaryAll.lines.length) {
             const sList = structBanner.createEl("ul", { cls: "fc-structure-banner-list" });
-            for (const line of structSummaryAll.lines.slice(0, 4)) sList.createEl("li", { text: `${line.badge}: ${line.text}` });
+            for (const line of structSummaryAll.lines.slice(0, 4)) {
+              sList.createEl("li", { text: `${line.badge}: ${line.text}`, attr: { title: `${line.badge}: ${line.fullText || line.text}` } });
+            }
             if (structSummaryAll.lines.length > 4) sList.createEl("li", { text: `…та ще ${structSummaryAll.lines.length - 4} змін` });
           }
           const structActions = structBanner.createDiv({ cls: "fc-deck-grid" });
