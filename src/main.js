@@ -9,7 +9,59 @@ const { MarkdownView, Menu, Modal, Notice, Platform, Plugin, TFile, TFolder, req
 /*__FC_PLUGIN_UPDATE__*/
 /*__FC_MARKDOWN_MEDIA__*/
 /*__FC_MARKDOWN_DIFF__*/
-const PLUGIN_VERSION = "1.17.7";
+const PLUGIN_VERSION = "1.17.8";
+const FC_PRESENCE_BUCKET_LABEL = {
+  online: "онлайн",
+  day: "на днях",
+  week: "на тижні",
+  month: "цього місяця",
+  long: "давно",
+  never: "не заходив(ла)",
+  hidden: "приховано",
+};
+function fcFormatVaultVisitorTime(visitor, canSeeExact) {
+  const rawBucket = visitor?.lastSeenBucket;
+  const bucket = rawBucket && rawBucket in FC_PRESENCE_BUCKET_LABEL ? rawBucket : "never";
+  if (bucket === "hidden") return { text: FC_PRESENCE_BUCKET_LABEL.hidden, clock: "", relative: FC_PRESENCE_BUCKET_LABEL.hidden, title: "Приховано OPSEC", exact: false };
+  if (bucket === "online" || visitor?.isOnline) return { text: FC_PRESENCE_BUCKET_LABEL.online, clock: "", relative: FC_PRESENCE_BUCKET_LABEL.online, title: "Зараз онлайн у вольті", exact: false };
+  const iso = canSeeExact && typeof visitor?.lastSeenAt === "string" && visitor.lastSeenAt ? visitor.lastSeenAt : null;
+  if (!iso) {
+    const lbl = FC_PRESENCE_BUCKET_LABEL[bucket] || FC_PRESENCE_BUCKET_LABEL.never;
+    return { text: lbl, clock: "", relative: lbl, title: lbl, exact: false };
+  }
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) {
+    const lbl = FC_PRESENCE_BUCKET_LABEL[bucket] || FC_PRESENCE_BUCKET_LABEL.never;
+    return { text: lbl, clock: "", relative: lbl, title: lbl, exact: false };
+  }
+  const d = new Date(ts);
+  const diff = Math.max(0, Date.now() - ts);
+  const mins = Math.floor(diff / 60_000);
+  const hours = Math.floor(diff / 3_600_000);
+  const days = Math.floor(diff / 86_400_000);
+  const hm = d.toLocaleTimeString("uk-UA", { hour: "2-digit", minute: "2-digit" });
+  const dm = d.toLocaleDateString("uk-UA", { day: "2-digit", month: "2-digit" });
+  const full = d.toLocaleString("uk-UA", { day: "numeric", month: "long", year: "numeric", hour: "2-digit", minute: "2-digit" });
+  let clock = hm;
+  let relative = "";
+  if (diff < 60_000) {
+    relative = "щойно";
+  } else if (mins < 60) {
+    relative = `${mins} хв тому`;
+  } else if (days < 1) {
+    relative = `${hours} год тому`;
+  } else if (days === 1) {
+    relative = "вчора";
+  } else if (days < 31) {
+    clock = `${dm} ${hm}`;
+    relative = `${days} дн тому`;
+  } else {
+    clock = d.toLocaleDateString("uk-UA", { day: "2-digit", month: "2-digit", year: "numeric" });
+    relative = "";
+  }
+  const text = relative ? `${relative} · ${clock}` : clock;
+  return { text, clock, relative, title: full, exact: true };
+}
 const SHARED_FOLDER = "FlightClub Shared/";
 const SYNC_ARCHIVE_PREFIX = "FlightClub Sync Archive";
 const SYNC_ARCHIVE_PATH_RE = /^(?:(?:інше|other)\/)?(?:00\s+)?FlightClub Sync Archive(?:\/|$)/iu;
@@ -4141,6 +4193,12 @@ module.exports = class FlightClubMarkdown extends Plugin {
     this.livePeers = [];
     this.sharedPeers = [];
     this.workspaceActivity = [];
+    this.recentVaultVisitors = [];
+    this.canSeeExactLastSeen = false;
+    this.lastVisitorsFetchAt = 0;
+    this.recentVisitorsShowAll = false;
+    this._activityPayloadSig = "";
+    this._leafSwitchTimer = null;
     this.liveManualPauseSlug = null;
     this.lastActivityFetchAt = 0;
 
@@ -4249,6 +4307,9 @@ module.exports = class FlightClubMarkdown extends Plugin {
       void this.loadTeamPluginsCatalog?.({ silent: true });
       void this.loadTeamGraphConfig?.({ silent: true });
       this.attachLiveSessionToActiveNote(this.activeNote());
+      void Promise.resolve(this.sendVaultHeartbeat?.(true)).finally(() => {
+        if (this.alive) void this.fetchWorkspaceActivity?.(true, { includeVisitors: true });
+      });
       this.refreshDockViews();
     });
     this.updateStatusBar();
@@ -4735,19 +4796,37 @@ module.exports = class FlightClubMarkdown extends Plugin {
     if (typeof this.registerDomEvent === "function") {
       if (typeof document !== "undefined") {
         this.registerDomEvent(document, "visibilitychange", () => {
-          if (!document.hidden) scheduleResumeVersionCheck(false);
+          if (!document.hidden) {
+            scheduleResumeVersionCheck(false);
+            if (this.liveSession && !this.liveSession.busy) this.queueLiveCheck(this.liveSession, 0);
+            void this.fetchWorkspaceActivity?.(false);
+          }
         });
       }
       if (typeof window !== "undefined") {
         this.registerDomEvent(window, "online", () => {
           scheduleResumeVersionCheck(true);
+          if (this.liveSession && !this.liveSession.busy) this.queueLiveCheck(this.liveSession, 0);
+          void this.fetchWorkspaceActivity?.(true, { includeVisitors: true });
+        });
+        this.registerDomEvent(window, "focus", () => {
+          if (!document.hidden) {
+            if (this.liveSession && !this.liveSession.busy) this.queueLiveCheck(this.liveSession, 0);
+            void this.fetchWorkspaceActivity?.(false);
+          }
         });
       }
     }
     this.registerInterval(setInterval(() => { if (!document.hidden) void this.runAutomaticDriveSync({ periodic: true }); }, 60_000));
     this.registerInterval(setInterval(() => { if (!document.hidden) void this.runAutomaticFolderSync(); }, 45_000));
     this.registerInterval(setInterval(() => { if (!document.hidden) void this.sharedVaultPulse(); }, 15_000));
-    this.registerInterval(setInterval(() => { if (!document.hidden) void this.fetchWorkspaceActivity(); }, 6_000));
+    this.registerInterval(setInterval(() => {
+      if (document.hidden) return;
+      const minGap = this.isCollabViewVisible?.() ? 3_800 : 8_800;
+      if (Date.now() - (this.lastActivityFetchAt || 0) >= minGap) {
+        void this.fetchWorkspaceActivity();
+      }
+    }, 4_000));
     this.registerInterval(setInterval(() => { if (!document.hidden) void this.sendVaultHeartbeat(); }, 18_000));
     this.registerObsidianProtocolHandler("flightclub-markdown", (data) => this.receiveLink(data));
     this.registerMarkdownPostProcessor((element) => {
@@ -4781,8 +4860,9 @@ module.exports = class FlightClubMarkdown extends Plugin {
       this.enhanceGeneratedCanvasLeaves();
       this.queuePublishCheck();
       void this.sharedVaultPulse();
-      void this.sendVaultHeartbeat(true);
-      void this.fetchWorkspaceActivity();
+      void Promise.resolve(this.sendVaultHeartbeat(true)).finally(() => {
+        if (this.alive) void this.fetchWorkspaceActivity(true);
+      });
       if (this.folderSyncOpenPending) {
         this.folderSyncDirty = true;
         void this.runAutomaticFolderSync();
@@ -4790,7 +4870,26 @@ module.exports = class FlightClubMarkdown extends Plugin {
     }));
 
     this.registerEvent(this.app.workspace.on("layout-change", () => this.enhanceNativeObsidianGraphLeaves()));
-    this.registerEvent(this.app.workspace.on("active-leaf-change", () => this.enhanceNativeObsidianGraphLeaves()));
+    this.registerEvent(this.app.workspace.on("active-leaf-change", () => {
+      this.enhanceNativeObsidianGraphLeaves();
+      if (this._leafSwitchTimer) clearTimeout(this._leafSwitchTimer);
+      this._leafSwitchTimer = setTimeout(() => {
+        this._leafSwitchTimer = null;
+        if (!this.alive || (typeof document !== "undefined" && document.hidden)) return;
+        const active = this.activeNote?.() || null;
+        const viewType = this.app?.workspace?.getActiveViewOfType?.(obsidian.ItemView)?.getViewType?.()
+          || this.app?.workspace?.activeLeaf?.view?.getViewType?.()
+          || "";
+        const sig = `${active?.path || ""}|${viewType}`;
+        if (sig && sig !== this._lastObservedLeafSig) {
+          this._lastObservedLeafSig = sig;
+          void Promise.resolve(this.sendVaultHeartbeat(true)).finally(() => {
+            if (this.alive) void this.fetchWorkspaceActivity(true);
+          });
+          this.refreshDockViews(true);
+        }
+      }, 120);
+    }));
 
     if (this.app.workspace?.onLayoutReady) {
       this.app.workspace.onLayoutReady(() => {
@@ -8223,7 +8322,17 @@ module.exports = class FlightClubMarkdown extends Plugin {
               now - session.canvasRemoteChangedAt < 6_000 || peerEditing;
             delay = session.pendingCanvasPage || batch ? 220 : activelyEditing ? 650 : 2_500;
           } else {
-            delay = session.pendingRemotePage ? 220 : batch ? 160 : next.length ? 350 : Date.now() - session.lastTypedAt < 5_000 ? 600 : 1_100;
+            const peerEditing = next.some(p => p.editing || p.action === "typing" || p.action === "editing" || p.action === "selecting");
+            const recentlyTyped = Date.now() - session.lastTypedAt < 5_000;
+            delay = session.pendingRemotePage
+              ? 180
+              : batch
+                ? 120
+                : next.length
+                  ? (peerEditing || recentlyTyped ? 250 : 450)
+                  : recentlyTyped
+                    ? 500
+                    : 1_500;
           }
         }
       } else if (isDrive && session.isCanvas && result.status === 409 &&
@@ -8269,7 +8378,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
     if (!session || session.file !== file || key !== slug || session.conflict) return;
     session.lastTypedAt = Date.now();
     if (session.isCanvas) session.canvasPendingEdit = true;
-    if (!session.busy) this.queueLiveCheck(session, session.isCanvas ? 140 : 140);
+    if (!session.busy) this.queueLiveCheck(session, session.isCanvas ? 120 : 90);
   }
 
   resolveSyncArchiveRoot() {
@@ -9116,7 +9225,260 @@ module.exports = class FlightClubMarkdown extends Plugin {
       delete target._peerMap;
       if (target.peers.length > 0) unique.push(target);
     }
-    return unique;
+    // Global cross-room deduplication by person (`userId`): a teammate appears in their
+    // freshest / highest-priority room only (never duplicated across two documents).
+    const globalBest = new Map();
+    const roomMatchesCurrent = (room) => Boolean(
+      (room.fileId && activeFileId && room.fileId === activeFileId) ||
+      (this.liveSlug && room.slug === this.liveSlug) ||
+      (activePathNorm && normPath(room.path || "") === activePathNorm),
+    );
+    const peerKeyOf = (p) => p.userId
+      ? "u:" + String(p.userId)
+      : p.clientId
+        ? "c:" + String(p.clientId)
+        : "n:" + String(p.name || "").trim().toLowerCase();
+    const globalRank = (p, room) => {
+      const isSelf = Boolean(p?.clientId && p.clientId === this.clientId);
+      const inCurrent = roomMatchesCurrent(room) ? 1 : 0;
+      const editing = Boolean(p?.editing || p?.action === "typing" || p?.action === "editing_meta");
+      const hasLine = typeof p?.line === "number" && p.line >= 1 ? 1 : 0;
+      const ts = typeof p?.updatedAt === "number"
+        ? p.updatedAt
+        : (Number(Date.parse(p?.updatedAt || p?.lastSeen || "") || p?.ts || 0) || 0);
+      return [isSelf ? 1 : 0, inCurrent, editing ? 1 : 0, hasLine, ts];
+    };
+    const globalBeats = (a, roomA, b, roomB) => {
+      const ra = globalRank(a, roomA), rb = globalRank(b, roomB);
+      for (let i = 0; i < ra.length; i++) if (ra[i] !== rb[i]) return ra[i] > rb[i];
+      return false;
+    };
+    for (const room of unique) {
+      for (const p of room.peers) {
+        const pk = peerKeyOf(p);
+        const cur = globalBest.get(pk);
+        if (!cur || globalBeats(p, room, cur.peer, cur.room)) {
+          globalBest.set(pk, { peer: p, room });
+        }
+      }
+    }
+    const dedupedRooms = [];
+    for (const room of unique) {
+      const kept = room.peers.filter((p) => globalBest.get(peerKeyOf(p))?.room === room);
+      if (kept.length > 0) dedupedRooms.push({ ...room, peers: kept });
+    }
+    return dedupedRooms;
+  }
+
+  buildUnifiedOnlinePeople({ file, activeLiveTarget, sharedPath, activeDocPeers, onlineRooms, showAllOnline, hasToken }) {
+    const activeDriveId = file && typeof this.resolveDriveIdForFile === "function"
+      ? (this.resolveDriveIdForFile(file) || this.driveFiles?.get?.(file.path)?.fileId || null)
+      : (this.liveSession?.fileId || null);
+    const activeLeafType = this.app?.workspace?.getActiveViewOfType?.(obsidian.ItemView)?.getViewType?.()
+      || this.app?.workspace?.activeLeaf?.view?.getViewType?.()
+      || "";
+    const isGantt = !file && activeLeafType === ZONE_GRAPH_VIEW_TYPE;
+    const isCanvasFile = Boolean(file && (file.extension?.toLowerCase?.() === "canvas" || String(file.path || "").toLowerCase().endsWith(".canvas")));
+    const isBaseFile = Boolean(file && /\.base$/i.test(String(file.path || "")));
+    const activeLink = file && typeof this.linkFor === "function" ? this.linkFor(file) : null;
+    const isRoomCurrent = (room) => {
+      if (!room) return false;
+      return Boolean(
+        (room.slug && this.liveSlug && room.slug === this.liveSlug) ||
+        (room.kind === "drive" && room.fileId && (this.liveSession?.fileId === room.fileId || activeDriveId === room.fileId)) ||
+        (room.kind === "shared" && room.path && sharedPath && sharedPath === room.path) ||
+        (file?.path && room.path && (room.path === file.path || file.path.endsWith("/" + room.path)))
+      );
+    };
+    const buildCurrentRoom = () => {
+      if (file) {
+        return {
+          kind: activeDriveId || activeLiveTarget?.kind === "drive" ? "drive" : sharedPath ? "shared" : activeLink ? "m" : "vault",
+          fileId: activeDriveId || activeLiveTarget?.fileId || null,
+          slug: activeLink?.slug || activeLiveTarget?.slug || this.liveSlug || (activeDriveId ? `drive:${activeDriveId}` : `vault:${file.path}`),
+          path: file.path || "",
+          title: file.basename || file.name || "Документ",
+          isCanvas: isCanvasFile,
+          isBase: isBaseFile,
+          isGantt: false,
+        };
+      }
+      if (isGantt) {
+        return {
+          kind: "vault",
+          fileId: null,
+          slug: "vault:gantt",
+          path: "Gantt / Граф проєктів",
+          title: "Gantt View",
+          isCanvas: false,
+          isBase: false,
+          isGantt: true,
+        };
+      }
+      return {
+        kind: "vault",
+        fileId: null,
+        slug: "vault:workspace",
+        path: "",
+        title: "Obsidian Vault",
+        isCanvas: false,
+        isBase: false,
+        isGantt: false,
+      };
+    };
+
+    const myUserId = this.vaultConfig?.pairedUserId || null;
+    const myClientId = this.clientId || null;
+    const byPerson = new Map();
+    const byName = new Map();
+    const normPersonName = (raw) => String(raw || "").trim().replace(/\s+/g, " ").toLocaleLowerCase("uk");
+    const personKeyOf = (p) => p?.userId
+      ? "u:" + String(p.userId)
+      : p?.clientId
+        ? "c:" + String(p.clientId)
+        : "n:" + normPersonName(p?.name);
+
+    const currentRoom = buildCurrentRoom();
+    if (hasToken && this.accountVerified) {
+      const selfPeer = this.selfLivePeer || {
+        clientId: myClientId,
+        userId: myUserId,
+        name: this.vaultConfig.pairedUser || "Ви",
+        avatarUrl: this.accountAvatarUrl,
+        roleLabel: this.vaultConfig.pairedRole || "Учасник",
+        hub: this.vaultConfig.pairedHub || null,
+        source: this.sourceKind || "obsidian",
+        color: "#10b981",
+      };
+      const selfKey = myUserId ? `u:${myUserId}` : myClientId ? `c:${myClientId}` : "self";
+      byPerson.set(selfKey, {
+        key: selfKey,
+        isSelf: true,
+        isHere: Boolean(file || isGantt),
+        peer: { ...selfPeer, clientId: selfPeer.clientId || myClientId, userId: selfPeer.userId || myUserId },
+        room: currentRoom,
+        otherDevices: [],
+      });
+      const selfNorm = normPersonName(selfPeer.name);
+      if (selfNorm && selfNorm !== "ви") byName.set(selfNorm, selfKey);
+    }
+
+    const mergePeer = (peer, room, isHere) => {
+      if (!peer) return;
+      const isSelfClient = Boolean(peer.clientId && myClientId && peer.clientId === myClientId);
+      const isSelfUser = Boolean(myUserId && peer.userId && peer.userId === myUserId);
+      const pNorm = normPersonName(peer.name);
+      let pk = isSelfUser && myUserId ? `u:${myUserId}` : personKeyOf(peer);
+      if (!byPerson.has(pk) && !peer.userId && pNorm && byName.has(pNorm)) {
+        pk = byName.get(pNorm);
+      } else if (!byPerson.has(pk) && peer.userId && pNorm && byName.has(pNorm)) {
+        const prevKey = byName.get(pNorm);
+        const prevEntry = prevKey ? byPerson.get(prevKey) : null;
+        if (prevEntry && !prevEntry.peer?.userId) {
+          byPerson.delete(prevKey);
+          prevEntry.key = pk;
+          byPerson.set(pk, prevEntry);
+          byName.set(pNorm, pk);
+        }
+      }
+      const normalizedRoom = room ? {
+        ...room,
+        isCanvas: Boolean(room.isCanvas || /\.canvas$/i.test(String(room.path || room.title || ""))),
+        isBase: Boolean(room.isBase || /\.base$/i.test(String(room.path || room.title || ""))),
+        isGantt: Boolean(room.isGantt || room.title === "Gantt View"),
+      } : currentRoom;
+
+      if (byPerson.has(pk)) {
+        const existing = byPerson.get(pk);
+        if (existing.isSelf) {
+          // Enrich self's active room metadata (e.g. Drive fileId / actionDetail) without creating a duplicate card.
+          if (isSelfClient || isHere) {
+            if (normalizedRoom.fileId && !existing.room.fileId) existing.room = { ...existing.room, ...normalizedRoom };
+            if (peer.actionDetail && !existing.peer.actionDetail) existing.peer = { ...existing.peer, ...peer };
+            if (typeof peer.line === "number" && !existing.peer.line) existing.peer = { ...existing.peer, line: peer.line };
+            if (peer.heading && !existing.peer.heading) existing.peer = { ...existing.peer, heading: peer.heading };
+          } else if (normalizedRoom.title && normalizedRoom.title !== existing.room.title) {
+            if (!existing.otherDevices.some((d) => d.title === normalizedRoom.title)) {
+              existing.otherDevices.push({ room: normalizedRoom, peer });
+            }
+          }
+          return;
+        }
+        // Existing remote teammate: keep the freshest / highest-priority location, merge secondary device inline.
+        const existingEditing = Boolean(existing.peer.editing || existing.peer.action === "typing" || existing.peer.action === "editing_meta");
+        const incomingEditing = Boolean(peer.editing || peer.action === "typing" || peer.action === "editing_meta");
+        const preferIncoming = (isHere && !existing.isHere)
+          || (isHere === existing.isHere && incomingEditing && !existingEditing)
+          || (isHere === existing.isHere && incomingEditing === existingEditing && (Number(peer.updatedAt) || 0) > (Number(existing.peer.updatedAt) || 0));
+        if (preferIncoming) {
+          if (existing.room?.title && existing.room.title !== normalizedRoom.title) {
+            if (!existing.otherDevices.some((d) => d.room?.title === existing.room.title)) {
+              existing.otherDevices.push({ room: existing.room, peer: existing.peer });
+            }
+          }
+          existing.peer = { ...existing.peer, ...peer };
+          existing.room = normalizedRoom;
+          existing.isHere = isHere;
+        } else if (normalizedRoom.title && normalizedRoom.title !== existing.room?.title) {
+          if (!existing.otherDevices.some((d) => d.room?.title === normalizedRoom.title)) {
+            existing.otherDevices.push({ room: normalizedRoom, peer });
+          }
+        }
+        return;
+      }
+
+      byPerson.set(pk, {
+        key: pk,
+        isSelf: false,
+        isHere,
+        peer,
+        room: normalizedRoom,
+        otherDevices: [],
+      });
+      if (pNorm && pNorm !== "opsec" && pNorm !== "учасник" && !byName.has(pNorm)) {
+        byName.set(pNorm, pk);
+      }
+    };
+
+    for (const peer of activeDocPeers || []) {
+      mergePeer(peer, currentRoom, true);
+    }
+    for (const room of onlineRooms || []) {
+      const here = isRoomCurrent(room);
+      for (const peer of room.peers || []) {
+        mergePeer(peer, room, here);
+      }
+    }
+
+    const allEntries = [...byPerson.values()].sort((a, b) => {
+      if (a.isSelf !== b.isSelf) return a.isSelf ? -1 : 1;
+      if (a.isHere !== b.isHere) return a.isHere ? -1 : 1;
+      const aEdit = a.peer.editing || a.peer.action === "typing" ? 1 : 0;
+      const bEdit = b.peer.editing || b.peer.action === "typing" ? 1 : 0;
+      if (aEdit !== bEdit) return bEdit - aEdit;
+      return String(a.peer.name || "").localeCompare(String(b.peer.name || ""), "uk");
+    });
+
+    const visibleEntries = showAllOnline
+      ? allEntries
+      : allEntries.filter((e) => e.isSelf || e.isHere);
+    const awayCount = allEntries.filter((e) => !e.isSelf && !e.isHere).length;
+    const hereCount = allEntries.filter((e) => e.isSelf || e.isHere).length;
+    return {
+      entries: visibleEntries,
+      allEntries,
+      allCount: allEntries.length,
+      hereCount,
+      awayCount,
+    };
+  }
+
+  isCollabViewVisible() {
+    try {
+      const leaves = this.app?.workspace?.getLeavesOfType?.(DOCK_VIEW_TYPE) || [];
+      if (leaves.some((leaf) => ["collab", "live"].includes(leaf?.view?.activeTab))) return true;
+    } catch {}
+    return false;
   }
 
   async focusCanvasPeerNode(file, peer, initialView = null) {
@@ -10013,17 +10375,23 @@ module.exports = class FlightClubMarkdown extends Plugin {
     }
   }
 
-  async fetchWorkspaceActivity(force = false) {
+  async fetchWorkspaceActivity(force = false, opts = {}) {
     const token = this.vaultConfig?.deviceToken;
     if (!this.alive || !token || !this.accountVerified || (!this.vaultConfig.pairedCanEdit && !this.vaultConfig.pairedCanSync) ||
         (typeof document !== "undefined" && document.hidden) || this.updatingPlugin || this.updater?.blocked()) return;
-    if (!force && Date.now() - (this.lastActivityFetchAt || 0) < 3_500) return;
+    const wantVisitors = Boolean(
+      opts?.includeVisitors
+      || !this.lastVisitorsFetchAt
+      || (Date.now() - this.lastVisitorsFetchAt >= 30_000),
+    );
+    if (!force && !opts?.includeVisitors && Date.now() - (this.lastActivityFetchAt || 0) < 3_500) return;
     if (this.activityBusy) return;
     this.activityBusy = true;
     this.lastActivityFetchAt = Date.now();
     try {
+      const activityUrl = SITE + "/m/obsidian-sync?obsidian=index-v1&activity=1" + (wantVisitors ? "&visitors=1" : "");
       const response = await this.timedSiteRequest({
-        url: SITE + "/m/obsidian-sync?obsidian=index-v1&activity=1",
+        url: activityUrl,
         method: "GET",
         headers: this.authHeaders(token),
         throw: false,
@@ -10033,9 +10401,34 @@ module.exports = class FlightClubMarkdown extends Plugin {
         this.activityLastSuccessAt = Date.now();
         this.activityWeakNetwork = false;
         const next = response.json.activity;
-        if (JSON.stringify(this.workspaceActivity || []) !== JSON.stringify(next)) {
-          this.workspaceActivity = next;
-          this.renderLiveBanner();
+        let visitorsChanged = false;
+        if (wantVisitors && Array.isArray(response.json.recentVisitors)) {
+          this.lastVisitorsFetchAt = Date.now();
+          const nextExact = Boolean(response.json.canSeeExactLastSeen ?? this.accountIsAdmax);
+          const nextVisitors = response.json.recentVisitors;
+          const prevVisSig = JSON.stringify([this.canSeeExactLastSeen, this.recentVaultVisitors || []]);
+          const nextVisSig = JSON.stringify([nextExact, nextVisitors]);
+          if (prevVisSig !== nextVisSig) {
+            this.canSeeExactLastSeen = nextExact;
+            this.recentVaultVisitors = nextVisitors;
+            visitorsChanged = true;
+          }
+        }
+        const stableSig = JSON.stringify(
+          next.map((r) => [
+            r.kind, r.slug, r.fileId || "", r.path || "", r.title || "",
+            (r.peers || []).map((p) => [
+              p.clientId || "", p.userId || "", p.name || "", p.source || "",
+              p.action || "", p.actionDetail || "", p.line || 0, Boolean(p.editing),
+              p.heading || "", p.canvasNodeId || "", p.canvasNodeLabel || "", Boolean(p.opsec),
+            ]),
+          ]),
+        );
+        const activityChanged = this._activityPayloadSig !== stableSig;
+        this.workspaceActivity = next;
+        if (activityChanged || visitorsChanged) {
+          this._activityPayloadSig = stableSig;
+          if (activityChanged) this.renderLiveBanner();
           this.refreshDockViews(true);
         }
         if (Array.isArray(response.json.recentDriveCommits) && response.json.recentDriveCommits.length) {
@@ -21043,15 +21436,16 @@ module.exports = class FlightClubMarkdown extends Plugin {
     const onlineRooms = hasToken && (this.workspaceActivity?.length || this.sharedPeers?.length)
       ? this.dedupeOnlineRooms(this.workspaceActivity, this.sharedPeers, file, sharedPath)
       : [];
-    const uniqueOnlineCount = (() => {
-      const seen = new Set();
-      for (const p of activeDocPeers) seen.add(p.userId || p.clientId || p.name);
-      if (showAllOnline) {
-        for (const r of onlineRooms) for (const p of r.peers || []) seen.add(p.userId || p.clientId || p.name);
-      }
-      if (hasToken && this.accountVerified) seen.add(this.vaultConfig?.pairedUserId || this.clientId || "self");
-      return seen.size;
-    })();
+    const unifiedPresence = this.buildUnifiedOnlinePeople({
+      file,
+      activeLiveTarget,
+      sharedPath,
+      activeDocPeers,
+      onlineRooms,
+      showAllOnline,
+      hasToken,
+    });
+    const uniqueOnlineCount = showAllOnline ? unifiedPresence.allCount : unifiedPresence.hereCount;
     const pausedLiveEditsList = this.getPausedLiveEditsList?.() || [];
     const pausedLiveEditsCount = pausedLiveEditsList.length;
     const unrevTotal = this.totalUnreviewedUpdateCount?.() || 0;
@@ -21287,6 +21681,9 @@ module.exports = class FlightClubMarkdown extends Plugin {
         }
         btn.createSpan({ text: tLabel, cls: "fc-seg-tab-label" });
         btn.addEventListener("click", () => {
+          if (tId === "collab" && (!this.lastVisitorsFetchAt || Date.now() - this.lastVisitorsFetchAt >= 15_000)) {
+            void this.fetchWorkspaceActivity?.(true, { includeVisitors: true });
+          }
           if (tId !== activeTab) onTabChange(tId);
         });
       }
@@ -21349,10 +21746,13 @@ module.exports = class FlightClubMarkdown extends Plugin {
       ] : activeTab === "collab" ? [
         liveMode.state, liveMode.label, Boolean(this.liveModeChanging),
         Boolean(this.vaultConfig.liveHeroCollapsed), Boolean(this.vaultConfig.radarCollapsed),
+        Boolean(this.vaultConfig.recentVisitorsCollapsed), Boolean(this.recentVisitorsShowAll),
+        Boolean(this.activityWeakNetwork), Boolean(this.canSeeExactLastSeen),
         showAllOnline, this.liveRev || 0, activeLiveTarget?.key || "", sharedPath || "", sharedFileId || "",
         this.selfLivePeer ? [this.selfLivePeer.name, this.selfLivePeer.line, this.selfLivePeer.actionDetail, this.selfLivePeer.canvasNodeId, this.selfLivePeer.heading] : null,
         activeDocPeers.map(p => [p.clientId || p.userId, p.name, p.line, p.col, p.action, p.editing, p.actionDetail, p.source, p.color, p.canvasNodeId, p.canvasNodeLabel, p.heading]),
         onlineRooms.map(r => [r.slug, r.fileId || "", r.title, (r.peers || []).map(p => [p.clientId || p.userId, p.name, p.source, p.action, p.actionDetail, p.line, p.editing, p.color, p.canvasNodeId, p.canvasNodeLabel, p.heading])]),
+        (this.recentVaultVisitors || []).map(v => [v.userId, v.name, Boolean(v.isOnline), v.lastSeenAt || "", v.lastSeenBucket || "", v.lastDocTitle || "", Boolean(v.opsec)]),
         (this.sharedPeers || []).map(p => [p.userId, p.name, p.fileId, p.path, p.editing, p.actionDetail]),
         this.historyStateKey || "",
       ] : [
@@ -21958,12 +22358,24 @@ module.exports = class FlightClubMarkdown extends Plugin {
         }
       } else if (activeTab === "collab") {
         // ── TAB 2: СПІВПРАЦЯ ────────────────────────────────────────────────────
-        const totalOnlinePeers = onlineRooms.reduce((sum, r) => sum + ((r.peers || []).length), 0);
         const radarCollapsed = Boolean(this.vaultConfig.radarCollapsed);
         const liveHeroCollapsed = Boolean(this.vaultConfig.liveHeroCollapsed);
+        const recentCollapsed = Boolean(this.vaultConfig.recentVisitorsCollapsed);
+        const canSeeExactLastSeen = Boolean(this.canSeeExactLastSeen && this.accountIsAdmax);
+        const onlineUserIds = new Set(
+          unifiedPresence.allEntries
+            .map((e) => e.peer?.userId)
+            .filter(Boolean),
+        );
+        if (hasToken && this.accountVerified && this.vaultConfig?.pairedUserId) {
+          onlineUserIds.add(this.vaultConfig.pairedUserId);
+        }
+        const offlineVisitors = (this.recentVaultVisitors || []).filter(
+          (v) => v && v.userId && !v.isOnline && !onlineUserIds.has(v.userId),
+        );
 
-        // 1) Presence & Vault Activity Card at the top (ALWAYS visible when signed in, including .base / Gantt views!)
-        if (!platform && !isArchiveActive && (hasToken || file || sharedPath || activeDocPeers.length > 0 || (showAllOnline && onlineRooms.length > 0))) {
+        // 1) Unified Presence & Vault Activity Card (ZERO duplication: 1 person = 1 row with live location inline)
+        if (!platform && !isArchiveActive && (hasToken || file || sharedPath || unifiedPresence.allCount > 0 || offlineVisitors.length > 0)) {
           const radarCard = bodySlot.createDiv({
             cls: "fc-deck-card fc-deck-card-live fc-presence-top-card" + (radarCollapsed ? " is-collapsed" : ""),
             attr: { "data-collapsed": String(radarCollapsed) },
@@ -21971,10 +22383,10 @@ module.exports = class FlightClubMarkdown extends Plugin {
           const radarHead = radarCard.createDiv({ cls: "fc-deck-header fc-deck-header-collapsible" });
           radarHead.createEl("h4", {
             text: showAllOnline
-              ? `Онлайн у вольті (${uniqueOnlineCount})`
-              : activeDocPeers.length > 0
-                ? `Зараз у документі (${activeDocPeers.length + 1})`
-                : activeLiveTarget || sharedPath
+              ? `Онлайн у вольті (${unifiedPresence.allCount})`
+              : unifiedPresence.hereCount > 1
+                ? `Зараз у документі (${unifiedPresence.hereCount})`
+                : unifiedPresence.hereCount === 1
                   ? "Зараз у документі (1 · ви)"
                   : "Зараз у документі",
             cls: "fc-presence-heading",
@@ -21985,16 +22397,17 @@ module.exports = class FlightClubMarkdown extends Plugin {
             attr: {
               type: "button",
               "data-fc-online-refresh": "",
-              title: "Оновити список учасників онлайн",
-              "aria-label": "Оновити список учасників онлайн",
+              title: "Оновити онлайн та останні візити",
+              "aria-label": "Оновити онлайн та останні візити",
             },
           });
           const refSvg = doc?.createElementNS ? fcUiIconSvg("sync", doc, 12) : null;
           if (refSvg) refreshOnlineBtn.append(refSvg);
           refreshOnlineBtn.addEventListener("click", (e) => {
             e.stopPropagation();
-            void this.sendVaultHeartbeat?.(true);
-            void this.fetchWorkspaceActivity?.(true);
+            void Promise.resolve(this.sendVaultHeartbeat?.(true)).finally(() => {
+              if (this.alive) void this.fetchWorkspaceActivity?.(true, { includeVisitors: true });
+            });
           });
           const allLbl = radarHeadRight.createEl("label", {
             cls: "fc-presence-all-toggle",
@@ -22055,191 +22468,262 @@ module.exports = class FlightClubMarkdown extends Plugin {
             });
           }
 
-          if (hasToken && this.accountVerified) {
-            const selfPeer = this.selfLivePeer || {
-              name: this.vaultConfig.pairedUser || "Ви",
-              userId: this.vaultConfig.pairedUserId,
-              avatarUrl: this.accountAvatarUrl,
-              roleLabel: this.vaultConfig.pairedRole || "Учасник",
-              hub: this.vaultConfig.pairedHub || null,
-              color: "#10b981",
-            };
-            const selfCard = radarBody.createDiv({ cls: "fc-peer-card fc-peer-card-self" });
-            const sTop = selfCard.createDiv({ cls: "fc-peer-top" });
-            const sId = sTop.createDiv({ cls: "fc-peer-identity" });
-            addAvatar(sId, selfPeer);
-            const sNameWrap = sId.createDiv();
-            sNameWrap.createEl("strong", { text: `${selfPeer.name} (Ви)` });
-            sNameWrap.createEl("div", {
-              cls: "fc-deck-row-meta",
-              text: ["Цей Obsidian", selfPeer.roleLabel, selfPeer.hub].filter(Boolean).join(" · "),
+          if (unifiedPresence.entries.length > 0) {
+            const unifiedList = radarBody.createDiv({
+              cls: "fc-presence-unified-list",
+              attr: showAllOnline ? { "data-fc-online-rooms": "" } : { "data-fc-online-here": "" },
             });
-            const sAct = this.describePeerActivity(selfPeer, isCanvasFile);
-            const sActRow = selfCard.createDiv({ cls: "fc-peer-activity" + (sAct.editing ? " is-editing" : "") });
-            const sActStatus = sActRow.createSpan({ cls: "fc-peer-activity-status" });
-            sActStatus.createSpan({ cls: "fc-live-state-dot" + (sAct.editing ? " is-editing" : ""), attr: { "aria-hidden": "true" } });
-            sActStatus.createSpan({
-              text: selfPeer.actionDetail
-                ? sAct.text
-                : isBaseFile
-                  ? `У базі «${file?.basename || "Base"}»`
-                  : (this.vaultConfig.liveEnabled ? (isCanvasFile ? "Canvas Live активний" : "Live Edit активний") : "Live Edit призупинено (локально)"),
-            });
-          }
-
-          for (const peer of activeDocPeers) {
-            const pCard = radarBody.createDiv({ cls: "fc-peer-card" + (peer.opsec ? " is-opsec" : "") });
-            if (peer.color) pCard.style.borderLeft = `2px solid ${peer.color}`;
-            const pTop = pCard.createDiv({ cls: "fc-peer-top" });
-            const pId = pTop.createDiv({ cls: "fc-peer-identity" });
-            addAvatar(pId, peer);
-            const pNameWrap = pId.createDiv();
-            const profUrl = userProfileUrl(peer.userId);
-            const isSameUser = peer.userId && peer.userId === this.vaultConfig.pairedUserId;
-            const suffix = peer.clientId === this.clientId ? " (ви)" : isSameUser ? " (інший пристрій)" : "";
-            const titleLine = pNameWrap.createDiv({ cls: "fc-peer-title-row" });
-            if (profUrl) {
-              const pLink = titleLine.createEl("a", {
-                text: `${peer.name}${suffix} ↗`,
-                cls: "fc-peer-name-link",
-                attr: { href: profUrl, target: "_blank", rel: "noopener noreferrer", title: `Профіль ${peer.name}` },
-              });
-              pLink.addEventListener("click", (e) => e.stopPropagation());
-            } else if (!peer.opsec) {
-              titleLine.createEl("strong", { text: `${peer.name}${suffix}` });
-            }
-            if (peer.opsec) titleLine.createSpan({ cls: "fc-opsec-badge", text: "OPSEC" });
-            titleLine.createSpan({ text: "Тут", cls: "fc-online-here-pill" });
-            pNameWrap.createEl("div", {
-              text: `${peer.source === "web" ? "Сайт" : "Obsidian"} · ${peer.roleLabel || (peer.editing ? "Редагує" : "Учасник")}${peer.hub ? " · " + peer.hub : ""}`,
-              cls: "fc-deck-row-meta",
-            });
-
-            const pAct = this.describePeerActivity(peer, isCanvasFile);
-            const actRow = pCard.createDiv({ cls: "fc-peer-activity" + (pAct.editing ? " is-editing" : "") });
-            const actStatus = actRow.createSpan({ cls: "fc-peer-activity-status" });
-            actStatus.createSpan({ cls: "fc-live-state-dot" + (pAct.editing ? " is-editing" : ""), attr: { "aria-hidden": "true" } });
-            actStatus.createSpan({ text: `${pAct.text}${pAct.heading ? ` · § ${pAct.heading}` : ""}` });
-
-            if (activeLiveTarget) {
-              const actBtns = actRow.createDiv({ cls: "fc-deck-grid fc-peer-action-btns" });
-              fcAppendButton(actBtns, {
-                text: isCanvasFile ? (pAct.canvasNodeLabel || "У Canvas") : `Ряд. ${pAct.line || peer.line || 1}`,
-                icon: isCanvasFile ? "canvas" : "eye",
-                cls: "fc-deck-btn fc-teleport-btn",
-                attr: { "data-fc-jump-peer": peer.clientId || peer.userId || peer.name || "peer" },
-                onClick: () => void this.jumpToPeerCursor(peer, file),
-              });
-              if (profUrl) {
-                fcAppendButton(actBtns, {
-                  text: "Профіль",
-                  icon: "external",
-                  cls: "fc-deck-btn",
-                  attr: { title: profUrl },
-                  onClick: () => this.openSite(profUrl),
-                });
-              }
-              fcBalanceGrid(actBtns);
-            }
-          }
-
-          if (showAllOnline && onlineRooms.length > 0) {
-            const roomsWrap = radarBody.createDiv({ cls: "fc-online-rooms-embed", attr: { "data-fc-online-rooms": "" } });
-            const roomsSubHead = roomsWrap.createDiv({ cls: "fc-online-subhead" });
-            roomsSubHead.createSpan({ text: `Зараз онлайн у документах (${totalOnlinePeers})` });
-            const list = roomsWrap.createEl("ul", { cls: "fc-workspace-activity-list fc-online-rooms-list" });
-            for (const room of onlineRooms) {
-              const roomIsCanvas = /\.canvas$/i.test(String(room.path || room.title || ""));
-              const isCurrent = Boolean(
-                (room.slug && room.slug === this.liveSlug) ||
-                (room.kind === "drive" && room.fileId && (this.liveSession?.fileId === room.fileId || this.resolveDriveIdForFile?.(file) === room.fileId)) ||
-                (room.kind === "shared" && room.path && sharedPath === room.path)
-              );
-              const li = list.createEl("li", { cls: "fc-online-room" + (isCurrent ? " is-current" : "") });
-              const roomTop = li.createDiv({ cls: "fc-online-room-head" });
-              const roomTitleBtn = roomTop.createEl("button", {
-                text: room.title || room.path || room.slug,
-                cls: "fc-online-room-title",
-                attr: { type: "button", title: isCurrent ? "Ви вже в цьому документі" : `Відкрити ${room.path || room.title || room.slug}` },
-              });
-              roomTitleBtn.addEventListener("click", () => {
-                const firstPeer = (room.peers || []).find((p) => p.clientId !== this.clientId) || (room.peers || [])[0] || null;
-                void this.teleportToOnlinePeer(room, firstPeer);
-              });
-              const roomHeadRight = roomTop.createDiv({ cls: "fc-online-room-actions" });
-              if (isCurrent) roomHeadRight.createSpan({ text: "Тут", cls: "fc-online-here-pill" });
-              if (room.kind === "drive" && room.fileId) {
-                const gDriveUrl = driveOpenUrlForPath(room.fileId, room.path);
-                const webUrl = `${SITE}/markdown?view=vault&file=${encodeURIComponent(room.fileId)}&edit=1`;
-                const docsBtn = roomHeadRight.createEl("button", { text: "Docs", cls: "fc-online-mini-link", attr: { type: "button", title: gDriveUrl } });
-                docsBtn.addEventListener("click", (e) => { e.stopPropagation(); this.openSite(gDriveUrl); });
-                const vaultBtn = roomHeadRight.createEl("button", { text: "Vault", cls: "fc-online-mini-link", attr: { type: "button", title: webUrl } });
-                vaultBtn.addEventListener("click", (e) => { e.stopPropagation(); this.openSite(webUrl); });
-              }
-
-              const peersBox = li.createDiv({ cls: "fc-online-peer-list" });
-              for (const peer of room.peers || []) {
-                const isSelfClient = Boolean(peer.clientId && peer.clientId === this.clientId);
-                const isSameUser = Boolean(!isSelfClient && peer.userId && peer.userId === this.vaultConfig.pairedUserId);
-                const pInfo = this.describePeerActivity(peer, roomIsCanvas);
-                const pRow = peersBox.createDiv({
-                  cls: "fc-online-peer-row" + (pInfo.editing ? " is-editing" : "") + (isSelfClient ? " is-self" : ""),
-                });
-                if (peer.color) pRow.style.borderLeftColor = peer.color;
-                addAvatar(pRow, peer);
-                const pMain = pRow.createDiv({ cls: "fc-online-peer-main" });
-                const pIdentity = pMain.createDiv({ cls: "fc-online-peer-who" });
-                pIdentity.createSpan({ cls: "fc-live-state-dot" + (pInfo.editing ? " is-editing" : ""), attr: { "aria-hidden": "true" } });
-                const suffix = isSelfClient ? " (ви)" : isSameUser ? " (інший пристрій)" : "";
-                pIdentity.createEl("strong", { text: `${peer.name || "Учасник"}${suffix}`, cls: "fc-online-peer-name" });
-                pIdentity.createSpan({ text: peer.source === "web" ? "Сайт" : "Obsidian", cls: "fc-online-source-pill" });
-                const statusMeta = [pInfo.text, pInfo.heading ? `§ ${pInfo.heading}` : "", peer.roleLabel || "", peer.hub || ""].filter(Boolean).join(" · ");
-                pMain.createEl("div", { text: statusMeta, cls: "fc-online-peer-status" + (pInfo.editing ? " is-editing" : "") });
-                const teleportBtn = pRow.createEl("button", {
-                  text: isCurrent
-                    ? (roomIsCanvas ? (pInfo.canvasNodeLabel || "Фокус") : `Ряд. ${pInfo.line || 1}`)
-                    : (roomIsCanvas ? "У Canvas" : (pInfo.line ? `Ряд. ${pInfo.line}` : "Перейти")),
-                  cls: "fc-deck-btn fc-teleport-btn",
-                  attr: { type: "button", "data-fc-teleport-peer": peer.clientId || peer.userId || peer.name || "peer" },
-                });
-                teleportBtn.addEventListener("click", (e) => { e.stopPropagation(); void this.teleportToOnlinePeer(room, peer); });
-                pRow.addEventListener("click", () => void this.teleportToOnlinePeer(room, peer));
-              }
-            }
-          }
-
-          if (!showAllOnline && onlineRooms.length > 0) {
-            const otherPeers = onlineRooms
-              .filter((r) => !(
-                (r.slug && r.slug === this.liveSlug) ||
-                (r.kind === "drive" && r.fileId && (this.liveSession?.fileId === r.fileId || this.resolveDriveIdForFile?.(file) === r.fileId)) ||
-                (r.kind === "shared" && r.path && sharedPath === r.path)
-              ))
-              .reduce((sum, r) => sum + ((r.peers || []).length), 0);
-            if (otherPeers > 0) {
-              const showAllHint = fcAppendButton(radarBody, {
-                text: `Ще ${otherPeers} онлайн в інших документах · Показати всіх`,
-                icon: "collab",
-                cls: "fc-deck-btn fc-presence-show-all-btn",
-                onClick: () => {
-                  this.vaultConfig.presenceShowAll = true;
-                  void this.persist().catch(() => {});
-                  this.liveBannerSignature = null;
-                  this.renderLiveBanner();
-                  this.refreshDockViews(true);
+            for (const entry of unifiedPresence.entries) {
+              const peer = entry.peer;
+              const room = entry.room;
+              const roomIsCanvas = Boolean(room?.isCanvas);
+              const pAct = this.describePeerActivity(peer, roomIsCanvas);
+              const profUrl = entry.isSelf ? null : userProfileUrl(peer.userId);
+              const personCard = unifiedList.createDiv({
+                cls: "fc-peer-card fc-presence-person"
+                  + (entry.isSelf ? " fc-peer-card-self" : "")
+                  + (entry.isHere ? " is-here" : " is-away")
+                  + (pAct.editing ? " is-editing" : "")
+                  + (peer.opsec ? " is-opsec" : ""),
+                attr: {
+                  "data-fc-online-person": peer.userId || peer.clientId || peer.name || "peer",
                 },
               });
-              void showAllHint;
+              if (!entry.isSelf && peer.color) personCard.style.borderLeft = `2px solid ${peer.color}`;
+
+              // Top row: avatar + name + status/source badges + role/hub
+              const pTop = personCard.createDiv({ cls: "fc-peer-top" });
+              const pId = pTop.createDiv({ cls: "fc-peer-identity" });
+              addAvatar(pId, peer);
+              const pNameWrap = pId.createDiv({ cls: "fc-peer-name-wrap" });
+              const titleLine = pNameWrap.createDiv({ cls: "fc-peer-title-row" });
+              if (entry.isSelf) {
+                titleLine.createEl("strong", { text: `${peer.name || "Ви"} (Ви)` });
+              } else if (profUrl) {
+                const pLink = titleLine.createEl("a", {
+                  text: `${peer.name} ↗`,
+                  cls: "fc-peer-name-link",
+                  attr: { href: profUrl, target: "_blank", rel: "noopener noreferrer", title: `Профіль ${peer.name}` },
+                });
+                pLink.addEventListener("click", (e) => e.stopPropagation());
+              } else if (!peer.opsec) {
+                titleLine.createEl("strong", { text: peer.name || "Учасник" });
+              }
+              if (peer.opsec) titleLine.createSpan({ cls: "fc-opsec-badge", text: "OPSEC" });
+              if (entry.isHere) titleLine.createSpan({ text: "Тут", cls: "fc-online-here-pill" });
+              const sourceLabel = entry.isSelf
+                ? "Цей Obsidian"
+                : peer.source === "web"
+                  ? "Сайт"
+                  : peer.source === "obsidian-mobile"
+                    ? "Obsidian Mobile"
+                    : "Obsidian";
+              pNameWrap.createEl("div", {
+                cls: "fc-deck-row-meta",
+                text: [sourceLabel, peer.roleLabel || (peer.editing ? "Редагує" : ""), peer.hub || ""].filter(Boolean).join(" · "),
+              });
+
+              // Location row: exact document title + Docs / Vault links right inside the SAME person entry
+              if (room && room.title && room.title !== "Obsidian Vault") {
+                const locRow = personCard.createDiv({ cls: "fc-presence-location-row" });
+                const locBtn = locRow.createEl("button", {
+                  text: room.title,
+                  cls: "fc-online-room-title fc-presence-doc-btn",
+                  attr: {
+                    type: "button",
+                    title: entry.isHere ? `Поточний документ: ${room.path || room.title}` : `Перейти до ${room.path || room.title}`,
+                  },
+                });
+                locBtn.addEventListener("click", (e) => {
+                  e.stopPropagation();
+                  if (!entry.isSelf) {
+                    if (entry.isHere && activeLiveTarget) void this.jumpToPeerCursor(peer, file);
+                    else void this.teleportToOnlinePeer(room, peer);
+                  } else if (room.isGantt && typeof this.activateZoneGraphView === "function") {
+                    void this.activateZoneGraphView("domains", { layout: "gantt" });
+                  }
+                });
+                if (room.kind === "drive" && room.fileId) {
+                  const locActions = locRow.createDiv({ cls: "fc-online-room-actions" });
+                  const gDriveUrl = driveOpenUrlForPath(room.fileId, room.path);
+                  const webUrl = `${SITE}/markdown?view=vault&file=${encodeURIComponent(room.fileId)}&edit=1`;
+                  const docsBtn = locActions.createEl("button", { text: "Docs", cls: "fc-online-mini-link", attr: { type: "button", title: gDriveUrl } });
+                  docsBtn.addEventListener("click", (e) => { e.stopPropagation(); this.openSite(gDriveUrl); });
+                  const vaultBtn = locActions.createEl("button", { text: "Vault", cls: "fc-online-mini-link", attr: { type: "button", title: webUrl } });
+                  vaultBtn.addEventListener("click", (e) => { e.stopPropagation(); this.openSite(webUrl); });
+                }
+              }
+
+              // Activity + compact 1-click teleport (for remote peers only — zero redundant button for self)
+              const actRow = personCard.createDiv({ cls: "fc-peer-activity fc-presence-act-row" + (pAct.editing ? " is-editing" : "") });
+              const actStatus = actRow.createSpan({ cls: "fc-peer-activity-status" });
+              actStatus.createSpan({ cls: "fc-live-state-dot" + (pAct.editing ? " is-editing" : " is-live"), attr: { "aria-hidden": "true" } });
+              const selfFallbackStatus = room?.isGantt
+                ? "переглядає Gantt View"
+                : room?.isBase
+                  ? `працює у базі «${room.title}»`
+                  : (this.vaultConfig.liveEnabled ? (roomIsCanvas ? "Canvas Live активний" : "Live Edit активний") : "Live Edit призупинено (локально)");
+              const statusCopy = entry.isSelf
+                ? (peer.actionDetail ? `${pAct.text}${pAct.heading ? ` · § ${pAct.heading}` : ""}` : selfFallbackStatus)
+                : `${pAct.text}${pAct.heading ? ` · § ${pAct.heading}` : ""}`;
+              actStatus.createSpan({ text: statusCopy });
+
+              if (!entry.isSelf) {
+                const jumpLabel = entry.isHere
+                  ? (roomIsCanvas ? (pAct.canvasNodeLabel || "У Canvas") : `Ряд. ${pAct.line || peer.line || 1}`)
+                  : (roomIsCanvas ? "У Canvas" : (pAct.line ? `Ряд. ${pAct.line}` : "Перейти"));
+                const jumpBtn = actRow.createEl("button", {
+                  text: jumpLabel,
+                  cls: "fc-deck-btn fc-teleport-btn fc-presence-jump-btn",
+                  attr: {
+                    type: "button",
+                    "data-fc-teleport-peer": peer.clientId || peer.userId || peer.name || "peer",
+                    ...(entry.isHere ? { "data-fc-jump-peer": peer.clientId || peer.userId || peer.name || "peer" } : {}),
+                    title: entry.isHere ? "Перейти до курсора учасника" : `Відкрити «${room?.title || "документ"}»`,
+                  },
+                });
+                jumpBtn.addEventListener("click", (e) => {
+                  e.stopPropagation();
+                  if (entry.isHere && activeLiveTarget) void this.jumpToPeerCursor(peer, file);
+                  else void this.teleportToOnlinePeer(room, peer);
+                });
+              }
+
+              // Inline secondary device indicator if same user has another open device
+              if (entry.otherDevices?.length > 0) {
+                const extra = entry.otherDevices[0];
+                const extraBtn = personCard.createEl("button", {
+                  text: `+ ще пристрій · ${extra.room?.title || "інший документ"}${entry.otherDevices.length > 1 ? ` (+${entry.otherDevices.length - 1})` : ""}`,
+                  cls: "fc-presence-extra-device",
+                  attr: { type: "button" },
+                });
+                extraBtn.addEventListener("click", (e) => {
+                  e.stopPropagation();
+                  void this.teleportToOnlinePeer(extra.room, extra.peer);
+                });
+              }
             }
           }
 
-          if (activeDocPeers.length === 0 && !(showAllOnline && onlineRooms.length > 0)) {
+          if (!showAllOnline && unifiedPresence.awayCount > 0) {
+            const showAllHint = fcAppendButton(radarBody, {
+              text: `Ще ${unifiedPresence.awayCount} онлайн в інших документах · Показати всіх`,
+              icon: "collab",
+              cls: "fc-deck-btn fc-presence-show-all-btn",
+              onClick: () => {
+                this.vaultConfig.presenceShowAll = true;
+                void this.persist().catch(() => {});
+                this.liveBannerSignature = null;
+                this.renderLiveBanner();
+                this.refreshDockViews(true);
+              },
+            });
+            void showAllHint;
+          }
+
+          const hasOtherOnline = unifiedPresence.allEntries.some((e) => !e.isSelf);
+          if (!hasOtherOnline) {
             radarBody.createEl("p", {
               text: hasToken && this.accountVerified
-                ? "Інших учасників у вольті зараз не видно. Щойно колега відкриє Obsidian або документ, він з’явиться тут із кнопкою переходу."
+                ? "Інших учасників онлайн зараз немає."
                 : "Підключіть акаунт FlightClub, щоб бачити учасників у реальному часі.",
-              cls: "fc-deck-sub",
+              cls: "fc-deck-sub fc-presence-empty-note",
             });
+          }
+
+          // Collapsible "Останні у вольті" (Recent Vault Visitors — ADMAX exact time, non-ADMAX site bucket labels)
+          if (hasToken && this.accountVerified && offlineVisitors.length > 0) {
+            const recWrap = radarBody.createDiv({
+              cls: "fc-recent-visitors-block" + (recentCollapsed ? " is-collapsed" : ""),
+              attr: { "data-fc-recent-visitors": "", "data-collapsed": String(recentCollapsed) },
+            });
+            const recHead = recWrap.createDiv({ cls: "fc-recent-visitors-head" });
+            recHead.createSpan({
+              text: `Останні у вольті (${offlineVisitors.length})`,
+              cls: "fc-online-subhead",
+            });
+            const recBody = recWrap.createDiv({ cls: "fc-recent-visitors-list" });
+            if (recentCollapsed) recBody.hidden = true;
+            const recToggleBtn = fcAppendChevronCollapseBtn(recHead, {
+              key: "recent-visitors",
+              collapsed: recentCollapsed,
+              title: recentCollapsed ? "Показати останні візити" : "Згорнути останні візити",
+              onClick: (e) => {
+                e.stopPropagation();
+                const nextRec = !this.vaultConfig.recentVisitorsCollapsed;
+                this.vaultConfig.recentVisitorsCollapsed = nextRec;
+                recWrap.classList?.toggle?.("is-collapsed", nextRec);
+                recWrap.setAttribute?.("data-collapsed", String(nextRec));
+                recBody.hidden = nextRec;
+                const lbl = nextRec ? "Показати останні візити" : "Згорнути останні візити";
+                recToggleBtn.setAttribute?.("aria-expanded", String(!nextRec));
+                recToggleBtn.setAttribute?.("aria-label", lbl);
+                recToggleBtn.setAttribute?.("title", lbl);
+                void this.persist().catch(() => {});
+                if (!nextRec && (!this.lastVisitorsFetchAt || Date.now() - this.lastVisitorsFetchAt >= 15_000)) {
+                  void this.fetchWorkspaceActivity?.(true, { includeVisitors: true });
+                }
+                this.refreshDockViews(true);
+              },
+            });
+
+            const shownVisitors = this.recentVisitorsShowAll ? offlineVisitors : offlineVisitors.slice(0, 5);
+            for (const v of shownVisitors) {
+              const vRow = recBody.createDiv({
+                cls: "fc-recent-visitor-row" + (v.opsec ? " is-opsec" : ""),
+                attr: { "data-fc-recent-visitor": v.userId },
+              });
+              addAvatar(vRow, v);
+              const vMain = vRow.createDiv({ cls: "fc-recent-visitor-main" });
+              const vNameLine = vMain.createDiv({ cls: "fc-peer-title-row" });
+              const vProfUrl = userProfileUrl(v.userId);
+              if (vProfUrl) {
+                const vLink = vNameLine.createEl("a", {
+                  text: v.name || "Учасник",
+                  cls: "fc-peer-name-link fc-recent-visitor-name",
+                  attr: { href: vProfUrl, target: "_blank", rel: "noopener noreferrer", title: `Профіль ${v.name}` },
+                });
+                vLink.addEventListener("click", (e) => e.stopPropagation());
+              } else {
+                vNameLine.createEl("strong", { text: v.name || "Учасник", cls: "fc-recent-visitor-name" });
+              }
+              if (v.opsec) vNameLine.createSpan({ cls: "fc-opsec-badge", text: "OPSEC" });
+              const vMetaBits = [
+                v.roleLabel || "",
+                v.hub || "",
+                canSeeExactLastSeen && v.lastDocTitle ? v.lastDocTitle : "",
+              ].filter(Boolean);
+              if (vMetaBits.length) {
+                vMain.createEl("div", { cls: "fc-deck-row-meta fc-recent-visitor-meta", text: vMetaBits.join(" · ") });
+              }
+              const fmt = fcFormatVaultVisitorTime(v, canSeeExactLastSeen);
+              const timeWrap = vRow.createDiv({
+                cls: "fc-recent-visitor-time" + (fmt.exact ? " is-exact" : ""),
+                attr: {
+                  title: fmt.title,
+                  "data-fc-last-seen-mode": fmt.exact ? "exact" : "bucket",
+                  "data-fc-last-seen-bucket": v.lastSeenBucket || "never",
+                },
+              });
+              if (fmt.exact) {
+                timeWrap.createSpan({ text: fmt.clock, cls: "fc-recent-visitor-clock" });
+                if (fmt.relative) timeWrap.createSpan({ text: fmt.relative, cls: "fc-recent-visitor-rel" });
+              } else {
+                timeWrap.createSpan({ text: fmt.text, cls: "fc-recent-visitor-bucket" });
+              }
+            }
+
+            if (offlineVisitors.length > 5) {
+              const moreBtn = recBody.createEl("button", {
+                text: this.recentVisitorsShowAll ? "Згорнути список" : `Показати ще ${offlineVisitors.length - 5}`,
+                cls: "fc-text-btn fc-recent-visitors-more",
+                attr: { type: "button", "data-fc-recent-visitors-more": "" },
+              });
+              moreBtn.addEventListener("click", () => {
+                this.recentVisitorsShowAll = !this.recentVisitorsShowAll;
+                this.refreshDockViews(true);
+              });
+            }
           }
         }
 
