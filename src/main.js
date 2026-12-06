@@ -9,7 +9,7 @@ const { MarkdownView, Menu, Modal, Notice, Platform, Plugin, TFile, TFolder, req
 /*__FC_PLUGIN_UPDATE__*/
 /*__FC_MARKDOWN_MEDIA__*/
 /*__FC_MARKDOWN_DIFF__*/
-const PLUGIN_VERSION = "1.17.6";
+const PLUGIN_VERSION = "1.17.7";
 const SHARED_FOLDER = "FlightClub Shared/";
 const SYNC_ARCHIVE_PREFIX = "FlightClub Sync Archive";
 const SYNC_ARCHIVE_PATH_RE = /^(?:(?:інше|other)\/)?(?:00\s+)?FlightClub Sync Archive(?:\/|$)/iu;
@@ -3442,6 +3442,7 @@ function fcBuildMarkdownTaskLine({ prefix = "- ", done = false, text = "", assig
 function fcParseMarkdownTasks(content, filePath = "", projectTitle = "") {
   const lines = String(content || "").replace(/\r\n?/g, "\n").split("\n");
   const tasks = [];
+  const ancestorStack = [];
   let inFrontmatter = lines[0]?.trim() === "---";
   let inFence = false;
   for (let i = 0; i < lines.length; i++) {
@@ -3454,11 +3455,21 @@ function fcParseMarkdownTasks(content, filePath = "", projectTitle = "") {
     if (inFrontmatter) continue;
     if (/^```|^~~~/.test(trimmed)) {
       inFence = !inFence;
+      ancestorStack.length = 0;
       continue;
     }
     if (inFence) continue;
+    if (/^#{1,6}\s/.test(trimmed)) {
+      ancestorStack.length = 0;
+    }
     const m = FC_MD_TASK_LINE_RE.exec(raw);
     if (!m) continue;
+    const bulletHead = m[1].replace(/(?:[-*+]|\d+[.)])\s+$/, "");
+    const indentPart = bulletHead.includes(">")
+      ? bulletHead.replace(/^(?:[ ]*>[ ]?)+/, "")
+      : bulletHead;
+    let indent = 0;
+    for (let k = 0; k < indentPart.length; k++) indent += indentPart[k] === "\t" ? 4 : 1;
     const done = /^[xXхХ]$/.test(m[2]);
     let body = m[4].trim();
     let assignee = "";
@@ -3558,12 +3569,23 @@ function fcParseMarkdownTasks(content, filePath = "", projectTitle = "") {
     // Strip completion date marker (e.g. ✅ 2026-12-02) from display text
     body = body.replace(/✅\s*\d{4}-\d{2}-\d{2}/gu, " ").replace(/\s+/g, " ").trim();
     const dueMs = dueDate ? Date.parse(`${dueDate}T12:00:00Z`) : null;
-    tasks.push({
+    while (ancestorStack.length > 0 && ancestorStack[ancestorStack.length - 1].indent >= indent) {
+      ancestorStack.pop();
+    }
+    const parentEntry = ancestorStack.length > 0 ? ancestorStack[ancestorStack.length - 1] : null;
+    const depth = parentEntry ? parentEntry.task.depth + 1 : 0;
+    const parentId = parentEntry ? parentEntry.task.id : null;
+    const taskObj = {
       id: `${filePath}:${i}`,
       filePath,
       projectTitle,
       line: i,
       prefix: m[1],
+      indent,
+      depth,
+      parentId,
+      subtaskIds: [],
+      descendantCount: 0,
       done,
       text: body || m[4].trim(),
       raw: raw,
@@ -3575,7 +3597,15 @@ function fcParseMarkdownTasks(content, filePath = "", projectTitle = "") {
       priority,
       blockRefTail,
       isMarked: Boolean(assignee || assigneeUserId || dueDate || markedByPriority || taskTagged),
-    });
+    };
+    if (parentEntry) {
+      parentEntry.task.subtaskIds.push(taskObj.id);
+      for (let a = 0; a < ancestorStack.length; a++) {
+        ancestorStack[a].task.descendantCount += 1;
+      }
+    }
+    ancestorStack.push({ task: taskObj, indent });
+    tasks.push(taskObj);
   }
   return tasks;
 }
@@ -16703,8 +16733,10 @@ module.exports = class FlightClubMarkdown extends Plugin {
       : 48;
     const ganttVisibleProps = new Set(Array.isArray(plugin.vaultConfig?.ganttVisibleProperties) ? plugin.vaultConfig.ganttVisibleProperties : []);
     const ganttExpandedTaskNotes = new Set();
+    const ganttExpandedSubtasks = new Set();
     const ganttCollapsedLanes = new Set();
     const ganttExpandedLanes = new Set();
+    const ganttCollapsedProjects = new Set();
     let ganttShowUndated = false;
     let ganttScrollTodayNext = physicsLayout === "gantt";
     let calendarMonthCursor = (() => {
@@ -18251,12 +18283,88 @@ module.exports = class FlightClubMarkdown extends Plugin {
 
         // Render collapsible sub-rows for Project Tasks + Timeline Task Dots!
         if (tasksExpanded) {
+          const taskById = new Map();
+          for (const item of noteTasks) taskById.set(item.id, item);
+          const countSubtreeStats = (rootTask) => {
+            let total = 0;
+            let doneCount = 0;
+            const queue = Array.isArray(rootTask.subtaskIds) ? [...rootTask.subtaskIds] : [];
+            const seen = new Set([rootTask.id]);
+            while (queue.length > 0) {
+              const cid = queue.shift();
+              if (!cid || seen.has(cid)) continue;
+              seen.add(cid);
+              const child = taskById.get(cid);
+              if (!child) continue;
+              total += 1;
+              if (child.done) doneCount += 1;
+              if (Array.isArray(child.subtaskIds) && child.subtaskIds.length) {
+                for (const gcid of child.subtaskIds) queue.push(gcid);
+              }
+            }
+            return { total, doneCount };
+          };
+          const isTaskHiddenByParent = (item) => {
+            let cur = item;
+            let guard = 0;
+            while (cur && cur.parentId && guard < 16) {
+              const parent = taskById.get(cur.parentId);
+              if (!parent) break;
+              if (!ganttExpandedSubtasks.has(parent.id)) return true;
+              cur = parent;
+              guard += 1;
+            }
+            return false;
+          };
+
           for (const task of noteTasks) {
+            if (isTaskHiddenByParent(task)) continue;
+            const depth = Number.isFinite(Number(task.depth)) ? Math.max(0, Math.min(4, Number(task.depth))) : 0;
+            const subtreeStats = countSubtreeStats(task);
+            const hasChildren = subtreeStats.total > 0;
+            const subExpanded = hasChildren && ganttExpandedSubtasks.has(task.id);
             const tRow = grid.createDiv({
-              cls: "fc-zgraph-gantt-task-row" + (task.done ? " is-done" : ""),
-              attr: { "data-fc-gantt-task-row": task.id },
+              cls: "fc-zgraph-gantt-task-row"
+                + (task.done ? " is-done" : "")
+                + (depth > 0 ? " is-subtask" : "")
+                + (hasChildren ? " has-subtasks" : ""),
+              attr: {
+                "data-fc-gantt-task-row": task.id,
+                ...(depth > 0 ? { "data-fc-task-depth": String(depth) } : {}),
+              },
             });
+            if (depth > 0) tRow.style?.setProperty?.("--fc-task-depth", String(depth));
             const tCell = tRow.createDiv({ cls: "fc-zgraph-gantt-task-cell" });
+            if (hasChildren) {
+              const subLabel = subExpanded
+                ? `Згорнути підзадачі (${subtreeStats.doneCount}/${subtreeStats.total})`
+                : `Розгорнути підзадачі (${subtreeStats.doneCount}/${subtreeStats.total})`;
+              const subBtn = tCell.createEl("button", {
+                cls: "fc-gantt-subtask-toggle" + (subExpanded ? " is-expanded" : ""),
+                attr: {
+                  type: "button",
+                  "data-fc-gantt-subtasks-toggle": task.id,
+                  "aria-expanded": String(subExpanded),
+                  "aria-label": subLabel,
+                  title: subLabel,
+                },
+              });
+              const tDoc = tCell?.ownerDocument;
+              const subSvg = tDoc && typeof tDoc.createElementNS === "function" ? fcUiIconSvg("chevronDown", tDoc, 12) : null;
+              if (subSvg) {
+                subSvg.setAttribute("class", "fc-ui-icon fc-gantt-subtask-chev");
+                subBtn.append(subSvg);
+              } else {
+                subBtn.createSpan({ text: subExpanded ? "▾" : "▸", cls: "fc-gantt-subtask-chev-fallback", attr: { "aria-hidden": "true" } });
+              }
+              subBtn.createSpan({ text: String(subtreeStats.total), cls: "fc-gantt-subtask-cnt" });
+              subBtn.addEventListener("click", (ev) => {
+                ev.stopPropagation();
+                if (ganttExpandedSubtasks.has(task.id)) ganttExpandedSubtasks.delete(task.id);
+                else ganttExpandedSubtasks.add(task.id);
+                renderGanttView();
+              });
+            }
             const cb = tCell.createEl("input", {
               cls: "fc-task-cb",
               attr: { type: "checkbox", "data-fc-task-checkbox": task.id, "aria-label": task.text },
@@ -18434,11 +18542,38 @@ module.exports = class FlightClubMarkdown extends Plugin {
         if (showProjects) {
           for (const proj of projectGroups) {
             if (emitted >= rowCap) break;
-            const pRow = grid.createDiv({ cls: "fc-zgraph-gantt-project-row" });
+            const pStateKey = `${z.id}::${proj.key}`;
+            const pCollapsed = ganttCollapsedProjects.has(pStateKey);
+            const pRow = grid.createDiv({
+              cls: "fc-zgraph-gantt-project-row" + (pCollapsed ? " is-collapsed" : ""),
+              attr: { "data-fc-gantt-project": pStateKey },
+            });
             pRow.style?.setProperty?.("--fc-z-color", z.color);
-            const pCell = pRow.createDiv({ cls: "fc-zgraph-gantt-project-cell" });
-            pCell.createSpan({ text: proj.label, cls: "fc-zgraph-gantt-project-title", attr: { title: proj.label } });
-            pCell.createSpan({ text: String(proj.items.length), cls: "fc-zgraph-gantt-project-cnt" });
+            const pBtn = pRow.createEl("button", {
+              cls: "fc-zgraph-gantt-project-cell fc-zgraph-gantt-project-btn",
+              attr: {
+                type: "button",
+                "data-fc-gantt-project-toggle": pStateKey,
+                "aria-expanded": String(!pCollapsed),
+                "aria-label": `${proj.label} (${proj.items.length})`,
+                title: `${pCollapsed ? "Розгорнути групу" : "Згорнути групу"}: ${proj.label}`,
+              },
+            });
+            const pDoc = pBtn?.ownerDocument;
+            const pSvg = pDoc && typeof pDoc.createElementNS === "function" ? fcUiIconSvg("chevronDown", pDoc, 13) : null;
+            if (pSvg) {
+              pSvg.setAttribute("class", "fc-ui-icon fc-gantt-project-chev");
+              pBtn.append(pSvg);
+            } else {
+              pBtn.createSpan({ text: pCollapsed ? "▸" : "▾", cls: "fc-gantt-project-chev-fallback", attr: { "aria-hidden": "true" } });
+            }
+            pBtn.createSpan({ text: proj.label, cls: "fc-zgraph-gantt-project-title", attr: { title: proj.label } });
+            pBtn.createSpan({ text: String(proj.items.length), cls: "fc-zgraph-gantt-project-cnt" });
+            pBtn.addEventListener("click", () => {
+              if (ganttCollapsedProjects.has(pStateKey)) ganttCollapsedProjects.delete(pStateKey);
+              else ganttCollapsedProjects.add(pStateKey);
+              renderGanttView();
+            });
             const pTrack = pRow.createDiv({ cls: "fc-zgraph-gantt-track" });
             appendGuidesToTrack(pTrack);
             const pBar = pTrack.createDiv({ cls: "fc-zgraph-gantt-project-bar", attr: { title: `${proj.label}: ${fmtSpan(proj.minMs, proj.maxMs)}` } });
@@ -18446,10 +18581,12 @@ module.exports = class FlightClubMarkdown extends Plugin {
               pBar.style.left = `${xPct(proj.minMs).toFixed(3)}%`;
               pBar.style.width = `${wPct(proj.minMs, proj.maxMs).toFixed(3)}%`;
             }
-            for (const item of proj.items) {
-              if (emitted >= rowCap) break;
-              renderNoteRow(item, z.color);
-              emitted++;
+            if (!pCollapsed) {
+              for (const item of proj.items) {
+                if (emitted >= rowCap) break;
+                renderNoteRow(item, z.color);
+                emitted++;
+              }
             }
           }
         } else {
@@ -21902,7 +22039,10 @@ module.exports = class FlightClubMarkdown extends Plugin {
               radarCard.classList?.toggle?.("is-collapsed", nextCollapsed);
               radarCard.setAttribute?.("data-collapsed", String(nextCollapsed));
               radarBody.hidden = nextCollapsed;
+              const nextRadarLbl = nextCollapsed ? "Розгорнути розділ" : "Згорнути розділ";
               radarCollapseBtn.setAttribute?.("aria-expanded", String(!nextCollapsed));
+              radarCollapseBtn.setAttribute?.("aria-label", nextRadarLbl);
+              radarCollapseBtn.setAttribute?.("title", nextRadarLbl);
               void this.persist().catch(() => {});
               this.refreshDockViews();
             },
@@ -22146,7 +22286,10 @@ module.exports = class FlightClubMarkdown extends Plugin {
               liveHero.setAttribute?.("data-collapsed", String(nextCollapsed));
               liveGuideEl.hidden = nextCollapsed;
               toggleLiveBtn.hidden = nextCollapsed;
+              const nextLiveLbl = nextCollapsed ? "Розгорнути Live Edit" : "Згорнути Live Edit";
               liveCollapseBtn.setAttribute?.("aria-expanded", String(!nextCollapsed));
+              liveCollapseBtn.setAttribute?.("aria-label", nextLiveLbl);
+              liveCollapseBtn.setAttribute?.("title", nextLiveLbl);
               void this.persist().catch(() => {});
               this.refreshDockViews();
             },

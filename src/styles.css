@@ -1283,6 +1283,23 @@ body .fc-collapse-chip.fc-collapse-lg.fc-collapse-lg {
   padding: 0;
 }
 
+body.is-mobile .fc-collapse-chip.fc-collapse-lg.fc-collapse-lg {
+  width: 44px;
+  min-width: 44px;
+  height: 44px;
+  min-height: 44px;
+  padding: 0;
+}
+@media (max-width: 760px), (pointer: coarse) {
+  body .fc-collapse-chip.fc-collapse-lg.fc-collapse-lg {
+    width: 44px;
+    min-width: 44px;
+    height: 44px;
+    min-height: 44px;
+    padding: 0;
+  }
+}
+
 body .fc-collapse-chip.fc-collapse-chip:hover {
   color: var(--fc-text);
   background: var(--fc-bg-hover);
@@ -4689,12 +4706,12 @@ body .fc-zgraph-drawer-open.fc-zgraph-drawer-open:hover {
   align-items: center;
   height: 22px;
   padding: 0 8px;
-  border-radius: 999px;
-  background: rgba(227, 39, 58, 0.16);
-  border: 1px solid rgba(227, 39, 58, 0.42);
+  border-radius: 4px;
+  background: rgba(237, 41, 57, 0.14);
+  border: 1px solid rgba(237, 41, 57, 0.42);
   color: var(--text-normal);
   font-size: 11px;
-  font-weight: 650;
+  font-weight: 600;
 }
 .fc-zgraph-gantt-count {
   font-size: 11.5px;
@@ -4704,12 +4721,12 @@ body .fc-zgraph-drawer-open.fc-zgraph-drawer-open:hover {
 body .fc-zgraph-gantt-ctrl-btn.fc-zgraph-gantt-ctrl-btn {
   display: inline-flex;
   align-items: center;
-  height: 25px;
-  min-height: 25px;
+  height: 26px;
+  min-height: 26px;
   padding: 0 9px;
-  border-radius: 6px;
-  border: 1px solid var(--background-modifier-border);
-  background: var(--background-primary);
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: var(--fc-bg-surface, var(--background-primary));
   color: var(--text-muted);
   font-size: 11px;
   font-weight: 560;
@@ -4718,16 +4735,17 @@ body .fc-zgraph-gantt-ctrl-btn.fc-zgraph-gantt-ctrl-btn {
 }
 body .fc-zgraph-gantt-ctrl-btn.fc-zgraph-gantt-ctrl-btn:hover {
   color: var(--text-normal);
-  background: var(--background-modifier-hover);
+  background: var(--fc-bg-hover, var(--background-modifier-hover));
+  border-color: rgba(255, 255, 255, 0.22);
 }
 body .fc-zgraph-gantt-ctrl-btn.fc-zgraph-gantt-ctrl-btn.is-active {
   color: var(--text-normal);
-  border-color: rgba(227, 39, 58, 0.5);
-  background: rgba(227, 39, 58, 0.14);
+  border-color: rgba(237, 41, 57, 0.55);
+  background: rgba(237, 41, 57, 0.14);
 }
 body .fc-zgraph-gantt-today-btn.fc-zgraph-gantt-today-btn {
-  color: #f87171;
-  border-color: rgba(227, 39, 58, 0.36);
+  color: #ED2939;
+  border-color: rgba(237, 41, 57, 0.4);
 }
 .fc-zgraph-gantt-scroll {
   flex: 1 1 0;
@@ -4798,8 +4816,8 @@ body .fc-zgraph-gantt-today-btn.fc-zgraph-gantt-today-btn {
   overflow: hidden;
 }
 .fc-zgraph-gantt-year-band.is-current {
-  border-left-color: rgba(227, 39, 58, 0.5);
-  background: rgba(227, 39, 58, 0.08);
+  border-left-color: rgba(237, 41, 57, 0.5);
+  background: rgba(237, 41, 57, 0.08);
 }
 .fc-zgraph-gantt-year-lbl {
   font-size: 11px;
@@ -4825,8 +4843,8 @@ body .fc-zgraph-gantt-today-btn.fc-zgraph-gantt-today-btn {
   top: 2px;
   transform: translateX(-50%);
   padding: 1px 6px;
-  border-radius: 999px;
-  background: #e3273a;
+  border-radius: 3px;
+  background: #ED2939;
   color: #ffffff;
   font-size: 9.5px;
   font-weight: 700;
@@ -4844,18 +4862,18 @@ body .fc-zgraph-gantt-today-btn.fc-zgraph-gantt-today-btn {
   top: 0;
   bottom: 0;
   width: 1px;
-  background: rgba(148, 163, 184, 0.14);
+  background: rgba(255, 255, 255, 0.08);
   pointer-events: none;
 }
 .fc-zgraph-gantt-year-line.is-current {
-  background: rgba(227, 39, 58, 0.24);
+  background: rgba(237, 41, 57, 0.28);
 }
 .fc-zgraph-gantt-today-line {
   position: absolute;
   top: 0;
   bottom: 0;
   width: 1.5px;
-  background: rgba(227, 39, 58, 0.78);
+  background: rgba(237, 41, 57, 0.85);
   pointer-events: none;
   z-index: 3;
 }
@@ -4905,7 +4923,7 @@ body .fc-zgraph-gantt-lane-btn.fc-zgraph-gantt-lane-btn {
   position: absolute;
   top: 7px;
   height: 22px;
-  border-radius: 999px;
+  border-radius: 4px;
   background: color-mix(in srgb, var(--fc-z-color, #64748b) 22%, transparent);
   border: 1px solid color-mix(in srgb, var(--fc-z-color, #64748b) 55%, transparent);
   display: flex;
@@ -4924,18 +4942,48 @@ body .fc-zgraph-gantt-lane-btn.fc-zgraph-gantt-lane-btn {
 }
 .fc-zgraph-gantt-project-row {
   min-height: 28px;
-  border-bottom: 1px dashed color-mix(in srgb, var(--background-modifier-border) 55%, transparent);
-  background: color-mix(in srgb, var(--background-secondary) 48%, var(--background-primary));
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  background: color-mix(in srgb, var(--background-secondary) 56%, var(--background-primary));
 }
 .fc-zgraph-gantt-project-cell {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  padding: 3px 10px 3px 22px;
-  background: color-mix(in srgb, var(--background-secondary) 48%, var(--background-primary));
+  padding: 3px 10px 3px 20px;
+  background: color-mix(in srgb, var(--background-secondary) 56%, var(--background-primary));
+}
+body .fc-zgraph-gantt-project-btn.fc-zgraph-gantt-project-btn {
+  width: 100%;
+  min-height: 28px;
+  height: auto;
+  border: none;
+  border-right: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 0;
+  color: var(--text-muted);
+  text-align: left;
+  cursor: pointer;
+  box-shadow: none;
+  transition: background-color 110ms ease, color 110ms ease;
+}
+body .fc-zgraph-gantt-project-btn.fc-zgraph-gantt-project-btn:hover {
+  background: var(--fc-bg-hover, rgba(255, 255, 255, 0.04));
+  color: var(--text-normal);
+}
+.fc-gantt-project-chev {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+  color: var(--text-muted);
+  transition: transform 150ms cubic-bezier(0.22, 1, 0.36, 1);
+  transform: rotate(0deg);
+}
+.fc-zgraph-gantt-project-btn[aria-expanded="false"] .fc-gantt-project-chev {
+  transform: rotate(-90deg);
 }
 .fc-zgraph-gantt-project-title {
+  flex: 1 1 auto;
+  min-width: 0;
   font-size: 11px;
   font-weight: 600;
   color: var(--text-muted);
@@ -4946,6 +4994,7 @@ body .fc-zgraph-gantt-lane-btn.fc-zgraph-gantt-lane-btn {
 .fc-zgraph-gantt-project-cnt {
   font-size: 10px;
   color: var(--text-faint);
+  font-family: var(--font-monospace);
   font-variant-numeric: tabular-nums;
   flex: none;
 }
@@ -4953,27 +5002,27 @@ body .fc-zgraph-gantt-lane-btn.fc-zgraph-gantt-lane-btn {
   position: absolute;
   top: 9px;
   height: 9px;
-  border-radius: 4px;
+  border-radius: 3px;
   background: color-mix(in srgb, var(--fc-z-color, #94a3b8) 38%, transparent);
   border: 1px solid color-mix(in srgb, var(--fc-z-color, #94a3b8) 65%, transparent);
   z-index: 2;
 }
 .fc-zgraph-gantt-row {
   min-height: 36px;
-  border-bottom: 1px solid color-mix(in srgb, var(--background-modifier-border) 42%, transparent);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
   transition: background-color 110ms ease;
 }
 .fc-zgraph-gantt-row:hover {
   background: color-mix(in srgb, var(--background-modifier-hover) 55%, transparent);
 }
 .fc-zgraph-gantt-row.is-selected {
-  background: rgba(227, 39, 58, 0.1);
+  background: rgba(237, 41, 57, 0.1);
 }
 .fc-zgraph-gantt-label-cell {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 24px;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
   padding: 2px 6px 2px 16px;
 }
 body .fc-zgraph-gantt-note-btn.fc-zgraph-gantt-note-btn {
@@ -5058,7 +5107,7 @@ body .fc-zgraph-gantt-bar.fc-zgraph-gantt-bar:hover {
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
 }
 body .fc-zgraph-gantt-bar.fc-zgraph-gantt-bar.is-selected {
-  box-shadow: 0 0 0 2px #e3273a, 0 4px 14px rgba(227, 39, 58, 0.35);
+  box-shadow: 0 0 0 2px #ED2939, 0 4px 14px rgba(237, 41, 57, 0.35);
 }
 .fc-zgraph-gantt-bar-lbl {
   font-size: 10.5px;
@@ -5075,7 +5124,7 @@ body .fc-zgraph-gantt-bar.fc-zgraph-gantt-bar.is-selected {
   transform: translate(-50%, -50%) rotate(45deg);
   border-radius: 1.5px;
   background: #ffffff;
-  border: 1.5px solid var(--fc-z-color, #e3273a);
+  border: 1.5px solid var(--fc-z-color, #ED2939);
   z-index: 2;
   pointer-events: none;
 }
@@ -5111,8 +5160,8 @@ body .fc-zgraph-gantt-undated-chip.fc-zgraph-gantt-undated-chip {
   height: 24px;
   min-height: 24px;
   padding: 0 8px;
-  border-radius: 999px;
-  border: 1px solid var(--background-modifier-border);
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
   background: var(--background-primary);
   color: var(--text-muted);
   font-size: 11px;
@@ -5123,7 +5172,7 @@ body .fc-zgraph-gantt-undated-chip.fc-zgraph-gantt-undated-chip.is-selected,
 
 body .fc-zgraph-gantt-undated-chip.fc-zgraph-gantt-undated-chip:hover {
   color: var(--text-normal);
-  border-color: rgba(227, 39, 58, 0.5);
+  border-color: rgba(237, 41, 57, 0.5);
 }
 
 @media (max-width: 760px) {
@@ -5140,7 +5189,9 @@ body .fc-zgraph-gantt-undated-chip.fc-zgraph-gantt-undated-chip:hover {
   .fc-zgraph-gantt-ruler-row,
   .fc-zgraph-gantt-lane-row,
   .fc-zgraph-gantt-project-row,
-  .fc-zgraph-gantt-row {
+  .fc-zgraph-gantt-row,
+  .fc-zgraph-gantt-task-row,
+  .fc-zgraph-gantt-task-add-row {
     grid-template-columns: 152px minmax(0, 1fr);
   }
   .fc-zgraph-gantt-grid {
@@ -7030,6 +7081,9 @@ body .fc-zgraph-gantt-tasks-btn.fc-zgraph-gantt-tasks-btn.is-expanded {
   outline: none;
 }
 .fc-zgraph-gantt-task-row.is-done { opacity: 0.55; }
+.fc-zgraph-gantt-task-row.is-subtask {
+  background: rgba(255, 255, 255, 0.01);
+}
 .fc-zgraph-gantt-task-cell {
   position: sticky;
   left: 0;
@@ -7042,6 +7096,129 @@ body .fc-zgraph-gantt-tasks-btn.fc-zgraph-gantt-tasks-btn.is-expanded {
   border-right: 1px solid rgba(255, 255, 255, 0.08);
   background: var(--background-primary);
   min-width: 0;
+}
+.fc-zgraph-gantt-task-row.is-subtask .fc-zgraph-gantt-task-cell {
+  padding-left: calc(22px + var(--fc-task-depth, 1) * 14px);
+}
+.fc-zgraph-gantt-task-row.is-subtask .fc-zgraph-gantt-task-cell::before {
+  content: "";
+  position: absolute;
+  left: calc(15px + (var(--fc-task-depth, 1) - 1) * 14px);
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: rgba(255, 255, 255, 0.08);
+  pointer-events: none;
+}
+body .fc-gantt-subtask-toggle.fc-gantt-subtask-toggle {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-width: 28px;
+  height: 22px;
+  min-height: 22px;
+  padding: 0 5px;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: transparent;
+  color: var(--text-muted);
+  font-family: var(--font-monospace);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  box-shadow: none;
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+}
+body .fc-gantt-subtask-toggle.fc-gantt-subtask-toggle:hover {
+  border-color: rgba(255, 255, 255, 0.24);
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text-normal);
+}
+body .fc-gantt-subtask-toggle.fc-gantt-subtask-toggle.is-expanded {
+  border-color: rgba(237, 41, 57, 0.5);
+  background: rgba(237, 41, 57, 0.12);
+  color: var(--text-normal);
+}
+.fc-gantt-subtask-chev {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+  transition: transform 150ms cubic-bezier(0.22, 1, 0.36, 1);
+  transform: rotate(0deg);
+}
+.fc-gantt-subtask-toggle[aria-expanded="false"] .fc-gantt-subtask-chev {
+  transform: rotate(-90deg);
+}
+.fc-gantt-subtask-cnt {
+  font-family: var(--font-monospace);
+  font-variant-numeric: tabular-nums;
+}
+@media (max-width: 760px), (pointer: coarse) {
+  body .fc-zgraph-gantt-ctrl-btn.fc-zgraph-gantt-ctrl-btn,
+  body .fc-zgraph-gantt-tasks-btn.fc-zgraph-gantt-tasks-btn,
+  body .fc-gantt-subtask-toggle.fc-gantt-subtask-toggle,
+  body .fc-gantt-add-task-inline.fc-gantt-add-task-inline {
+    min-width: 44px;
+    min-height: 44px;
+    height: auto;
+  }
+  body .fc-zgraph-gantt-project-btn.fc-zgraph-gantt-project-btn,
+  body .fc-zgraph-gantt-lane-btn.fc-zgraph-gantt-lane-btn {
+    min-height: 44px;
+  }
+}
+@media (max-width: 760px) {
+  .fc-zgraph-gantt-head {
+    flex-wrap: nowrap;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+    padding: 8px 10px;
+  }
+  .fc-zgraph-gantt-controls {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    max-width: 100%;
+    padding-bottom: 2px;
+  }
+  .fc-zgraph-gantt-zoom-group {
+    flex-wrap: nowrap;
+    flex-shrink: 0;
+  }
+  body .fc-zgraph-gantt-ctrl-btn.fc-zgraph-gantt-ctrl-btn {
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+  .fc-zgraph-gantt-task-row,
+  .fc-zgraph-gantt-task-add-row {
+    grid-template-columns: 152px minmax(0, 1fr);
+  }
+  .fc-zgraph-gantt-task-cell {
+    padding: 5px 8px 5px 14px;
+  }
+  .fc-zgraph-gantt-task-row.is-subtask .fc-zgraph-gantt-task-cell {
+    padding-left: calc(14px + var(--fc-task-depth, 1) * 10px);
+  }
+  .fc-zgraph-gantt-task-row.is-subtask .fc-zgraph-gantt-task-cell::before {
+    left: calc(8px + (var(--fc-task-depth, 1) - 1) * 10px);
+  }
+  .fc-gantt-task-text {
+    flex: 1 1 100%;
+  }
+}
+body.is-mobile .fc-zgraph-gantt-ctrl-btn,
+body.is-mobile .fc-zgraph-gantt-tasks-btn,
+body.is-mobile .fc-gantt-subtask-toggle,
+body.is-mobile .fc-gantt-add-task-inline {
+  min-width: 44px;
+  min-height: 44px;
+}
+body.is-mobile .fc-zgraph-gantt-project-btn,
+body.is-mobile .fc-zgraph-gantt-lane-btn {
+  min-height: 44px;
 }
 .fc-gantt-task-text {
   flex: 1 1 135px;
