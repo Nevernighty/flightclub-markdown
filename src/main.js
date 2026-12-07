@@ -9,7 +9,7 @@ const { MarkdownView, Menu, Modal, Notice, Platform, Plugin, TFile, TFolder, req
 /*__FC_PLUGIN_UPDATE__*/
 /*__FC_MARKDOWN_MEDIA__*/
 /*__FC_MARKDOWN_DIFF__*/
-const PLUGIN_VERSION = "1.17.10";
+const PLUGIN_VERSION = "1.17.11";
 const FC_PRESENCE_BUCKET_LABEL = {
   online: "онлайн",
   day: "на днях",
@@ -2935,6 +2935,20 @@ function transformOffsetThroughHunks(pos, hunks, assoc = 1) {
   return pos + delta;
 }
 
+// Two overlapping edits where one text continues the other are the same typing seen at two
+// moments (the server echoing my own text back, or a direct Drive save racing Live Edit). Keep the
+// longer text once. Gluing both produced "XXY" from "X" and "XY": the 07.12.2026 duplicate-text bug.
+function sameEditProgress(base, a, b) {
+  if (!(a.from === b.from || (a.from < b.to && b.from < a.to))) return null;
+  const from = Math.min(a.from, b.from), to = Math.max(a.to, b.to);
+  const textA = base.slice(from, a.from) + a.insert + base.slice(a.to, to);
+  const textB = base.slice(from, b.from) + b.insert + base.slice(b.to, to);
+  if (!textA || !textB) return null;
+  if (textA.startsWith(textB) || textA.endsWith(textB)) return { from, to, insert: textA };
+  if (textB.startsWith(textA) || textB.endsWith(textA)) return { from, to, insert: textB };
+  return null;
+}
+
 function mergeMarkdownText(base, local, remote) {
   if (local === base || local === remote) return remote;
   if (remote === base) return local;
@@ -2948,6 +2962,13 @@ function mergeMarkdownText(base, local, remote) {
     const a = ownHunks[i], b = incomingHunks[j];
     if (a.from === b.from && a.to === b.to && a.insert === b.insert) {
       combined.push(a);
+      i++;
+      j++;
+      continue;
+    }
+    const progress = sameEditProgress(base, a, b);
+    if (progress && !(ownHunks[i + 1]?.from < progress.to) && !(incomingHunks[j + 1]?.from < progress.to)) {
+      combined.push(progress);
       i++;
       j++;
       continue;
@@ -6644,7 +6665,15 @@ module.exports = class FlightClubMarkdown extends Plugin {
     }
     if (!leaf) leaf = ws.getLeaf?.("tab") || ws.getLeaf?.(false) || ws.getLeaf?.();
     if (leaf?.openFile) {
-      await leaf.openFile(target, { active: true });
+      try {
+        await leaf.openFile(target, { active: true });
+      } catch {
+        const fallback = ws.getLeaf?.("tab");
+        if (fallback?.openFile) {
+          leaf = fallback;
+          await leaf.openFile(target, { active: true });
+        }
+      }
       try { ws.revealLeaf?.(leaf); } catch {}
       try { ws.setActiveLeaf?.(leaf, { focus: true }); } catch {}
     }
@@ -8298,6 +8327,10 @@ module.exports = class FlightClubMarkdown extends Plugin {
           session.mode = "live";
           void this.persist().catch(() => {});
           if (isDrive && typeof response.content === "string") {
+            // The base set while only watching is the room text, not what this file was last synced from.
+            // Merging a stale local copy against it would push a deletion of the others' recent edits, so
+            // resolve the base from the synced baseline exactly like a fresh join does.
+            if (!session.isCanvas) session.base = null;
             await this.receiveLivePage(session, { fileId: response.fileId, rev: response.rev, version: response.version, sha256: response.sha256, content: response.content }, undefined, preRequestLocal);
           } else if (!isDrive && response.page) {
             await this.receiveLivePage(session, response.page);
@@ -8346,7 +8379,11 @@ module.exports = class FlightClubMarkdown extends Plugin {
       } else if (liveWriting && result.status === 409 && batch && (isDrive ? typeof response?.content === "string" : (response?.page?.slug === session.slug && VERSION.test(response.page.updated_at) && typeof response.page.content === "string"))) {
         session.batch = null;
         if (isDrive) {
-          const acknowledgement = session.isCanvas && FC_DRIVE_SYNC.canvasTextEquals(response.content, batch.content) ? batch.content : undefined;
+          // A room that already holds exactly what this batch sent (its text arrived another way first)
+          // acknowledges it: merging it again against the older base would insert it twice.
+          const acknowledgement = session.isCanvas
+            ? (FC_DRIVE_SYNC.canvasTextEquals(response.content, batch.content) ? batch.content : undefined)
+            : (response.content.replace(/\r\n?/g, "\n") === batch.content ? batch.content : undefined);
           await this.receiveLivePage(session, { fileId: response.fileId, rev: response.rev, version: response.version, sha256: response.sha256, content: response.content }, acknowledgement, preRequestLocal);
         } else {
           await this.receiveLivePage(session, response.page);
@@ -10959,9 +10996,31 @@ module.exports = class FlightClubMarkdown extends Plugin {
     void this.runAutomaticFolderSync();
   }
 
+  async preemptQuietSyncForManualAction() {
+    if (!this.driveDownloading || !this._quietSync) return;
+    this.cancelDriveDownload = true;
+    this._quietSync = false;
+    this.driveDownloadStatus = "Перезапускаємо синхронізацію…";
+    this.refreshDockViews();
+    const waitStart = Date.now();
+    while (this.alive && this.driveDownloading && Date.now() - waitStart < 4_000) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+  }
+
   async prepareVaultImport({allowAutomatic=true}={}) {
     const token = this.vaultConfig.deviceToken;
-    if (!token || this.driveDownloading || this.previewingDrive) return;
+    if (!token) {
+      if (!allowAutomatic && typeof Notice === "function") new Notice("Спочатку підключіть акаунт FlightClub.");
+      return;
+    }
+    if (!allowAutomatic) await this.preemptQuietSyncForManualAction();
+    if (this.driveDownloading || this.previewingDrive) {
+      if (!allowAutomatic && typeof Notice === "function") {
+        new Notice("Зараз триває синхронізація. Натисніть «Призупинити» або зачекайте кілька секунд.");
+      }
+      return;
+    }
     this.previewingDrive = true;
     this.driveDownloadStatus = "Перевіряємо доступні файли…";
     this.refreshDockViews();
@@ -11182,27 +11241,39 @@ module.exports = class FlightClubMarkdown extends Plugin {
   markInternalSyncWrite(filePath) {
     if (!filePath || !this.recentSyncWrites) return;
     const now = Date.now();
-    const ttl = now + 15_000;
+    const ttl = now + 5_000;
     this.recentSyncWrites.set(filePath, ttl);
+    // Track ancestor folders ONLY for suppressing synthetic folder-create events during sync;
+    // NEVER suppress user delete/rename events on parent folders (RC-4E).
+    this.recentInternalFolderCreates ??= new Map();
     const localRoot = String(this.vaultConfig?.localVaultRoot || "").trim();
     const parts = String(filePath).split("/").filter(Boolean);
     for (let i = 1; i < parts.length; i++) {
       const folderPath = parts.slice(0, i).join("/");
       if (!localRoot || folderPath === localRoot || folderPath.startsWith(localRoot + "/")) {
-        this.recentSyncWrites.set(folderPath, ttl);
+        this.recentInternalFolderCreates.set(folderPath, ttl);
       }
     }
     if (this.recentSyncWrites.size > 1500) {
       for (const [k, exp] of this.recentSyncWrites) if (exp < now) this.recentSyncWrites.delete(k);
     }
+    if (this.recentInternalFolderCreates.size > 1500) {
+      for (const [k, exp] of this.recentInternalFolderCreates) if (exp < now) this.recentInternalFolderCreates.delete(k);
+    }
   }
 
   isSuppressedDriveEvent(filePath, kind = "") {
     // v1.17.6 (#16): a user delete during a push used to be swallowed here, so the file came back on the
-    // next sync. Deletes are suppressed only for paths the plugin itself just wrote or removed.
+    // next sync. Deletes are suppressed only for exact paths the plugin itself just wrote or removed.
     if (this.publishingDrive && kind !== "delete") return true;
+    const now = Date.now();
     const exp = this.recentSyncWrites?.get(filePath);
-    return typeof exp === "number" && exp > Date.now();
+    if (typeof exp === "number" && exp > now) return true;
+    if (kind === "create") {
+      const folderCreateExp = this.recentInternalFolderCreates?.get(filePath);
+      if (typeof folderCreateExp === "number" && folderCreateExp > now) return true;
+    }
+    return false;
   }
 
   isActivelyTyping(file) {
@@ -11244,7 +11315,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
     const localRoot = String(this.vaultConfig?.localVaultRoot || "").trim();
 
     if (isFolder) {
-      if (this.driveDownloading && (kind === "create" || kind === "delete")) return;
+      // Only suppress synthetic folder-create noise during Drive download; user folder deletes must always be captured.
+      if (this.driveDownloading && kind === "create") return;
       // Never treat the Drive root folder itself as a child folder op.
       if (localRoot && file.path === localRoot && (!oldPath || oldPath === localRoot)) return;
       this.pendingFolderOps ??= [];
@@ -11572,7 +11644,10 @@ module.exports = class FlightClubMarkdown extends Plugin {
     this.structureSnoozedAt = 0;
     this.lastPromptedStructureSig = "";
 
-    // Wait cleanly for any in-flight background sync instead of silently dropping the user's confirmed delete/push click!
+    // Preempt any invisible quiet background sync immediately so confirmed deletes never stall.
+    await this.preemptQuietSyncForManualAction();
+
+    // Wait cleanly for any in-flight sync instead of silently dropping the user's confirmed delete/push click!
     const waitStart = Date.now();
     while (this.alive && (this.driveDownloading || this.publishingDrive || this.reviewSyncBusy || this.savingNote) && Date.now() - waitStart < 15_000) {
       await new Promise(resolve => setTimeout(resolve, 120));
@@ -11591,43 +11666,58 @@ module.exports = class FlightClubMarkdown extends Plugin {
     for (const d of summary.fileDeletes || []) {
       if (d?.fileId && d?.path && !deleteMap.has(d.fileId)) deleteMap.set(d.fileId, d);
     }
-    const pureDeletes = deleteMap.size > 0
-      && deleteMap.size <= 10
-      && !summary.folderRenames.length
-      && !summary.folderCreates.length
-      && !summary.folderDeletes.length
-      && !summary.fileMoves.length;
+    const hasNonDeleteStructureOps = Boolean(
+      summary.folderRenames.length ||
+      summary.folderCreates.length ||
+      summary.folderDeletes.length ||
+      summary.fileMoves.length,
+    );
 
-    if (pureDeletes && typeof this.driveClient?.trashSingleFile === "function") {
+    // Fast batched atomic trash for confirmed file deletes (supports up to 100 files without manifest scan cliff).
+    if (deleteMap.size > 0 && deleteMap.size <= 100 && typeof this.driveClient?.trashSingleFile === "function") {
       this.publishingDrive = true;
+      const deleteQueue = [...deleteMap.values()];
+      const totalDeletes = deleteQueue.length;
       const trashedNames = [];
       const failedNames = [];
       let lastError = "";
+      let nextIdx = 0;
+      let doneCount = 0;
+      this.driveDownloadStatus = `Видаляємо у Drive (0/${totalDeletes})…`;
+      this.refreshDockViews();
       try {
-        for (const d of deleteMap.values()) {
-          if (!this.alive) break;
-          if (this.liveSession?.file?.path === d.path) {
-            await this.detachLiveSession?.().catch(() => {});
+        const workerCount = Math.min(3, totalDeletes);
+        await Promise.all(Array.from({ length: workerCount }, async () => {
+          while (this.alive && nextIdx < deleteQueue.length) {
+            const d = deleteQueue[nextIdx++];
+            if (this.liveSession?.file?.path === d.path) {
+              await this.detachLiveSession?.().catch(() => {});
+            }
+            try {
+              await this.driveClient.trashSingleFile({
+                fileId: d.fileId,
+                localPath: d.path,
+                bindingRevision: d.bindingRevision || this.vaultConfig?.revision || null,
+                expectedVersion: d.version || "",
+                forceLatestVersion: true,
+                markInternalPath: mp => this.markInternalSyncWrite(mp),
+              });
+              this.driveFiles?.delete(d.path);
+              this.pendingDriveDeletes = (this.pendingDriveDeletes || []).filter(item => item.fileId !== d.fileId);
+              this.dirtyDriveFiles?.delete(d.path);
+              this.lastLocalModifyAt?.delete(d.path);
+              trashedNames.push(d.path.split("/").at(-1) || d.path);
+            } catch (err) {
+              failedNames.push(d.path.split("/").at(-1) || d.path);
+              lastError = err?.message || "Не вдалося видалити файл у Google Drive.";
+            } finally {
+              doneCount++;
+              if (totalDeletes > 1) {
+                this.driveDownloadStatus = `Видаляємо у Drive (${doneCount}/${totalDeletes})…`;
+              }
+            }
           }
-          try {
-            await this.driveClient.trashSingleFile({
-              fileId: d.fileId,
-              localPath: d.path,
-              bindingRevision: d.bindingRevision || this.vaultConfig?.revision || null,
-              expectedVersion: d.version || "",
-              forceLatestVersion: true,
-              markInternalPath: mp => this.markInternalSyncWrite(mp),
-            });
-            this.driveFiles?.delete(d.path);
-            this.pendingDriveDeletes = (this.pendingDriveDeletes || []).filter(item => item.fileId !== d.fileId);
-            this.dirtyDriveFiles?.delete(d.path);
-            this.lastLocalModifyAt?.delete(d.path);
-            trashedNames.push(d.path.split("/").at(-1) || d.path);
-          } catch (err) {
-            failedNames.push(d.path.split("/").at(-1) || d.path);
-            lastError = err?.message || "Не вдалося видалити файл у Google Drive.";
-          }
-        }
+        }));
         this._lastSyncedManifestSig = "";
         await this.persist().catch(() => {});
       } finally {
@@ -11645,7 +11735,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       } else if (failedNames.length) {
         report(`Не вдалося видалити у Google Drive (${failedNames.join(", ")}): ${lastError}`);
       }
-      return;
+      if (!hasNonDeleteStructureOps) return;
     }
 
     // Ensure any confirmed deletes that raced back locally during the modal are cleaned before full push.
@@ -11987,8 +12077,10 @@ module.exports = class FlightClubMarkdown extends Plugin {
       return;
     }
     if (target instanceof TFile) {
-      const leaf = this.app.workspace?.getLeaf?.(false) || this.app.workspace?.getLeaf?.();
-      if (leaf?.openFile) void leaf.openFile(target);
+      void this.openFileInMainWorkspace(target).catch(() => {
+        const leaf = this.app.workspace?.getLeaf?.("tab") || this.app.workspace?.getLeaf?.(false) || this.app.workspace?.getLeaf?.();
+        if (leaf?.openFile) void leaf.openFile(target, { active: true });
+      });
     }
     try {
       const explorer = (this.app.workspace?.getLeavesOfType?.("file-explorer") || [])[0]?.view;
@@ -12000,6 +12092,14 @@ module.exports = class FlightClubMarkdown extends Plugin {
     if (!file || !(file instanceof TFile)) { new Notice("Відкрийте нотатку або Canvas."); return; }
     if (!this.accountVerified || !this.vaultConfig?.deviceToken) { new Notice("Спочатку підключіть акаунт FlightClub."); return; }
     if (this.driveDownloading || this.publishingDrive) { new Notice("Дочекайтеся завершення поточної синхронізації."); return; }
+    // While Live Edit owns this file the live room is its only writer to Drive. A second, direct save
+    // raced the room flush and the server merged both copies of the same typing (duplicate text, 07.12.2026).
+    const live = this.liveSession;
+    if (live?.kind === "drive" && live.file === file && this.vaultConfig?.liveEnabled && this.liveSessionAuthorized(live)) {
+      this.queueLiveCheck(live, 0);
+      new Notice(`Live Edit зберігає «${file.basename}» у Google Drive автоматично.`);
+      return;
+    }
     if (typeof this.driveClient?.pushSingleFile !== "function") { await this.startVaultDownload(undefined, { pushLocal: true, structureMode: "push" }); return; }
     this.publishingDrive = true;
     this.activeSyncPath = file.path;
@@ -12401,7 +12501,22 @@ module.exports = class FlightClubMarkdown extends Plugin {
   }
 
   async startVaultDownload(report, { automatic = false, quiet = false, includePlatform = !automatic, structureMode, pushLocal = true, confirmBulkTrash = false, showResults = false } = {}) {
-    if (this.driveDownloading || this.publishingDrive || this.reviewSyncBusy || this.savingNote || this.importingSlug || !this.vaultConfig.deviceToken) return;
+    if (!this.vaultConfig.deviceToken) {
+      if (!quiet && !automatic && typeof Notice === "function") new Notice("Спочатку підключіть акаунт FlightClub.");
+      return;
+    }
+    // RC-3: a manual sync click MUST preempt any invisible quiet background sync instead of silently dropping the click.
+    if (!quiet) await this.preemptQuietSyncForManualAction();
+    if (this.driveDownloading || this.publishingDrive || this.reviewSyncBusy || this.savingNote || this.importingSlug) {
+      if (!quiet && !automatic && typeof Notice === "function") {
+        new Notice(
+          this.driveDownloading
+            ? "Синхронізація вже триває. Натисніть «Призупинити», щоб перезапустити."
+            : "Зараз виконується збереження або перевірка конфліктів. Спробуйте за кілька секунд.",
+        );
+      }
+      return;
+    }
     const effectiveStructureMode = structureMode || (
       !pushLocal ? "prompt" : this.pendingStructureSummary().hasChanges ? "prompt" : "push"
     );
@@ -12845,7 +12960,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       const root=modal.contentEl;
       root.addClass("fc-sync-review");
       modal.modalEl?.addClass("fc-sync-review-modal");
-      modal.setTitle("🔎 Зміни та конфлікти — До / Після");
+      modal.setTitle("Зміни та конфлікти — До / Після");
       const allChannelEntries = () => (initialEntry ? [initialEntry] : this.syncActivity || []).filter(e => e.channel === channel);
       const matchesFilter = (entry, filterKey) => {
         if (filterKey === "all") return true;
@@ -12929,9 +13044,19 @@ module.exports = class FlightClubMarkdown extends Plugin {
       const updateBatchBar = () => {
         const selectable = visible.filter(e => !["ambiguous_path", "path_collision", "duplicate_binding", "unsupported"].includes(e.reason));
         const checkedCount = selectable.filter(e => selectedEntries.has(e)).length;
-        selectAllCb.checked = selectable.length > 0 && checkedCount === selectable.length;
+        const hasSelectable = selectable.length > 0;
+        selectAllCb.disabled = busy || !hasSelectable;
+        selectAllCb.checked = hasSelectable && checkedCount === selectable.length;
         selectAllCb.indeterminate = checkedCount > 0 && checkedCount < selectable.length;
-        selectAllText.setText(checkedCount > 0 ? `Обрано: ${checkedCount} із ${selectable.length}` : `Обрати всі (${selectable.length})`);
+        selectAllLbl.classList?.toggle?.("is-disabled", !hasSelectable);
+        selectAllText.setText(
+          !hasSelectable
+            ? "Пакетний вибір недоступний — оберіть файл нижче"
+            : checkedCount > 0
+              ? `Обрано: ${checkedCount} із ${selectable.length}`
+              : `Обрати всі (${selectable.length})`,
+        );
+        batchActionsWrap.hidden = !hasSelectable;
         batchUploadBtn.setText(`Завантажити локальну версію (${checkedCount})`);
         batchDownloadBtn.setText(`Завантажити з Google Drive (${checkedCount})`);
         const canWrite = Boolean(this.vaultConfig?.pairedCanEdit || this.accountIsAdmax);
@@ -13560,12 +13685,58 @@ module.exports = class FlightClubMarkdown extends Plugin {
               void this.startVaultDownload(undefined, { pushLocal: false, showResults: true });
             });
           } else if (entry.reason === "ambiguous_path") {
+            const siblingCopies = allChannelEntries().filter(e => e.reason === "ambiguous_path" && e.path === entry.path);
+            const canWrite = Boolean(this.vaultConfig?.pairedCanEdit || this.accountIsAdmax);
             resolver.createEl("h4", { text: "Кілька файлів з однаковою назвою на Google Drive" });
             resolver.createEl("p", {
               cls: "fc-sync-review-note",
-              text: `На Google Drive існують два файли за однаковим шляхом «${entry.path}». Перейменуйте або приберіть дублікат у Google Drive, а потім натисніть «Перевірити повторно».`,
+              text: `На Google Drive існують ${siblingCopies.length > 1 ? siblingCopies.length : "кілька"} копії за шляхом «${entry.path}». Приберіть зайвий дублікат у кошик Google Drive (або перейменуйте його на Drive) і натисніть «Перевірити повторно».`,
             });
+            const metaParts = [];
+            if (entry.fileId) metaParts.push(`ID: ${String(entry.fileId).slice(0, 12)}…`);
+            if (entry.editedAt) {
+              const dt = new Date(entry.editedAt);
+              if (!Number.isNaN(dt.getTime())) metaParts.push(`Оновлено: ${dt.toLocaleString("uk-UA", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })}`);
+            }
+            if (entry.remoteSize != null && /^\d+$/.test(String(entry.remoteSize))) {
+              const kb = Math.max(1, Math.round(Number(entry.remoteSize) / 1024));
+              metaParts.push(`Розмір: ${kb} КБ`);
+            }
+            if (metaParts.length) {
+              resolver.createEl("p", { cls: "fc-sync-review-note fc-sync-review-meta-line", text: metaParts.join(" · ") });
+            }
             const ambActions = resolver.createDiv({ cls: "fc-sync-review-actions fc-sync-review-actions-top" });
+            if (canWrite && entry.fileId && typeof this.driveClient?.trashSingleFile === "function") {
+              const trashDupBtn = ambActions.createEl("button", {
+                text: "Прибрати цю копію у кошик Drive",
+                cls: "mod-warning",
+                attr: { type: "button", "data-fc-resolve-ambiguous-trash": "" },
+              });
+              trashDupBtn.addEventListener("click", () => {
+                askConfirm(
+                  `Перемістить копію на Google Drive (${String(entry.fileId).slice(0, 12)}…) у кошик Google Drive. Локальний файл не видаляється.`,
+                  trashDupBtn,
+                  async () => {
+                    await this.driveClient.trashSingleFile({
+                      fileId: entry.fileId,
+                      localPath: "",
+                      bindingRevision: entry.bindingRevision || this.vaultConfig?.revision || null,
+                      expectedVersion: entry.remoteVersion || "",
+                      forceLatestVersion: true,
+                    });
+                    entry.resolved = true;
+                    entry.status = "trashed_remote";
+                    entry.reason = null;
+                    this._lastSyncedManifestSig = "";
+                    confirmBox.empty();
+                    const msg = "Дублікат переміщено у кошик Google Drive. Натисніть «Перевірити повторно» для завершення.";
+                    status.setText(msg);
+                    new Notice(msg);
+                    draw();
+                  },
+                );
+              });
+            }
             const retryAmbBtn = ambActions.createEl("button", {
               text: "Перевірити повторно",
               cls: "mod-cta",
@@ -22238,7 +22409,17 @@ module.exports = class FlightClubMarkdown extends Plugin {
           ? new Date(this.driveLastSummary.at).toLocaleTimeString("uk-UA", { hour: "2-digit", minute: "2-digit" })
           : "";
         const canWriteDrive = Boolean(this.vaultConfig?.pairedCanEdit || this.accountIsAdmax);
-        const isSyncBlocked = !hasToken || Boolean(this.driveDownloading || this.reviewSyncBusy || this.updatingPlugin || this.updater?.blocked());
+        // RC-3: never lock out manual sync buttons during an invisible quiet background sync;
+        // always align disabled state with the visible sync state + real blocking operations.
+        const isSyncBlocked = !hasToken || Boolean(
+          showSyncProgress ||
+          this.publishingDrive ||
+          this.reviewSyncBusy ||
+          this.savingNote ||
+          this.importingSlug ||
+          this.updatingPlugin ||
+          this.updater?.blocked(),
+        );
 
         const DEFAULT_COLLAPSED_SYNC_SECTIONS = new Set(["sync-pending", "sync-metrics", "sync-checkpoints"]);
         const isSecCollapsed = (key) => {
@@ -22344,7 +22525,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
           cls: "fc-import-progress fc-sr-only",
           attr: { "data-fc-import-progress": "", "aria-label": this.importProgress?.stage || "Синхронізація Drive" },
         });
-        progress.hidden = !this.driveDownloading;
+        progress.hidden = !showSyncProgress;
         if (this.importProgress?.total > 0) {
           progress.max = this.importProgress.total;
           progress.value = this.importProgress.current;
@@ -22357,7 +22538,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
           cls: "fc-sync-stage-bar",
           attr: { "data-fc-sync-stage-bar": "", "data-phase": stagePhase },
         });
-        stageBar.hidden = !this.driveDownloading;
+        stageBar.hidden = !showSyncProgress;
         const stageHead = stageBar.createDiv({ cls: "fc-sync-stage-head" });
         stageHead.createSpan({
           cls: "fc-sync-stage-label",
@@ -22433,7 +22614,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
             onClick: () => {
               this.pendingDriveDeletes = [];
               this.syncActivity = (this.syncActivity || []).filter(e => e?.reason !== "bulk_trash_confirm");
-              void this.startVaultDownload(undefined, { pushLocal: false, showResults: true });
+              void this.startVaultDownload(undefined, { pushLocal: false, structureMode: "revert", showResults: true });
             },
           });
           restoreTrashBtn.disabled = isSyncBlocked;
@@ -22568,7 +22749,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
         const primaryRow = syncBody.createDiv({ cls: "fc-sync-direction-grid" });
         if (needsInitialImport) {
           const importBtn = fcAppendButton(primaryRow, {
-            text: this.driveDownloading ? "Імпортуємо…" : "Імпортувати з Drive",
+            text: showSyncProgress ? "Імпортуємо…" : "Імпортувати з Drive",
             icon: "pull",
             cls: "mod-cta fc-deck-btn fc-btn-pull-drive fc-span-full",
             attr: { "data-fc-sync-pull": "", title: "Завантажити початкову копію файлів із Google Drive" },
@@ -22577,7 +22758,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
           importBtn.disabled = isSyncBlocked;
         } else {
           const syncNowBtn = fcAppendButton(primaryRow, {
-            text: this.driveDownloading ? "Синхронізація…" : "Синхронізувати зараз",
+            text: showSyncProgress ? "Синхронізація…" : "Синхронізувати зараз",
             icon: "sync",
             cls: "mod-cta fc-deck-btn fc-span-full",
             attr: { "data-fc-sync-now": "", title: "Двостороння синхронізація локальних правок та оновлень із Google Drive" },
@@ -22589,7 +22770,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
           });
           syncNowBtn.disabled = isSyncBlocked;
           const pullBtn = fcAppendButton(primaryRow, {
-            text: this.driveDownloading ? "Оновлення…" : "Оновити з Drive",
+            text: showSyncProgress ? "Оновлення…" : "Оновити з Drive",
             icon: "pull",
             cls: "fc-deck-btn fc-btn-pull-drive",
             attr: { "data-fc-sync-pull": "", title: "Завантажити нові й оновлені файли з Google Drive без відправки локальних змін" },
@@ -22599,7 +22780,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
         }
         if (canWriteDrive) {
           const pushBtn = fcAppendButton(primaryRow, {
-            text: this.driveDownloading
+            text: showSyncProgress
               ? "Відправка…"
               : pendingPushCount > 0 ? `Залити в Drive (${pendingPushCount})` : "Залити в Drive",
             icon: "push",
@@ -22609,7 +22790,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
           });
           pushBtn.disabled = isSyncBlocked;
         }
-        if (this.driveDownloading) {
+        if (showSyncProgress) {
           fcAppendButton(primaryRow, {
             text: "Призупинити",
             cls: "fc-deck-btn fc-sync-pause",
@@ -22627,7 +22808,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
             cls: "fc-deck-btn",
             onClick: () => void this.prepareVaultImport({ allowAutomatic: false }),
           });
-          checkBtn.disabled = !hasToken || Boolean(this.driveDownloading || this.previewingDrive);
+          checkBtn.disabled = !hasToken || Boolean(showSyncProgress || this.previewingDrive);
         }
         if (canWriteDrive && !this.vaultConfig?.pairedVolunteerScoped) {
           const folderBtn = fcAppendButton(primaryRow, {

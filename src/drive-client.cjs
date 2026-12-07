@@ -676,11 +676,36 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     return payload;
   }
 
-  async function manifest(identity) {
+  const TRUNCATION_REASONS = new Set([
+    "MAX_ITEMS",
+    "MAX_FOLDERS",
+    "MAX_PAGES",
+    "MAX_REQUESTS",
+    "MAX_DEPTH",
+    "INCOMPLETE_SEARCH",
+    "INACCESSIBLE_FOLDER",
+  ]);
+  const isTreeTruncated = tree => {
+    if (!tree || typeof tree !== "object") return true;
+    if (typeof tree.truncated === "boolean") return tree.truncated;
+    if (Array.isArray(tree.reasons)) {
+      if (tree.reasons.some(r => TRUNCATION_REASONS.has(r))) return true;
+      // Compatibility with older servers that put POLICY_EXCLUDED / IGNORED_PATH in reasons:
+      // policy filtering is never structural truncation and must NEVER trigger a per-folder N+1 storm.
+      if (tree.reasons.length > 0 && tree.reasons.every(r => r === "POLICY_EXCLUDED" || r === "IGNORED_PATH")) return false;
+    }
+    return !tree.complete;
+  };
+
+  async function manifest(identity, { shouldContinue = () => true } = {}) {
+    if (!shouldContinue()) throw syncError("SYNC_CANCELLED");
     const initial = await call(identity, {});
+    if (!shouldContinue()) throw syncError("SYNC_CANCELLED");
     if (!Array.isArray(initial.tree?.items) || !ID.test(initial.rootId) || !initial.bindingRevision) throw syncError("SYNC_UNAVAILABLE");
     if (!initial.tree.items.length && initial.tree.policyExcluded > 0 && !initial.volunteerScoped) throw syncError("INDEX_OR_ACCESS");
-    if (initial.tree.complete || initial.volunteerScoped) return { ...initial, files: initial.tree.items };
+    if (!isTreeTruncated(initial.tree) || initial.volunteerScoped) {
+      return { ...initial, files: initial.tree.items, partial: false };
+    }
     const files = [], seenIds = new Set(), folders = [initial.rootId], visited = new Set();
     let partial = false;
     for (const item of initial.tree.items) {
@@ -692,12 +717,14 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
       }
     }
     for (let index = 0; index < folders.length && files.length < ROOT_LIMIT; index++) {
+      if (!shouldContinue()) throw syncError("SYNC_CANCELLED");
       const folder = folders[index];
       if (visited.has(folder)) continue;
       visited.add(folder);
       const page = await call(identity, { folder, revision: initial.bindingRevision });
+      if (!shouldContinue()) throw syncError("SYNC_CANCELLED");
       if (page.rootId !== initial.rootId || !Array.isArray(page.tree?.items)) throw syncError("ROOT_BINDING_CHANGED");
-      partial ||= !page.tree.complete;
+      partial ||= isTreeTruncated(page.tree);
       for (const item of page.tree.items) {
         if (files.length >= ROOT_LIMIT) { partial = true; break; }
         if (item?.id && !seenIds.has(item.id)) {
@@ -890,7 +917,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
   async function pull({ lookup, entries = [], forget = () => {}, report, onEntry = () => {}, shouldContinue = () => true }) {
     const identity = getIdentity();
     if (!identity) throw syncError("AUTH_REQUIRED");
-    const listing = await manifest(identity);
+    const listing = await manifest(identity, { shouldContinue });
     const loaded = vault.getAllLoadedFiles();
     const distinct = new Map();
     for (const file of listing.files.filter(copyable)) {
@@ -1894,7 +1921,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     }
     const identity = getIdentity();
     if (!identity) throw syncError("AUTH_REQUIRED");
-    const listing = await manifest(identity);
+    const listing = await manifest(identity, { shouldContinue });
     const loaded = vault.getAllLoadedFiles();
 
     const distinct = new Map();
@@ -1936,6 +1963,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
         editorUserId: file?.lastEditor?.userId || null,
         editedAt: file?.lastEditor?.at || file?.revision?.modifiedTime || null,
         remoteVersion: file?.revision?.version ?? null,
+        remoteSize: file?.revision?.size ?? null,
         ...extra,
       });
     };
@@ -2160,7 +2188,12 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
       const remote = remoteById.get(move.fileId);
       const relTarget = stripPrefix(move.newPath);
       const targetFile = vault.getAbstractFileByPath(move.newPath);
-      if (!remote || !relTarget || !validPath(relTarget) || !(targetFile instanceof TFile) || isReservedSystemPath(move.newPath)) {
+      if (!remote) {
+        // Keep queued move when listing is partial so a truncated scan never drops user renames.
+        if (!listing.partial) removeMoveOp(move);
+        continue;
+      }
+      if (!relTarget || !validPath(relTarget) || !(targetFile instanceof TFile) || isReservedSystemPath(move.newPath)) {
         removeMoveOp(move);
         continue;
       }
@@ -2210,18 +2243,24 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     if (missingRemoteFiles.length > 0) {
       const missingById = new Map(missingRemoteFiles.map(f => [f.id, f]));
       const missingByMd5 = new Map();
+      const missingSizes = new Set();
+      let hasUnsizedMissing = false;
       for (const f of missingRemoteFiles) {
         const md5 = typeof f.revision?.md5Checksum === "string" ? f.revision.md5Checksum.toLowerCase() : null;
         if (!md5) continue;
         const list = missingByMd5.get(md5) || [];
         list.push(f);
         missingByMd5.set(md5, list);
+        const parsedSize = f.revision?.size != null && /^\d+$/.test(String(f.revision.size)) ? Number(f.revision.size) : NaN;
+        if (Number.isFinite(parsedSize)) missingSizes.add(parsedSize);
+        else hasUnsizedMissing = true;
       }
       const claimedMoveTargetKeys = new Set(
         [...effectiveMoveById.values()].map(m => m.newPath.normalize("NFC").toLowerCase()),
       );
       const embeddedHitsById = new Map();
       const md5HitsById = new Map();
+      let scannedCandidates = 0;
       for (const localFile of existingFilesList) {
         if (!shouldContinue()) break;
         if (isReservedSystemPath(localFile.path) || IGNORED_LOCAL_FILE.test(localFile.path)) continue;
@@ -2229,6 +2268,8 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
         if (!rel || !validPath(rel)) continue;
         const normLocal = localFile.path.normalize("NFC").toLowerCase();
         if (remoteByLocalKey.has(normLocal) || claimedMoveTargetKeys.has(normLocal)) continue;
+        // Yield periodically to keep Obsidian's editor and file-open UI responsive during large scans.
+        if (++scannedCandidates % 12 === 0) await new Promise(resolve => setTimeout(resolve, 0));
         let matchedByEmbedded = false;
         if (isMdPath(localFile.path)) {
           const embeddedId = await resolveEmbeddedDriveId(localFile);
@@ -2241,9 +2282,11 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
         }
         if (!matchedByEmbedded && missingByMd5.size > 0) {
           try {
-            if (!Number.isFinite(localFile.stat?.size) || localFile.stat.size <= 8_388_608) {
+            const localSize = localFile.stat?.size;
+            const sizeCouldMatch = hasUnsizedMissing || !Number.isFinite(localSize) || missingSizes.has(localSize);
+            if (sizeCouldMatch && (!Number.isFinite(localSize) || localSize <= 8_388_608)) {
               const localBytes = await vault.readBinary(localFile);
-              if (localBytes.byteLength <= 8_388_608) {
+              if (localBytes.byteLength <= 8_388_608 && (hasUnsizedMissing || missingSizes.has(localBytes.byteLength))) {
                 const localMd5 = md5Hex(localBytes);
                 const md5Matches = missingByMd5.get(localMd5);
                 if (md5Matches && md5Matches.length === 1) {
@@ -2457,7 +2500,9 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
         .sort((a, b) => a.relOld.split("/").length - b.relOld.split("/").length);
       for (const op of renameFolderOps) {
         if (!shouldContinue()) break;
-        const targetAlreadyOnDrive = remoteFolderByRelKey.has(op.relNew.normalize("NFC").toLowerCase());
+        const existingRemoteFolder = remoteFolderByRelKey.get(op.relNew.normalize("NFC").toLowerCase());
+        // Case-only folder renames (e.g. "01_03 профілі" -> "01_03 Профілі") match their own ID — never treat self as collision.
+        const targetAlreadyOnDrive = Boolean(existingRemoteFolder && existingRemoteFolder.id !== op.folderId);
         if (!op.folderId || targetAlreadyOnDrive) {
           // Folder ID was missing or an empty/existing target folder already exists on Drive:
           // move every child file into the target folder via 1C, then safely trash old folder if empty!
@@ -2557,7 +2602,9 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
           if (move.rawMove) removeMoveOp(move.rawMove);
           continue;
         }
-        if (remoteByLocalKey.has(move.newPath.normalize("NFC").toLowerCase())) {
+        const existingTargetRemote = remoteByLocalKey.get(move.newPath.normalize("NFC").toLowerCase());
+        // Case-only file renames match their own Drive ID — never self-collide with target_already_exists.
+        if (existingTargetRemote && existingTargetRemote.id !== remote.id) {
           // Target already exists on Drive (e.g., earlier duplicate): NEVER let Step 3 re-download oldPath or Step 5 duplicate newPath!
           handledMoveIds.add(remote.id);
           deferredStructureIds.add(remote.id);
@@ -2950,7 +2997,9 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
               }
             }
             let preDownloaded = null, restoredReason = null;
-            if (!delIntent && known && pushLocal && listing.canEdit && structureMode !== "revert") {
+            // v1.17.11: recover uncaptured local deletes even on periodic pull (pushLocal: false) and "Оновити з Drive",
+            // so deleted files NEVER resurrect unless Drive has a newer edit or the user explicitly chose "revert".
+            if (!delIntent && known && listing.canEdit && structureMode !== "revert") {
               // v1.17.6 root cause of #16: tracked + missing locally + no captured intent used to mean "new on Drive".
               const baselineSha = known.remoteSha256 || known.sha256 || "";
               let unchanged = String(file.revision?.version) === String(known.version);
@@ -3432,26 +3481,30 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     if (fatal) throw fatal;
     if (!shouldContinue()) throw syncError("SYNC_CANCELLED");
 
+    // Shared bounded Drive probe used by both Step 4 (tracked files) and Step 5 (untracked .md with embedded Drive ID).
+    let probeBudget = 30;
+    const probeGoneCache = new Map();
+    const confirmGoneOnDrive = async fileId => {
+      const idStr = String(fileId || "");
+      if (bindingTransition || !ID.test(idStr)) return true;
+      if (probeGoneCache.has(idStr)) return probeGoneCache.get(idStr);
+      if (probeBudget <= 0) return false;
+      probeBudget--;
+      try {
+        await call(identity, { file: idStr, revision: listing.bindingRevision });
+        probeGoneCache.set(idStr, false);
+        return false;
+      } catch (err) {
+        if (err?.code === "AUTH_REQUIRED" || err?.code === "ROOT_BINDING_CHANGED") throw err;
+        const gone = GONE_CODES.has(err?.code);
+        probeGoneCache.set(idStr, gone);
+        return gone;
+      }
+    };
+
     // 4) Drive deletions: when tree listing is complete, archive & remove tracked files deleted in Drive.
     if (!listing.partial) {
       const removedInStep4Dirs = [...revertedFromDirs];
-      // v1.17.6 root cause of the vanishing canvas: the device listing is filtered (download ACL, index lag,
-      // ambiguous names, Drive search lag), so "not listed" is not "deleted". Ask Drive for the file itself and
-      // only archive + remove when it answers trashed / not found. Unconfirmed files stay, with their baseline.
-      let probeBudget = 25;
-      const confirmGoneOnDrive = async fileId => {
-        // After a root binding switch the old root's files are outside the vault by definition (1.7.9 cleanup).
-        if (bindingTransition || !ID.test(String(fileId || ""))) return true;
-        if (probeBudget <= 0) return false;
-        probeBudget--;
-        try {
-          await call(identity, { file: String(fileId), revision: listing.bindingRevision });
-          return false;
-        } catch (err) {
-          if (err?.code === "AUTH_REQUIRED" || err?.code === "ROOT_BINDING_CHANGED") throw err;
-          return GONE_CODES.has(err?.code);
-        }
-      };
       for (const [trackedPath, row] of [...entries]) {
         if (!shouldContinue()) break;
         if (row?.userId !== identity.userId || row?.kind === "platform") continue;
@@ -3614,6 +3667,60 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
         if (format) toCreate.push({ file, rel, format, statMtime, statSize });
       }
       if (toCreate.length) {
+        // Defense-in-depth against RC-2 duplicate folder race: when 2+ parallel uploads target the same
+        // brand-new folder, pre-create shared missing parent folders sequentially before the 4-worker pool.
+        if (toCreate.length > 1) {
+          const knownRemoteDirs = new Set(remoteFolderByRelKey.keys());
+          for (const rf of remoteFiles) {
+            const rfParts = String(rf?.path || "").split("/").slice(0, -1);
+            for (let depth = 1; depth <= rfParts.length; depth++) {
+              knownRemoteDirs.add(rfParts.slice(0, depth).join("/").normalize("NFC").toLowerCase());
+            }
+          }
+          const dirUseCount = new Map();
+          const dirRelByKey = new Map();
+          for (const item of toCreate) {
+            const parts = item.rel.split("/").slice(0, -1);
+            for (let depth = 1; depth <= parts.length; depth++) {
+              const relDir = parts.slice(0, depth).join("/");
+              const dirKey = relDir.normalize("NFC").toLowerCase();
+              if (!knownRemoteDirs.has(dirKey)) {
+                dirUseCount.set(dirKey, (dirUseCount.get(dirKey) || 0) + 1);
+                if (!dirRelByKey.has(dirKey)) dirRelByKey.set(dirKey, relDir);
+              }
+            }
+          }
+          const orderedSharedMissingDirs = [...dirRelByKey.entries()]
+            .filter(([dirKey]) => (dirUseCount.get(dirKey) || 0) >= 2)
+            .map(([, relDir]) => relDir)
+            .sort((a, b) => a.split("/").length - b.split("/").length || a.localeCompare(b));
+          for (const relDir of orderedSharedMissingDirs) {
+            if (!shouldContinue()) break;
+            try {
+              const createdDirRes = await call(identity, {}, {
+                action: "create_folder",
+                path: relDir,
+                bindingRevision: listing.bindingRevision,
+                requestId: crypto.randomUUID(),
+              });
+              const fid = createdDirRes.fileId || createdDirRes.file?.id;
+              if (fid) {
+                const folderMeta = { id: fid, path: relDir, kind: "folder" };
+                remoteFolderById.set(fid, folderMeta);
+                remoteFolderByRelKey.set(relDir.normalize("NFC").toLowerCase(), folderMeta);
+                rememberFolder(joinPrefix(relDir), {
+                  userId: identity.userId,
+                  folderId: fid,
+                  sourcePath: relDir,
+                  bindingRevision: listing.bindingRevision,
+                  version: String(createdDirRes.revision?.version || "1"),
+                });
+              }
+            } catch {
+              // Fall through; server ensureFolderChain mutex still guarantees single folder creation.
+            }
+          }
+        }
         let createNext = 0, createDone = 0;
         report(0, toCreate.length, "upload", toCreate[0]?.file?.path || null);
         await Promise.all(Array.from({ length: Math.min(4, toCreate.length) }, async () => {
@@ -3638,7 +3745,8 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
                   emit("skipped", null, file.path, { reason: "platform_protected" });
                   continue;
                 }
-                // Anti-duplicate guard: NEVER upload a local .md copy whose YAML drive_url/site_url references an existing Drive file!
+                // Anti-duplicate & anti-resurrection guard (RC-4D): NEVER re-upload a local .md copy whose YAML
+                // drive_url/site_url references a known Drive file (still present OR deleted by a teammate).
                 if (format === "text" && isMdPath(file.path)) {
                   const embeddedId = extractEmbeddedDriveIdFromText(decodedText);
                   if (embeddedId && allSeenRemoteIds.has(embeddedId)) {
@@ -3658,6 +3766,26 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
                       duplicateFileId: embeddedId,
                       duplicateOfPath: canonicalPath,
                     });
+                    continue;
+                  }
+                  if (embeddedId && !allSeenRemoteIds.has(embeddedId)) {
+                    if (listing.partial) {
+                      counts.deferred++;
+                      emit("deferred", null, file.path, { reason: "unlisted_on_drive", fileId: embeddedId });
+                      continue;
+                    }
+                    const gone = await confirmGoneOnDrive(embeddedId);
+                    if (gone) {
+                      const backup = await writeArchiveBackup(rel, localBytes, "deleted-on-drive");
+                      await removeLocal(file);
+                      forget(file.path);
+                      counts.archivedRemoteDelete++;
+                      counts.backups.push({ path: file.path, backupPath: backup, reason: "deleted_on_drive" });
+                      emit("archived_delete", null, file.path, { backupPath: backup, fileId: embeddedId });
+                      continue;
+                    }
+                    counts.deferred++;
+                    emit("deferred", null, file.path, { reason: "unlisted_on_drive", fileId: embeddedId });
                     continue;
                   }
                 }
