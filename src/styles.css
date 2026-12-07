@@ -5828,27 +5828,9 @@ body .fc-generated-canvas.fc-generated-canvas .canvas-group-label:not([contented
 }
 
 
-/* ── 15. Animated Tutorial Button (Unseen Exclamation -> Seen Book) & Modal ── */
-@keyframes fc-tut-library-hover {
-  0%, 100% {
-    transform: translateY(0) scale(1) rotate(0deg);
-    box-shadow: 0 0 0 0 rgba(237, 41, 57, 0.45);
-  }
-  30% {
-    transform: translateY(-2px) scale(1.07) rotate(-4deg);
-    box-shadow: 0 4px 12px -2px rgba(237, 41, 57, 0.45);
-  }
-  55% {
-    transform: translateY(-1px) scale(1.05) rotate(4deg);
-    box-shadow: 0 0 0 5px rgba(237, 41, 57, 0);
-  }
-  75% {
-    transform: translateY(0) scale(1.02) rotate(-2deg);
-    box-shadow: 0 0 0 0 rgba(237, 41, 57, 0);
-  }
-}
-
+/* ── 15. Subtle Guide Button (Calm Monochrome + Static Unseen Dot) & Modal ── */
 body .fc-hero-tutorial-btn.fc-hero-tutorial-btn {
+  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -5864,34 +5846,37 @@ body .fc-hero-tutorial-btn.fc-hero-tutorial-btn {
   box-shadow: none;
   cursor: pointer;
   flex-shrink: 0;
-  transition: transform 150ms ease, border-color 150ms ease, background-color 150ms ease, color 150ms ease;
+  transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
 }
 
 body .fc-hero-tutorial-btn.fc-hero-tutorial-btn:hover {
   border-color: var(--fc-line-strong);
   background: var(--fc-bg-hover);
   color: var(--fc-text);
-  transform: translateY(-1px);
 }
 
 body .fc-hero-tutorial-btn.fc-hero-tutorial-btn.is-unseen {
-  border-color: var(--fc-accent);
-  background: rgba(237, 41, 57, 0.14);
-  color: var(--fc-accent);
-  animation: fc-tut-library-hover 2.1s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+  border-color: var(--fc-line-strong);
+  background: var(--fc-bg-surface);
+  color: var(--fc-text);
+}
+
+body .fc-hero-tutorial-btn.fc-hero-tutorial-btn.is-unseen::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--fc-accent);
+  pointer-events: none;
 }
 
 body .fc-hero-tutorial-btn.fc-hero-tutorial-btn.is-unseen:hover {
-  background: var(--fc-accent);
-  color: #ffffff;
-  animation-play-state: paused;
-  transform: translateY(-2px) scale(1.08);
-}
-
-@media (prefers-reduced-motion: reduce) {
-  body .fc-hero-tutorial-btn.fc-hero-tutorial-btn.is-unseen {
-    animation: none;
-  }
+  border-color: var(--fc-line-strong);
+  background: var(--fc-bg-hover);
+  color: var(--fc-text);
 }
 
 .fc-hero-tutorial-icon {

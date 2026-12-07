@@ -9,7 +9,7 @@ const { MarkdownView, Menu, Modal, Notice, Platform, Plugin, TFile, TFolder, req
 /*__FC_PLUGIN_UPDATE__*/
 /*__FC_MARKDOWN_MEDIA__*/
 /*__FC_MARKDOWN_DIFF__*/
-const PLUGIN_VERSION = "1.17.11";
+const PLUGIN_VERSION = "1.17.12";
 const FC_PRESENCE_BUCKET_LABEL = {
   online: "онлайн",
   day: "на днях",
@@ -5765,9 +5765,11 @@ module.exports = class FlightClubMarkdown extends Plugin {
         return "Потрібна новіша версія самої програми Obsidian. Оновіть Obsidian у App Store, Google Play або на obsidian.md, а потім повторіть.";
       case "UPDATE_ROLLBACK_REQUIRED":
         return "Не вдалося відновити файли плагіна." + (bkp ? " Резервна копія: " + bkp + "." : "") + " Синхронізацію призупинено до відновлення.";
+      case "INVALID_INSTALLED_MANIFEST":
+        return "Не знайдено коректний manifest.json у папці плагіна. Оновіть через Community Plugins або перевстановіть .zip у папку плагінів Vault.";
       case "INVALID_ARCHIVE":
       case "INVALID_MANIFEST":
-        return "Завантажений архів оновлення некоректний або пошкоджений. Попередні файли збережено — спробуйте ще раз або встановіть .zip вручну.";
+        return "Завантажений архів оновлення некоректний або пошкоджений. Попередні файли збережено — спробуйте ще раз або оновіть через Community Plugins.";
       case "UPDATE_CHECK_UNAVAILABLE":
         return "Перевірка версії недоступна. Перевірте інтернет і натисніть «Перевірити ще раз».";
       case "UPDATE_CANCELLED":
@@ -5782,6 +5784,68 @@ module.exports = class FlightClubMarkdown extends Plugin {
         if (code) return "Оновлення не завершене (" + code + "). Попередні файли плагіна збережено. Повторіть спробу.";
         return (typeof errorOrCode === "object" && errorOrCode?.message) ? errorOrCode.message : "Оновлення не завершене. Попередні файли плагіна збережено.";
     }
+  }
+
+  openCommunityPluginDirect(modalToClose = null){
+    if(modalToClose){
+      try{modalToClose.close();}catch{}
+    }
+    const deepLink='obsidian://show-plugin?id=flightclub-markdown';
+    let triggered=false;
+    if(typeof document!=='undefined'&&typeof document.createElement==='function'){
+      try{
+        const a=document.createElement('a');
+        a.href=deepLink;
+        a.rel='noopener noreferrer';
+        a.style.display='none';
+        document.body?.appendChild?.(a);
+        a.click?.();
+        a.remove?.();
+        triggered=true;
+      }catch{}
+    }
+    if(!triggered){
+      this.openSite('https://community.obsidian.md/plugins/flightclub-markdown',undefined,{external:true});
+    }
+    new Notice('Відкрито сторінку FlightClub Markdown в Obsidian — натисніть «Оновити» (Update).');
+  }
+
+  openCommunityPluginUpdate(modalToClose = null){
+    // Close our modal FIRST so closing it never dismisses or hides Obsidian's Settings modal on macOS/Desktop.
+    if(modalToClose){
+      try{modalToClose.close();}catch{}
+    }
+    const openTab=()=>{
+      let opened=false;
+      try{
+        if(typeof this.app?.setting?.open==='function'){
+          this.app.setting.open();
+          this.app.setting.openTabById?.('community-plugins');
+          opened=true;
+        }
+      }catch{}
+      if(!opened){
+        this.openCommunityPluginDirect(null);
+        return;
+      }
+      if(typeof this.app?.plugins?.checkForUpdates==='function'){
+        void Promise.resolve()
+          .then(()=>this.app.plugins.checkForUpdates())
+          .then(()=>{
+            try{
+              if(this.app?.setting?.containerEl?.isConnected!==false){
+                this.app?.setting?.openTabById?.('community-plugins');
+              }
+            }catch{}
+          })
+          .catch(()=>{});
+      }
+      new Notice(Platform?.isMobileApp
+        ? 'На телефоні: відкрито Сторонні плагіни → «Перевірити оновлення» → Оновити FlightClub Markdown.'
+        : 'Відкрито Community Plugins: натисніть «Перевірити оновлення» (Check for updates) → Оновити FlightClub Markdown.');
+    };
+    if(typeof setTimeout==='function') setTimeout(openTab, 40);
+    else openTab();
   }
 
   showUpdateDialog(){
@@ -5817,8 +5881,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
       const isCommunityManaged=Boolean(FC_PLUGIN_UPDATE?.COMMUNITY_MANAGED);
       content.createEl('p',{text:isCommunityManaged
         ? (Platform?.isMobileApp
-          ? 'На телефоні (iOS/Android) оновлення встановлюється через Налаштування → Сторонні плагіни (Community Plugins) → «Перевірити оновлення» або BRAT. Ваші нотатки й налаштування зберігаються.'
-          : 'Ця збірка оновлюється через Налаштування → Сторонні плагіни (Community Plugins) → «Check for updates» або BRAT. Ваші нотатки й налаштування зберігаються.')
+          ? 'На телефоні (iOS/Android) оновлення встановлюється через Налаштування → Сторонні плагіни (Community Plugins) → «Перевірити оновлення». Ваші нотатки й налаштування зберігаються.'
+          : 'Ця збірка оновлюється через Налаштування → Сторонні плагіни (Community Plugins) → «Перевірити оновлення». Ваші нотатки й налаштування зберігаються.')
         : (state.status==='required'
           ? 'Для синхронізації потрібна актуальна версія плагіна. Ваші нотатки й налаштування зберігаються.'
           : 'Перевірений пакет встановлюється зі збереженням акаунта, налаштувань і локальних файлів.')});
@@ -5832,25 +5896,16 @@ module.exports = class FlightClubMarkdown extends Plugin {
         status.setText('У вас уже встановлена актуальна версія FlightClub Markdown.');
       }
       const actions=content.createDiv({cls:'fc-update-actions'});
-      if(state.release&&state.status!=='current'&&state.status!=='installed'){
-        if(isCommunityManaged){
-          const openCommunity=actions.createEl('button',{text:'Відкрити оновлення в Obsidian',cls:'mod-cta',attr:{type:'button'}});
-          openCommunity.addEventListener('click',()=>{
-            try{
-              if(typeof this.app?.plugins?.checkForUpdates==='function'){
-                void this.app.plugins.checkForUpdates();
-              }
-            }catch{}
-            try{
-              this.app?.setting?.open?.();
-              this.app?.setting?.openTabById?.('community-plugins');
-            }catch{}
-            new Notice(Platform?.isMobileApp
-              ? 'На телефоні: Налаштування → Сторонні плагіни → «Перевірити оновлення» → Оновити FlightClub Markdown.'
-              : 'Відкрито Community Plugins: натисніть «Check for updates» (Перевірити оновлення), щоб оновити FlightClub Markdown.');
-            modal.close();
-          });
-        }else{
+      const needsUpdateAction=Boolean(state.release&&state.status!=='current'&&state.status!=='installed');
+      if(isCommunityManaged){
+        if(needsUpdateAction||state.status==='unavailable'||Boolean(activeError)){
+          const openCommunity=actions.createEl('button',{text:'Відкрити Community Plugins',cls:'mod-cta',attr:{type:'button'}});
+          openCommunity.addEventListener('click',()=>this.openCommunityPluginUpdate(modal));
+          const directCard=actions.createEl('button',{text:'Сторінка плагіна в Obsidian',attr:{type:'button'}});
+          directCard.addEventListener('click',()=>this.openCommunityPluginDirect(modal));
+        }
+      }else{
+        if(needsUpdateAction){
           const update=actions.createEl('button',{text:'Оновити зараз',cls:'mod-cta',attr:{type:'button'}});
           update.disabled=Boolean(this.updatingPlugin||['downloading','installing'].includes(state.status));
           update.addEventListener('click',async()=>{
@@ -5864,10 +5919,19 @@ module.exports = class FlightClubMarkdown extends Plugin {
             }
           });
         }
+        if(activeError||state.status==='unavailable'){
+          const fallbackCommunity=actions.createEl('button',{text:'Оновити через Community Plugins',attr:{type:'button'}});
+          fallbackCommunity.addEventListener('click',()=>this.openCommunityPluginUpdate(modal));
+        }
       }
-      const showCopyZip=!isCommunityManaged&&Boolean(state.release?.url)&&Boolean(activeError)&&
+      const showZipFallbacks=!isCommunityManaged&&Boolean(state.release?.url)&&Boolean(activeError)&&
         !['UPDATE_CHECK_UNAVAILABLE','OBSIDIAN_UPDATE_REQUIRED','UPDATE_CANCELLED','UPDATE_BUSY'].includes(activeError?.code||'');
-      if(showCopyZip){
+      if(showZipFallbacks){
+        const downloadZip=actions.createEl('button',{text:'Завантажити .zip у браузері',attr:{type:'button'}});
+        downloadZip.addEventListener('click',()=>{
+          this.openSite(state.release.url,undefined,{external:true});
+          new Notice('Відкрито завантаження .zip у браузері.');
+        });
         const copyZip=actions.createEl('button',{text:'Скопіювати посилання .zip',attr:{type:'button'}});
         copyZip.addEventListener('click',()=>void this.copyTextToClipboard(state.release.url,'Посилання на .zip скопійовано'));
       }
@@ -5888,18 +5952,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
 
   async installPluginUpdate(){
     if(FC_PLUGIN_UPDATE?.COMMUNITY_MANAGED){
-      try{
-        if(typeof this.app?.plugins?.checkForUpdates==='function'){
-          void this.app.plugins.checkForUpdates();
-        }
-      }catch{}
-      try{
-        this.app?.setting?.open?.();
-        this.app?.setting?.openTabById?.('community-plugins');
-      }catch{}
-      new Notice(Platform?.isMobileApp
-        ? 'На телефоні: Налаштування → Сторонні плагіни → «Перевірити оновлення» → Оновити FlightClub Markdown.'
-        : 'Оновіть FlightClub Markdown через Community Plugins → Check for updates.');
+      this.openCommunityPluginUpdate(this.updateDialog);
       return;
     }
     if(this.updatingPlugin)return;
@@ -6054,23 +6107,14 @@ module.exports = class FlightClubMarkdown extends Plugin {
       cls:'fc-hero-tutorial-btn'+(tutorialUnseen?' is-unseen':' is-seen'),
       attr:{
         type:'button',
-        title:tutorialUnseen
-          ? 'Туторіал: як користуватися Obsidian та плагіном FlightClub (натисніть для перегляду)'
-          : 'Відкрити туторіал по Obsidian та FlightClub',
-        'aria-label':tutorialUnseen
-          ? 'Новий туторіал по Obsidian та FlightClub'
-          : 'Туторіал по Obsidian та FlightClub',
+        title:'Посібник по Obsidian та FlightClub',
+        'aria-label':'Посібник по Obsidian та FlightClub',
         'data-fc-tutorial-btn':tutorialUnseen ? 'unseen' : 'seen',
       },
     });
     const tutIconEl=tutBtn.createSpan({cls:'fc-hero-tutorial-icon',attr:{'aria-hidden':'true'}});
-    if(tutorialUnseen){
-      obsidian.setIcon?.(tutIconEl,'alert-circle');
-      if(!tutIconEl.firstChild) tutIconEl.setText('!');
-    }else{
-      obsidian.setIcon?.(tutIconEl,'book-open');
-      if(!tutIconEl.firstChild) tutIconEl.setText('?');
-    }
+    obsidian.setIcon?.(tutIconEl,'book-open');
+    if(!tutIconEl.firstChild) tutIconEl.setText('?');
     tutBtn.addEventListener('click',()=>{
       if(!this.tutorialSeen){
         this.tutorialSeen=true;
@@ -22118,8 +22162,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
       activeLink?.slug || "",
       Boolean(activeBaseline),
       Boolean(this.updater?.blocked?.()),
-      this.updater?.state?.status || "",
-      this.updater?.state?.release?.version || "",
+      this.updater?.snapshot?.()?.status || "",
+      this.updater?.snapshot?.()?.release?.version || "",
       Boolean(this.checkingVersion),
       Boolean(this.updatingPlugin),
       Boolean(this.liveSession?.conflict),

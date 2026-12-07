@@ -4,7 +4,24 @@ const ORIGIN = "https://flightclub.com.ua";
 const PLUGIN = "flightclub-markdown";
 const SEMVER = /^(0|[1-9]\d{0,4})\.(0|[1-9]\d{0,4})\.(0|[1-9]\d{0,4})$/;
 const MAX_ARCHIVE = 2 * 1024 * 1024;
-const failure = code => Object.assign(new Error(code), { code });
+const failure = (code, detail) => Object.assign(new Error(detail ? code + ": " + detail : code), { code });
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+function safeParseJsonResponse(response) {
+  if (!response) return null;
+  try {
+    if (response.json && typeof response.json === "object") return response.json;
+  } catch {
+    // Obsidian's response.json getter throws SyntaxError on non-JSON bodies
+  }
+  if (typeof response.text === "string" && response.text.trim().startsWith("{")) {
+    try {
+      return JSON.parse(response.text);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
 const compare = (a, b) => {
   if (!SEMVER.test(a || "") || !SEMVER.test(b || "")) throw failure("INVALID_VERSION");
   const x = a.split(".").map(Number), y = b.split(".").map(Number);
@@ -40,25 +57,28 @@ function createPluginUpdater({ requestUrl, getVersion, onState = () => {}, now =
     if (checking) return checking;
     if (!force && state.verifiedAt && now() - state.verifiedAt < (state.error ? 30000 : 600000)) return { ...state };
     checking = (async () => {
-      try {
-        const bust = force ? "&_ts=" + now() : "";
-        const response = await requestUrl({
-          url: ORIGIN + "/m/obsidian-sync?obsidian=release-v1" + bust,
-          method: "GET",
-          headers: { "Cache-Control": "no-cache", "Pragma": "no-cache" },
-          throw: false,
-        });
-        if (response.status !== 200) throw failure("UPDATE_CHECK_UNAVAILABLE");
-        let parsedBody = response.json;
-        if (!parsedBody && typeof response.text === "string" && response.text.trim().startsWith("{")) {
-          parsedBody = JSON.parse(response.text);
+      let lastError = null;
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+          const bust = (force || attempt > 1) ? "&_ts=" + now() : "";
+          const response = await requestUrl({
+            url: ORIGIN + "/m/obsidian-sync?obsidian=release-v1" + bust,
+            method: "GET",
+            headers: { "Cache-Control": "no-cache", "Pragma": "no-cache" },
+            throw: false,
+          });
+          if (!response || response.status !== 200) throw failure("UPDATE_CHECK_UNAVAILABLE", "HTTP " + (response?.status || 0));
+          const parsedBody = safeParseJsonResponse(response);
+          const release = parseRelease(parsedBody), installed = getVersion();
+          const status = compare(installed, release.minimumVersion) < 0 ? "required" : compare(installed, release.version) < 0 ? "available" : "current";
+          return publish({ status, release, verifiedAt: now(), error: null });
+        } catch (error) {
+          lastError = error;
+          if (error?.code === "INVALID_RELEASE" || error?.code === "INVALID_VERSION") break;
+          if (attempt < 3) await sleep(attempt * 150);
         }
-        const release = parseRelease(parsedBody), installed = getVersion();
-        const status = compare(installed, release.minimumVersion) < 0 ? "required" : compare(installed, release.version) < 0 ? "available" : "current";
-        return publish({ status, release, verifiedAt: now(), error: null });
-      } catch (error) {
-        return publish({ status: state.status === "required" ? "required" : "unavailable", verifiedAt: now(), error: error.code || "UPDATE_CHECK_UNAVAILABLE" });
       }
+      return publish({ status: state.status === "required" ? "required" : "unavailable", verifiedAt: now(), error: lastError?.code || "UPDATE_CHECK_UNAVAILABLE" });
     })();
     try { return await checking; } finally { checking = null; }
   }
