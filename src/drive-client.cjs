@@ -1792,6 +1792,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     lookup, entries = [], forget = () => {}, report = () => {}, onEntry = () => {},
     shouldContinue = () => true, pendingDeletes = [], consumeDelete = () => {},
     pendingMoves = [], consumeMove = () => {}, isEditorDirty = () => false,
+    isActivelyTyping = () => false,
     isActiveLiveFile = () => false,
     allowBulkTrash = false, pushLocal = true, getShareMeta = null,
     driveFolders = null, rememberFolder = () => {}, forgetFolder = () => {},
@@ -1945,7 +1946,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     const counts = {
       saved: 0, downloaded: 0, uploaded: 0, created: 0, movedLocal: 0, movedRemote: 0,
       foldersMovedRemote: 0, foldersCreatedRemote: 0, foldersTrashedRemote: 0,
-      prunedEmptyFolders: 0, trashedRemote: 0, archivedConflicts: 0, archivedRemoteDelete: 0, migratedArchive: 0,
+      prunedEmptyFolders: 0, trashedRemote: 0, archivedConflicts: 0, archivedRemoteDelete: 0, migratedArchive: 0, cleanRemoteDelete: 0,
       duplicateLocalCopies: 0,
       unchanged: 0, fastSkipped: 0, dirty: 0, deferred: 0, conflicts: 0, skipped: 0,
       available: remoteFiles.length, partial: Boolean(listing.partial),
@@ -3482,29 +3483,38 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     if (!shouldContinue()) throw syncError("SYNC_CANCELLED");
 
     // Shared bounded Drive probe used by both Step 4 (tracked files) and Step 5 (untracked .md with embedded Drive ID).
-    let probeBudget = 30;
+    let probeBudget = 120;
     const probeGoneCache = new Map();
+    const probeGonePending = new Map();
     const confirmGoneOnDrive = async fileId => {
       const idStr = String(fileId || "");
       if (bindingTransition || !ID.test(idStr)) return true;
       if (probeGoneCache.has(idStr)) return probeGoneCache.get(idStr);
+      if (probeGonePending.has(idStr)) return probeGonePending.get(idStr);
       if (probeBudget <= 0) return false;
       probeBudget--;
-      try {
-        await call(identity, { file: idStr, revision: listing.bindingRevision });
-        probeGoneCache.set(idStr, false);
-        return false;
-      } catch (err) {
-        if (err?.code === "AUTH_REQUIRED" || err?.code === "ROOT_BINDING_CHANGED") throw err;
-        const gone = GONE_CODES.has(err?.code);
-        probeGoneCache.set(idStr, gone);
-        return gone;
-      }
+      const job = (async () => {
+        try {
+          await call(identity, { file: idStr, revision: listing.bindingRevision });
+          probeGoneCache.set(idStr, false);
+          return false;
+        } catch (err) {
+          if (err?.code === "AUTH_REQUIRED" || err?.code === "ROOT_BINDING_CHANGED") throw err;
+          const gone = GONE_CODES.has(err?.code);
+          probeGoneCache.set(idStr, gone);
+          return gone;
+        } finally {
+          probeGonePending.delete(idStr);
+        }
+      })();
+      probeGonePending.set(idStr, job);
+      return job;
     };
 
     // 4) Drive deletions: when tree listing is complete, archive & remove tracked files deleted in Drive.
     if (!listing.partial) {
       const removedInStep4Dirs = [...revertedFromDirs];
+      const step4Candidates = [];
       for (const [trackedPath, row] of [...entries]) {
         if (!shouldContinue()) break;
         if (row?.userId !== identity.userId || row?.kind === "platform") continue;
@@ -3515,6 +3525,25 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
           emit("deferred", null, trackedPath, { reason: "open_editor" });
           continue;
         }
+        step4Candidates.push({ trackedPath, row, existing });
+      }
+      if (step4Candidates.length > 1 && !bindingTransition) {
+        let probeIdx = 0;
+        let probeFatal = null;
+        await Promise.all(Array.from({ length: Math.min(6, step4Candidates.length) }, async () => {
+          while (!probeFatal && probeIdx < step4Candidates.length && shouldContinue()) {
+            const item = step4Candidates[probeIdx++];
+            try {
+              await confirmGoneOnDrive(item.row.fileId);
+            } catch (err) {
+              probeFatal = err;
+            }
+          }
+        }));
+        if (probeFatal) throw probeFatal;
+      }
+      for (const { trackedPath, row, existing } of step4Candidates) {
+        if (!shouldContinue()) break;
         if (!(await confirmGoneOnDrive(row.fileId))) {
           counts.deferred++;
           emit("deferred", null, trackedPath, { reason: "unlisted_on_drive", fileId: row.fileId });
@@ -3522,12 +3551,19 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
         }
         if (existing instanceof TFile) {
           const localBytes = await vault.readBinary(existing);
+          const localHash = await hashBytes(localBytes);
+          const localClean = Boolean(!bindingTransition && row?.sha256 && (localHash === row.sha256 || (row.remoteSha256 && localHash === row.remoteSha256)));
           const backup = await writeArchiveBackup(row.sourcePath || trackedPath, localBytes, bindingTransition ? "migrated-root" : "deleted-on-drive");
           await removeLocal(existing);
           counts.archivedRemoteDelete++;
           if (bindingTransition) counts.migratedArchive++;
-          counts.backups.push({ path: trackedPath, backupPath: backup, reason: bindingTransition ? "root_migrated" : "deleted_on_drive" });
-          emit("archived_delete", null, trackedPath, { backupPath: backup, ...(bindingTransition ? { bindingTransition: true } : {}) });
+          else if (localClean) counts.cleanRemoteDelete++;
+          counts.backups.push({ path: trackedPath, backupPath: backup, reason: bindingTransition ? "root_migrated" : localClean ? "deleted_on_drive_clean" : "deleted_on_drive" });
+          emit("archived_delete", null, trackedPath, {
+            backupPath: backup,
+            ...(bindingTransition ? { bindingTransition: true } : {}),
+            ...(localClean ? { cleanRemoteDelete: true } : {}),
+          });
         }
         const parentDir = trackedPath.includes("/") ? trackedPath.slice(0, trackedPath.lastIndexOf("/")) : "";
         if (parentDir) removedInStep4Dirs.push(parentDir);
@@ -3650,7 +3686,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
           emit("deferred", null, file.path, { reason: "unlisted_on_drive", fileId: trackedRow.fileId });
           continue;
         }
-        if (isEditorDirty(file)) {
+        if (isActivelyTyping(file)) {
           counts.deferred++;
           emit("deferred", null, file.path, { reason: "open_editor" });
           continue;
@@ -3977,10 +4013,11 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
       }
     }
 
-    // A new open Canvas already has the paired root revision. The server still checks the path, binding and write role.
+    // A new open Canvas or Markdown note already has the paired root revision. The server still checks path, binding and write role.
     const preferred = getLocalRoot();
-    const directCanvas = format === "canvas" && UUID.test(createBindingRevision || "") && preferred && file.path.startsWith(preferred + "/");
-    const listing = directCanvas ? { canEdit: true, bindingRevision: createBindingRevision } : await manifest(identity);
+    const inRoot = preferred ? file.path.startsWith(preferred + "/") : !RESERVED_LOCAL_ROOT.test(file.path);
+    const directCreate = (format === "canvas" || format === "text") && UUID.test(createBindingRevision || "") && inRoot;
+    const listing = directCreate ? { canEdit: true, bindingRevision: createBindingRevision } : await manifest(identity);
     if (!listing.canEdit) throw syncError("WRITE_DENIED");
     const rel = preferred && file.path.startsWith(preferred + "/") ? file.path.slice(preferred.length + 1) : file.path;
     if (!rel || !validPath(rel) || EXCLUDED.test(file.path)) throw syncError("ACCESS_DENIED");
@@ -4138,6 +4175,126 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     return { ok: true, status: "downloaded", fileId: baseline.fileId, version: remoteVersion, backupPath, content: finalText, healedFromGoogleDocs, path: file.path };
   }
 
+  // On-demand 1-file Download by fileId or remotePath (used by peer teleport & recent-commit fast pull when file is not yet local).
+  async function pullRemoteFileById({ fileId = null, remotePath = null, bindingRevision = null, getShareMeta = null, markInternalPath = () => {} } = {}) {
+    const identity = getIdentity();
+    if (!identity) throw syncError("AUTH_REQUIRED");
+    const encoder = new TextEncoder();
+    let targetId = ID.test(String(fileId || "")) ? String(fileId) : null;
+    let rev = UUID.test(String(bindingRevision || "")) ? String(bindingRevision) : null;
+    let knownCanEdit = true;
+    let resolvedRelPath = typeof remotePath === "string" && remotePath.trim()
+      ? remotePath.trim().replace(/^\/+/, "").replace(/^FlightClub(?:_Vault[^/]*)?\//i, "")
+      : null;
+
+    if (!targetId) {
+      if (!resolvedRelPath) return { ok: false, status: "not_on_drive" };
+      const listing = await manifest(identity);
+      rev = listing.bindingRevision || rev;
+      knownCanEdit = Boolean(listing.canEdit);
+      const norm = p => String(p || "").replace(/^\/+/, "").replace(/^FlightClub(?:_Vault[^/]*)?\//i, "").normalize("NFKC").toLowerCase();
+      const wantNorm = norm(resolvedRelPath);
+      const wantStripped = wantNorm.includes("/") ? wantNorm.split("/").slice(1).join("/") : wantNorm;
+      const wantBase = wantNorm.split("/").pop() || "";
+      let matched = null;
+      const baseHits = [];
+      for (const f of listing.files || []) {
+        if (!copyable(f)) continue;
+        const fp = norm(f.path);
+        if (fp === wantNorm || fp === wantStripped || fp.endsWith("/" + wantNorm)) {
+          matched = f;
+          break;
+        }
+        if (wantBase && fp.split("/").pop() === wantBase) baseHits.push(f);
+      }
+      if (!matched && baseHits.length === 1) matched = baseHits[0];
+      if (!matched || !ID.test(String(matched.id || ""))) return { ok: false, status: "not_on_drive" };
+      targetId = String(matched.id);
+      resolvedRelPath = matched.path;
+    }
+
+    let remote;
+    try {
+      remote = await call(identity, { file: targetId, ...(rev ? { revision: rev } : {}) });
+    } catch (err) {
+      if (GONE_CODES.has(err?.code)) return { ok: false, status: "not_on_drive" };
+      throw err;
+    }
+    if (remote.file?.id !== targetId || !VERSION.test(remote.revision?.version) || !SHA.test(remote.sha256) || typeof remote.base64 !== "string" || remote.base64.length > 11_400_000) {
+      throw syncError("SYNC_UNAVAILABLE");
+    }
+    const remoteBuf = fromBase64(remote.base64);
+    if (await hashBytes(remoteBuf) !== remote.sha256) throw syncError("CONTENT_MISMATCH");
+
+    const rawRel = String(remote.file.path || resolvedRelPath || remote.file.name || "").replace(/^\/+/, "");
+    if (!rawRel || !validPath(rawRel)) throw syncError("ACCESS_DENIED");
+    const preferred = getLocalRoot();
+    const localPath = preferred ? `${preferred}/${rawRel}` : rawRel;
+    if (RESERVED_LOCAL_ROOT.test(localPath) || EXCLUDED.test(localPath)) throw syncError("ACCESS_DENIED");
+
+    const kind = remote.file.kind || (extOf(localPath) === "canvas" ? "canvas" : /\.(?:md|markdown)$/i.test(localPath) ? "markdown" : "text");
+    const textFile = isTextKind(kind);
+    let finalBytes = remoteBuf;
+    let finalText = null;
+    if (textFile) {
+      const rawRemoteText = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(remoteBuf);
+      finalText = rawRemoteText;
+      if (/\.(?:md|markdown)$/i.test(localPath) && ID.test(targetId) && !isTemplateFilePath(localPath)) {
+        const share = typeof getShareMeta === "function" ? getShareMeta(localPath, targetId) : null;
+        const siteUrl = siteVaultEditUrl(origin, targetId);
+        const driveUrl = driveViewUrl(targetId);
+        finalText = upsertYamlProperties(rawRemoteText, {
+          ...(siteUrl ? { site_url: siteUrl } : {}),
+          ...(driveUrl ? { drive_url: driveUrl } : {}),
+          ...(share?.shareUrl ? { share_url: share.shareUrl } : {}),
+          ...(Array.isArray(share?.roles) ? { roles: share.roles } : {}),
+          ...(typeof share?.isPublic === "boolean" ? { public: share.isPublic } : {}),
+        }, {
+          parseYaml,
+          unescapeBodyCallouts: shouldUnescapeCalloutsOnPath(localPath),
+        });
+        const enc = encoder.encode(finalText);
+        finalBytes = enc.buffer.slice(enc.byteOffset, enc.byteOffset + enc.byteLength);
+      }
+    }
+    const finalSha = await hashBytes(finalBytes);
+    const parentParts = localPath.split("/").slice(0, -1);
+    for (let i = 1; i <= parentParts.length; i++) {
+      const dir = parentParts.slice(0, i).join("/");
+      if (!(vault.getAbstractFileByPath(dir) instanceof TFolder)) {
+        markInternalPath(dir);
+        try { await vault.createFolder(dir); } catch {}
+      }
+    }
+    markInternalPath(localPath);
+    let savedFile = vault.getAbstractFileByPath(localPath);
+    if (savedFile instanceof TFile) {
+      if (textFile && typeof vault.process === "function") await vault.process(savedFile, () => finalText);
+      else if (typeof vault.modifyBinary === "function") await vault.modifyBinary(savedFile, finalBytes);
+    } else if (textFile && typeof vault.create === "function") {
+      savedFile = await vault.create(localPath, finalText);
+    } else {
+      savedFile = await vault.createBinary(localPath, finalBytes);
+    }
+    savedFile = vault.getAbstractFileByPath(localPath) || savedFile;
+    if (extOf(localPath) === "base" && finalText !== null) cacheBaseText(targetId, localPath, finalText);
+    const finalRev = String(remote.bindingRevision || rev || "");
+    remember(localPath, {
+      userId: identity.userId,
+      fileId: targetId,
+      bindingRevision: finalRev || null,
+      version: String(remote.revision.version),
+      sha256: finalSha,
+      remoteSha256: remote.sha256,
+      kind,
+      canEdit: Boolean(remote.canEdit ?? knownCanEdit),
+      sourcePath: rawRel,
+      propsVersion: 3,
+      ...statMeta(savedFile),
+    });
+    return { ok: true, status: "downloaded", fileId: targetId, localPath, file: savedFile, version: String(remote.revision.version), content: finalText };
+  }
+
   async function cleanupDuplicateLocalCopies({ duplicates = [], markInternalPath = () => {}, forget = () => {} } = {}) {
     let removed = 0, archived = 0, skipped = 0, prunedFolders = 0;
     const parentDirs = new Set();
@@ -4281,7 +4438,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     }
   }
 
-  return { preview, previewDesync, peekManifest, pull, sync, pushSingleFile, pullSingleFile, trashSingleFile, cleanupDuplicateLocalCopies, prepare, publish, pullPlatform, publishPlatform, platformHistory, inspect, resolveReview,
+  return { preview, previewDesync, peekManifest, pull, sync, pushSingleFile, pullSingleFile, pullRemoteFileById, trashSingleFile, cleanupDuplicateLocalCopies, prepare, publish, pullPlatform, publishPlatform, platformHistory, inspect, resolveReview,
     clearReviews: () => reviews.clear() };
 }
 

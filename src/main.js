@@ -9,7 +9,7 @@ const { MarkdownView, Menu, Modal, Notice, Platform, Plugin, TFile, TFolder, req
 /*__FC_PLUGIN_UPDATE__*/
 /*__FC_MARKDOWN_MEDIA__*/
 /*__FC_MARKDOWN_DIFF__*/
-const PLUGIN_VERSION = "1.17.12";
+const PLUGIN_VERSION = "1.17.13";
 const FC_PRESENCE_BUCKET_LABEL = {
   online: "онлайн",
   day: "на днях",
@@ -6724,7 +6724,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
     return leaf;
   }
 
-  async openDriveFileInObsidian(fileId, remotePath) {
+  async openDriveFileInObsidian(fileId, remotePath, opts = {}) {
+    this._lastOpenDriveFileStatus = null;
     const target = this.findLiveDriveFile(fileId, remotePath);
     if (target) {
       await this.openFileInMainWorkspace(target);
@@ -6733,9 +6734,40 @@ module.exports = class FlightClubMarkdown extends Plugin {
         this.liveSession.forceRefresh = true;
         this.queueLiveCheck?.(this.liveSession, 50);
       }
+      this._lastOpenDriveFileStatus = "local";
       return target;
     }
-    if (fileId) {
+    if (!opts?.skipRemotePull && (fileId || remotePath) && this.accountVerified && this.vaultConfig?.deviceToken &&
+        typeof this.driveClient?.pullRemoteFileById === "function") {
+      try {
+        const pulled = await this.driveClient.pullRemoteFileById({
+          fileId: fileId || null,
+          remotePath: remotePath || null,
+          bindingRevision: this.vaultConfig?.revision || null,
+          getShareMeta: (lp, fid) => this.shareMetaForSync(lp, fid),
+          markInternalPath: (p) => this.markInternalSyncWrite(p),
+        });
+        if (pulled?.ok && pulled.file) {
+          await this.persist?.().catch(() => {});
+          this.notifyGraphViewsVaultChanged?.();
+          await this.openFileInMainWorkspace(pulled.file);
+          this.attachLiveSessionToActiveNote?.(pulled.file);
+          if (this.liveSession?.file === pulled.file) {
+            this.liveSession.forceRefresh = true;
+            this.queueLiveCheck?.(this.liveSession, 50);
+          }
+          this._lastOpenDriveFileStatus = "downloaded";
+          return pulled.file;
+        }
+        if (pulled?.status === "not_on_drive") {
+          this._lastOpenDriveFileStatus = "not_on_drive";
+          return null;
+        }
+      } catch {
+        this._lastOpenDriveFileStatus = "error";
+      }
+    }
+    if (!opts?.noWebFallback && fileId) {
       this.openSite(`${SITE}/markdown?view=vault&file=${encodeURIComponent(fileId)}&edit=1`);
     }
     return null;
@@ -9685,7 +9717,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
     let targetFile = isCurrent ? active : null;
     if (!targetFile) {
       if (room.kind === "drive" && (room.fileId || room.path)) {
-        targetFile = await this.openDriveFileInObsidian(room.fileId, room.path);
+        targetFile = await this.openDriveFileInObsidian(room.fileId, room.path, { noWebFallback: true });
       } else if (room.kind === "shared" && room.path) {
         const found = this.app?.vault?.getAbstractFileByPath?.(room.path)
           || this.app?.vault?.getAbstractFileByPath?.(`FlightClub Shared/${room.path}`);
@@ -9703,6 +9735,12 @@ module.exports = class FlightClubMarkdown extends Plugin {
       if (room.title === "Gantt View" && typeof this.activateZoneGraphView === "function") {
         await this.activateZoneGraphView("domains", { layout: "gantt" });
         return true;
+      }
+      if (room.kind === "drive" && (this._lastOpenDriveFileStatus === "not_on_drive" || !room.fileId)) {
+        const docLabel = room.title || room.path || "Файл";
+        const peerLabel = peer?.name || "автор";
+        new Notice(`«${docLabel}» ще не завантажено на Google Drive (${peerLabel}). Якщо в учасника на паузі Live Edit — потрібно увімкнути синхронізацію.`, 7000);
+        return false;
       }
       new Notice("Файл не знайдено локально — натисніть «Оновити з Drive» для синхронізації.");
       return false;
@@ -10428,13 +10466,14 @@ module.exports = class FlightClubMarkdown extends Plugin {
       const activeTitle = active?.basename || (activeLeafType === ZONE_GRAPH_VIEW_TYPE ? "Gantt View" : "Obsidian Vault");
       const fileId = active ? (this.resolveDriveIdForFile?.(active) || this.driveFiles?.get?.(active.path)?.fileId || null) : null;
       const isBase = /\.base$/i.test(String(active?.path || ""));
-      const actionDetail = activeLeafType === ZONE_GRAPH_VIEW_TYPE
+      const pausedSuffix = (!this.vaultConfig?.liveEnabled && this.vaultConfig?.livePausedByUser) ? " · синхрон на паузі" : "";
+      const actionDetail = (activeLeafType === ZONE_GRAPH_VIEW_TYPE
         ? "переглядає Gantt View"
         : isBase
           ? `працює у базі «${activeTitle}»`
           : active
             ? `переглядає «${activeTitle}»`
-            : "онлайн у вольті";
+            : "онлайн у вольті") + pausedSuffix;
       await this.timedSiteRequest({
         url: SITE + "/m/obsidian-sync?api=1&obsidian=drive-live-v1",
         method: "POST",
@@ -11486,6 +11525,11 @@ module.exports = class FlightClubMarkdown extends Plugin {
       return;
     }
     if (kind === "rename" && oldPath) {
+      if (this.priorityCanvasJobs?.has(oldPath)) {
+        clearTimeout(this.priorityCanvasJobs.get(oldPath));
+        this.priorityCanvasJobs.delete(oldPath);
+      }
+      this.dirtyDriveFiles?.delete(oldPath);
       const base = this.driveFiles?.get(oldPath) || this.driveFiles?.get(file.path);
       if (base && base.kind !== "platform" && base.fileId && base.userId === this.vaultConfig?.pairedUserId &&
           (this.isPathInDriveRoot(oldPath) || this.isPathInDriveRoot(file.path))) {
@@ -11513,6 +11557,14 @@ module.exports = class FlightClubMarkdown extends Plugin {
             this.scheduleDriveSync(file.path);
           }
         }
+      } else if (!base && this.isPathInDriveRoot(file.path)) {
+        if (!this.vaultConfig?.liveEnabled && this.vaultConfig?.livePausedByUser) {
+          this.recordPausedLiveEdit?.(file);
+        } else if (!this.queueOpenCanvasCreate(file)) {
+          this.dirtyDriveFiles ??= new Set();
+          this.dirtyDriveFiles.add(file.path);
+          this.scheduleDriveSync(file.path);
+        }
       }
       return;
     }
@@ -11538,10 +11590,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
         this.scheduleLiveEditorPush(null, file, this.liveSession.key);
         return;
       }
-      if (kind === "modify") {
-        this.dirtyDriveFiles ??= new Set();
-        this.dirtyDriveFiles.add(file.path);
-      }
+      this.dirtyDriveFiles ??= new Set();
+      this.dirtyDriveFiles.add(file.path);
       if (!this.vaultConfig?.liveEnabled && this.vaultConfig?.livePausedByUser) {
         this.recordPausedLiveEdit?.(file);
         return;
@@ -12001,31 +12051,54 @@ module.exports = class FlightClubMarkdown extends Plugin {
     const path = file?.path;
     const revision = this.vaultConfig?.revision;
     const canWrite = this.vaultConfig?.pairedCanSyncWrite ?? this.vaultConfig?.pairedCanEdit ?? this.accountIsAdmax;
+    const isCanvas = /\.canvas$/i.test(String(path || ""));
+    const isMd = /\.md$/i.test(String(path || ""));
     if (!this.alive || !this.accountVerified || !this.vaultConfig?.deviceToken || !this.vaultConfig.liveEnabled ||
         this.vaultConfig.driveAutoSync === false || this.updatingPlugin || this.updater?.blocked() || !canWrite ||
-        !UUID.test(revision || "") || !path || !/\.canvas$/i.test(path) || isSyncArchivePath(path) ||
+        this.driveDownloading || !UUID.test(revision || "") || !path || (!isCanvas && !isMd) ||
+        isSyncArchivePath(path) || isTemplateOrArchivePath(path) ||
         /(?:^|\/)FlightClub Canvas — /i.test(path) || !this.isPathInDriveRoot(path) ||
-        this.app?.workspace?.getActiveFile?.() !== file || this.driveBaselineFor(file) || !this.driveClient?.pushSingleFile) return false;
+        this.driveBaselineFor(file) || !this.driveClient?.pushSingleFile) return false;
     this.priorityCanvasJobs ??= new Map();
     if (this.priorityCanvasJobs.has(path)) return true;
-    const timer = setTimeout(async () => {
+    if (this.priorityCanvasJobs.size >= 4) return false;
+    const isUntitled = /(?:^|\/)(?:Untitled|Без назви)(?:\s+\d+)?\.(?:canvas|md)$/i.test(path);
+    const delayMs = isCanvas ? (isUntitled ? 1800 : 250) : 1500;
+    let currentTimer = null;
+    const runJob = async () => {
+      const myTimer = currentTimer;
       try {
         if (!this.alive || this.vaultConfig?.revision !== revision || this.vaultConfig.driveAutoSync === false ||
-            this.app.vault.getAbstractFileByPath(path) !== file || this.driveBaselineFor(file)) return;
-        await this.driveClient.pushSingleFile({ file, createBindingRevision: revision });
+            !this.vaultConfig.liveEnabled || this.app.vault.getAbstractFileByPath(path) !== file || this.driveBaselineFor(file)) return;
+        if (isMd && this.isActivelyTyping?.(file)) {
+          currentTimer = setTimeout(runJob, 1500);
+          this.priorityCanvasJobs.set(path, currentTimer);
+          return;
+        }
+        await this.driveClient.pushSingleFile({
+          file,
+          createBindingRevision: revision,
+          getShareMeta: (lp, fid) => this.shareMetaForSync(lp, fid),
+          markInternalPath: (p) => this.markInternalSyncWrite(p),
+        });
         if (!this.alive || this.vaultConfig?.revision !== revision) return;
         this.dirtyDriveFiles?.delete(path);
         await this.persist();
-        if (this.app.workspace.getActiveFile?.() === file) this.attachLiveSessionToActiveNote(file);
+        const curActive = this.activeNote?.() || this.app.workspace.getActiveFile?.();
+        if (curActive === file) this.attachLiveSessionToActiveNote(file);
+        void this.sendVaultHeartbeat?.(true);
       } catch (error) {
         if (this.alive) {
-          this.driveDownloadStatus = error?.message || "Не вдалося додати Canvas у Drive.";
+          this.driveDownloadStatus = error?.message || (isCanvas ? "Не вдалося додати Canvas у Drive." : "Не вдалося додати нотатку у Drive.");
           this.dirtyDriveFiles?.add(path);
           this.scheduleDriveSync(path);
         }
-      } finally { this.priorityCanvasJobs.delete(path); }
-    }, 180);
-    this.priorityCanvasJobs.set(path, timer);
+      } finally {
+        if (this.priorityCanvasJobs.get(path) === myTimer) this.priorityCanvasJobs.delete(path);
+      }
+    };
+    currentTimer = setTimeout(runJob, delayMs);
+    this.priorityCanvasJobs.set(path, currentTimer);
     return true;
   }
 
@@ -12033,19 +12106,31 @@ module.exports = class FlightClubMarkdown extends Plugin {
     if (!this.alive || !Array.isArray(commits) || !commits.length) return;
     if (this.vaultConfig?.driveAutoSync === false || (!this.vaultConfig?.liveEnabled && this.vaultConfig?.livePausedByUser)) return;
     if (this.driveDownloading || this.publishingDrive || this.reviewSyncBusy || this.treeSyncBusy) return;
-    if (typeof this.driveClient?.pullSingleFile !== "function" || !this.driveFiles?.size) return;
+    if (typeof this.driveClient?.pullSingleFile !== "function" && typeof this.driveClient?.pullRemoteFileById !== "function") return;
     if (!this._recentRemoteCommitPulls) this._recentRemoteCommitPulls = new Map();
     const byId = new Map();
-    for (const [localPath, entry] of this.driveFiles.entries()) {
+    for (const [localPath, entry] of (this.driveFiles || new Map()).entries()) {
       if (entry?.fileId) byId.set(entry.fileId, { localPath, entry });
     }
     const activeDriveId = this.liveSession?.kind === "drive" ? this.liveSession.fileId : null;
+    const pendingDelIds = new Set((this.pendingDriveDeletes || []).map(d => d?.fileId).filter(Boolean));
     const toPull = [];
     for (const c of commits) {
       if (!c || !c.fileId || c.isSelf) continue;
       if (activeDriveId && c.fileId === activeDriveId) continue;
+      if (pendingDelIds.has(c.fileId)) continue;
       const hit = byId.get(c.fileId);
-      if (!hit) continue;
+      if (!hit) {
+        if (typeof this.driveClient?.pullRemoteFileById !== "function") continue;
+        const pullKey = `new:${c.fileId}:${c.version || c.sha256 || c.updatedAt || ""}`;
+        const prevAt = this._recentRemoteCommitPulls.get(pullKey) || 0;
+        if (Date.now() - prevAt < 60_000) continue;
+        this._recentRemoteCommitPulls.set(pullKey, Date.now());
+        toPull.push({ isNew: true, fileId: c.fileId, remotePath: c.path || c.remotePath || null });
+        if (toPull.length >= 6) break;
+        continue;
+      }
+      if (typeof this.driveClient?.pullSingleFile !== "function") continue;
       const { localPath, entry } = hit;
       if (c.version && entry.version && String(c.version) === String(entry.version)) continue;
       if (c.sha256 && entry.sha256 && c.sha256 === entry.sha256) continue;
@@ -12058,7 +12143,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       if (!isFileObj) continue;
       if (this.isActivelyTyping?.(tf) || this.isEditorDirty?.(tf)) continue;
       this._recentRemoteCommitPulls.set(pullKey, Date.now());
-      toPull.push({ file: tf, localPath, entry });
+      toPull.push({ isNew: false, file: tf, localPath, entry });
       if (toPull.length >= 6) break;
     }
     if (!toPull.length) return;
@@ -12068,6 +12153,22 @@ module.exports = class FlightClubMarkdown extends Plugin {
     try {
       for (const job of toPull) {
         if (!this.alive) break;
+        if (job.isNew) {
+          try {
+            const res = await this.driveClient.pullRemoteFileById({
+              fileId: job.fileId,
+              remotePath: job.remotePath,
+              bindingRevision: this.vaultConfig?.revision || null,
+              getShareMeta: (lp, fid) => this.shareMetaForSync(lp, fid),
+              markInternalPath: (p) => this.markInternalSyncWrite(p),
+            });
+            if (res?.status === "downloaded") {
+              pulledAny = true;
+              if (res.localPath) this._noteTasksCache?.delete?.(res.localPath);
+            }
+          } catch { /* Silent best-effort fast sync; periodic full sync remains fallback. */ }
+          continue;
+        }
         const baseline = this.driveBaselineFor?.(job.file) || job.entry;
         if (!baseline) continue;
         try {
@@ -12701,17 +12802,20 @@ module.exports = class FlightClubMarkdown extends Plugin {
               );
             },
             isEditorDirty: file => this.isEditorDirty(file),
+            isActivelyTyping: file => this.isActivelyTyping(file),
             isActiveLiveFile: path => {
               if (this.priorityCanvasJobs?.has(path)) return true;
               if (this.liveSession?.kind === "drive" && this.liveSession.file?.path === path) return true;
               if (this.vaultConfig?.liveEnabled && /\.canvas$/i.test(String(path || ""))) {
-                const openCanvas = (this.app?.workspace?.getLeavesOfType?.("canvas") || [])
-                  .some((leaf) => leaf?.view?.file?.path === path);
-                if (openCanvas) {
-                  const modAt = this.lastLocalModifyAt?.get(path);
-                  const knownId = this.driveFiles?.get(path)?.fileId;
-                  const hasPeers = Boolean(knownId && (this.workspaceActivity || []).some((r) => r?.fileId === knownId && r?.peers?.length > 0));
-                  if (hasPeers || (typeof modAt === "number" && Date.now() - modAt < 20_000)) return true;
+                const knownId = this.driveFiles?.get(path)?.fileId;
+                if (knownId) {
+                  const openCanvas = (this.app?.workspace?.getLeavesOfType?.("canvas") || [])
+                    .some((leaf) => leaf?.view?.file?.path === path);
+                  if (openCanvas) {
+                    const modAt = this.lastLocalModifyAt?.get(path);
+                    const hasPeers = Boolean((this.workspaceActivity || []).some((r) => r?.fileId === knownId && r?.peers?.length > 0));
+                    if (hasPeers || (typeof modAt === "number" && Date.now() - modAt < 20_000)) return true;
+                  }
                 }
               }
               return false;
@@ -12910,7 +13014,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
         }).catch(() => {});
         if (showResults && stillCurrent() && this.accountVerified && this.syncTotals.drive) {
           const issue = this.syncActivity.some(entry => entry.channel === "drive" &&
-            ["conflict", "archived_conflict", "archived_delete"].includes(entry.status));
+            (["conflict", "archived_conflict"].includes(entry.status) ||
+              (entry.status === "archived_delete" && !entry.cleanRemoteDelete && !entry.bindingTransition)));
           this.openSyncResults("drive", issue ? "conflict" : "changed");
         }
         this.queuePublishCheck();
@@ -12932,7 +13037,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
       const down = drive.downloaded ?? drive.saved ?? 0;
       const movedLocal = drive.movedLocal || 0;
       const migratedArch = drive.migratedArchive || 0;
-      const issues = (drive.conflicts || 0) + (drive.archivedConflicts || 0) + Math.max(0, (drive.archivedRemoteDelete || 0) - migratedArch);
+      const cleanDel = drive.cleanRemoteDelete || 0;
+      const issues = (drive.conflicts || 0) + (drive.archivedConflicts || 0) + Math.max(0, (drive.archivedRemoteDelete || 0) - migratedArch - cleanDel);
       const dirty = drive.dirty || 0;
       const skipped = drive.skipped || 0;
       const unchanged = drive.unchanged || 0;
@@ -21377,6 +21483,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
     for (const e of this.syncActivity || []) {
       if (!e || e.channel !== "drive" || !e.path) continue;
       if (!["conflict", "archived_conflict", "archived_delete", "dirty", "changed"].includes(e.status) && e.reason !== "bulk_trash_confirm") continue;
+      if (e.status === "archived_delete" && (e.cleanRemoteDelete || e.bindingTransition)) continue;
       if (seen.has(e.path)) continue;
       seen.add(e.path);
       const isConflict = e.status === "conflict" || e.status === "archived_conflict" || e.status === "archived_delete";
@@ -22087,7 +22194,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
     const dirtyCountAll = this.dirtyDriveFiles?.size || 0;
     const pendingDelAll = this.pendingDriveDeletes?.length || 0;
     const bulkTrashBlockedAll = (this.syncActivity || []).filter(e => e?.reason === "bulk_trash_confirm");
-    const conflictIssueCountAll = (this.syncTotals?.drive?.conflicts || 0) + (this.syncTotals?.drive?.archivedConflicts || 0) + Math.max(0, (this.syncTotals?.drive?.archivedRemoteDelete || 0) - (this.syncTotals?.drive?.migratedArchive || 0));
+    const conflictIssueCountAll = (this.syncTotals?.drive?.conflicts || 0) + (this.syncTotals?.drive?.archivedConflicts || 0) + Math.max(0, (this.syncTotals?.drive?.archivedRemoteDelete || 0) - (this.syncTotals?.drive?.migratedArchive || 0) - (this.syncTotals?.drive?.cleanRemoteDelete || 0));
     const syncIssueCountAll = conflictIssueCountAll + dirtyCountAll + pendingDelAll + (this.syncTotals?.drive?.dirty || 0) + (structSummaryAll.total || 0);
     const hasSyncAlert = Boolean(this.drivePreview?.desync?.hasDesync || syncIssueCountAll > 0 || bulkTrashBlockedAll.length > 0);
     const teamPluginsAll = this.teamPluginsCatalog?.plugins || [];
