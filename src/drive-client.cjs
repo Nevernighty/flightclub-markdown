@@ -1802,7 +1802,15 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     // lost (suppressed during a push, or deleted while Obsidian was closed). It is handed back as a pending
     // delete for the structure prompt instead of being downloaded again.
     recordDelete = () => {},
+    clearFailedCooldowns = false,
   } = {}) {
+    if (clearFailedCooldowns) {
+      for (const [failPath, meta] of failedCreates.entries()) {
+        if (meta?.reason !== "oversized" && meta?.reason !== "platform_protected") {
+          failedCreates.delete(failPath);
+        }
+      }
+    }
     const encoder = new TextEncoder();
     const isMdPath = p => /\.(?:md|markdown)$/i.test(String(p || ""));
     function buildMdPatch(localPath, fileId) {
@@ -2079,14 +2087,28 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     }
 
     // Track current known baselines for this user across bindingRevision updates.
+    // v1.18.0: prune stale pre-prefix / out-of-root / missing-on-disk baselines that caused infinite structure prompts.
     const trackedById = new Map();
+    const staleEntryPaths = [];
     for (const [trackedPath, row] of entries) {
-      if (isReservedSystemPath(trackedPath) || stripPrefix(trackedPath) === null) continue;
       if (row?.userId !== identity.userId || row.kind === "platform") continue;
+      if (isReservedSystemPath(trackedPath) || stripPrefix(trackedPath) === null) {
+        if (prefix && stripPrefix(trackedPath) === null && !isReservedSystemPath(trackedPath)) {
+          const existsOnDisk = vault.getAbstractFileByPath(trackedPath) instanceof TFile;
+          const expectedInRoot = row?.sourcePath ? joinPrefix(row.sourcePath) : null;
+          const canonicalExistsInRoot = Boolean(expectedInRoot && (
+            vault.getAbstractFileByPath(expectedInRoot) instanceof TFile ||
+            (typeof lookup === "function" && lookup(expectedInRoot)?.fileId === row.fileId)
+          ));
+          if (!existsOnDisk || canonicalExistsInRoot) staleEntryPaths.push(trackedPath);
+        }
+        continue;
+      }
       const list = trackedById.get(row.fileId) || [];
       list.push([trackedPath, row]);
       trackedById.set(row.fileId, list);
     }
+    for (const stalePath of staleEntryPaths) forget(stalePath);
 
     const folderMap = driveFolders instanceof Map ? driveFolders : new Map(Array.isArray(driveFolders) ? driveFolders : []);
     const pendingFolderList = Array.isArray(pendingFolderOps) ? [...pendingFolderOps] : [];
@@ -2215,6 +2237,8 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
       for (const file of files) {
         if (effectiveMoveById.has(file.id)) continue;
         const desiredPath = joinPrefix(file.path);
+        // If a canonical file already exists at desiredPath on disk, do NOT synthesize a conflicting move from a stale tracker.
+        if (vault.getAbstractFileByPath(desiredPath) instanceof TFile) continue;
         const trackedList = (trackedById.get(file.id) || []).filter(([p]) => vault.getAbstractFileByPath(p) instanceof TFile);
         if (trackedList.length !== 1) continue;
         const [localCurrentPath, localBase] = trackedList[0];
@@ -3870,7 +3894,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
               if (err?.code === "AUTH_REQUIRED" || err?.code === "ROOT_BINDING_CHANGED") fatal = err;
               else {
                 counts.skipped++;
-                failedCreates.set(file.path, { mtime: statMtime, size: statSize, reason: err?.code || "create_failed", retryAfter: Date.now() + 900_000 });
+                failedCreates.set(file.path, { mtime: statMtime, size: statSize, reason: err?.code || "create_failed", retryAfter: Date.now() + 30_000 });
                 emit("skipped", null, file.path, { reason: err?.code || "create_failed" });
               }
             } finally {
@@ -4177,6 +4201,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
 
   // On-demand 1-file Download by fileId or remotePath (used by peer teleport & recent-commit fast pull when file is not yet local).
   async function pullRemoteFileById({ fileId = null, remotePath = null, bindingRevision = null, getShareMeta = null, markInternalPath = () => {} } = {}) {
+    const GONE_CODES = new Set(["TRASHED", "NOT_FOUND", "FILE_NOT_FOUND", "OUTSIDE_VAULT"]);
     const identity = getIdentity();
     if (!identity) throw syncError("AUTH_REQUIRED");
     const encoder = new TextEncoder();
@@ -4213,12 +4238,30 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
       resolvedRelPath = matched.path;
     }
 
+    if (!rev) {
+      const listing = await manifest(identity);
+      rev = listing.bindingRevision || null;
+      knownCanEdit = Boolean(listing.canEdit);
+    }
+
     let remote;
     try {
       remote = await call(identity, { file: targetId, ...(rev ? { revision: rev } : {}) });
     } catch (err) {
       if (GONE_CODES.has(err?.code)) return { ok: false, status: "not_on_drive" };
-      throw err;
+      if (err?.code === "ROOT_BINDING_CHANGED" || err?.code === "INVALID_INPUT") {
+        const listing = await manifest(identity);
+        rev = listing.bindingRevision || null;
+        knownCanEdit = Boolean(listing.canEdit);
+        try {
+          remote = await call(identity, { file: targetId, ...(rev ? { revision: rev } : {}) });
+        } catch (retryErr) {
+          if (GONE_CODES.has(retryErr?.code)) return { ok: false, status: "not_on_drive" };
+          throw retryErr;
+        }
+      } else {
+        throw err;
+      }
     }
     if (remote.file?.id !== targetId || !VERSION.test(remote.revision?.version) || !SHA.test(remote.sha256) || typeof remote.base64 !== "string" || remote.base64.length > 11_400_000) {
       throw syncError("SYNC_UNAVAILABLE");
@@ -4292,7 +4335,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
       propsVersion: 3,
       ...statMeta(savedFile),
     });
-    return { ok: true, status: "downloaded", fileId: targetId, localPath, file: savedFile, version: String(remote.revision.version), content: finalText };
+    return { ok: true, status: "downloaded", fileId: targetId, localPath, file: savedFile, version: String(remote.revision.version), bindingRevision: finalRev || null, content: finalText };
   }
 
   async function cleanupDuplicateLocalCopies({ duplicates = [], markInternalPath = () => {}, forget = () => {} } = {}) {
