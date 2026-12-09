@@ -9,7 +9,7 @@ const { MarkdownView, Menu, Modal, Notice, Platform, Plugin, TFile, TFolder, req
 /*__FC_PLUGIN_UPDATE__*/
 /*__FC_MARKDOWN_MEDIA__*/
 /*__FC_MARKDOWN_DIFF__*/
-const PLUGIN_VERSION = "1.18.1";
+const PLUGIN_VERSION = "1.18.2";
 const FC_PRESENCE_BUCKET_LABEL = {
   online: "онлайн",
   day: "на днях",
@@ -5034,7 +5034,13 @@ module.exports = class FlightClubMarkdown extends Plugin {
       }
     }));
 
-    this.registerEvent(this.app.workspace.on("layout-change", () => this.enhanceNativeObsidianGraphLeaves()));
+    this.registerEvent(this.app.workspace.on("layout-change", () => {
+      this.enhanceNativeObsidianGraphLeaves();
+      if (this.vaultConfig?.explorerLetterSort !== false) {
+        this.patchFileExplorerSorting?.();
+        this.applyExplorerLetterGrouping?.();
+      }
+    }));
     this.registerEvent(this.app.workspace.on("active-leaf-change", () => {
       this.enhanceNativeObsidianGraphLeaves();
       if (this._leafSwitchTimer) clearTimeout(this._leafSwitchTimer);
@@ -5751,6 +5757,118 @@ module.exports = class FlightClubMarkdown extends Plugin {
     }
 
     this.applyExplorerLetterGrouping(rootDoc);
+    try { this.fileExplorerObserver?.takeRecords?.(); } catch {}
+  }
+
+  _getExplorerDomainFolderSet() {
+    return new Set(
+      (this.getEffectiveGraphConfig?.().categories || FC_DEFAULT_LETTER_DOMAINS)
+        .filter((c) => c && c.id !== "dir_other" && typeof c.folder === "string" && c.folder.trim())
+        .map((c) => c.folder.trim().toLowerCase()),
+    );
+  }
+
+  isExplorerLetterFolderName(name, customDomainFolders = null) {
+    const clean = String(name || "").trim();
+    if (!clean) return false;
+    const set = customDomainFolders || this._getExplorerDomainFolderSet();
+    if (set.has(clean.toLowerCase())) return true;
+    return /^[A-ZАСЕМОРТ]\s*[-–—]\s*\S/u.test(clean);
+  }
+
+  _compareExplorerLetterPaths(a, b) {
+    const fold = (s) => String(s || "").trim().replace(/^([АСЕМОРТ])(?=\s*[-–—])/u, (_, ch) => (
+      { "А": "A", "С": "C", "Е": "E", "М": "M", "О": "O", "Р": "P", "Т": "T" }[ch] || ch
+    ));
+    const fa = fold(a);
+    const fb = fold(b);
+    const aLatin = /^[A-Z]/i.test(fa);
+    const bLatin = /^[A-Z]/i.test(fb);
+    if (aLatin !== bLatin) return aLatin ? -1 : 1;
+    return fa.localeCompare(fb, aLatin ? "en" : "uk", { sensitivity: "base" });
+  }
+
+  sortExplorerRootItems(folder, items) {
+    if (!this.alive || this.vaultConfig?.explorerLetterSort === false || !Array.isArray(items) || items.length < 2) {
+      return items;
+    }
+    const isRoot = Boolean(
+      folder && (folder.path === "" || folder.path === "/" || (typeof folder.isRoot === "function" && folder.isRoot())),
+    );
+    if (!isRoot) return items;
+    const customDomainFolders = this._getExplorerDomainFolderSet();
+    const letterGroup = [];
+    const otherGroup = [];
+    for (const item of items) {
+      const f = item?.file || item;
+      const isFolder = Boolean(
+        f && (
+          Array.isArray(f.children)
+          || f.isFolder === true
+          || item?.isFolder === true
+          || f.constructor?.name === "TFolder"
+          || item?.vChildren
+          || item?.childrenEl
+        ),
+      );
+      const name = String(f?.name || f?.path || "").trim();
+      if (isFolder && this.isExplorerLetterFolderName(name, customDomainFolders)) {
+        letterGroup.push({ item, name });
+      } else {
+        otherGroup.push(item);
+      }
+    }
+    if (!letterGroup.length || !otherGroup.length) return items;
+    letterGroup.sort((a, b) => this._compareExplorerLetterPaths(a.name, b.name));
+    return [...letterGroup.map((e) => e.item), ...otherGroup];
+  }
+
+  patchFileExplorerSorting() {
+    if (!this.alive || this.vaultConfig?.explorerLetterSort === false) return;
+    const leaves = this.app?.workspace?.getLeavesOfType?.("file-explorer") || [];
+    const view = leaves[0]?.view;
+    if (!view) return;
+    const proto = Object.getPrototypeOf(view);
+    if (!proto || typeof proto.getSortedFolderItems !== "function") return;
+    if (proto.getSortedFolderItems.__fcWrapped && proto.getSortedFolderItems.__fcPlugin === this) return;
+    const orig = proto.getSortedFolderItems.__fcWrapped
+      ? (proto.getSortedFolderItems.__fcOrig || proto.getSortedFolderItems)
+      : proto.getSortedFolderItems;
+    const pluginRef = this;
+    const wrapped = function fcGetSortedFolderItems(folder, ...rest) {
+      let items;
+      try {
+        items = orig.call(this, folder, ...rest);
+      } catch (err) {
+        throw err;
+      }
+      try {
+        if (pluginRef?.alive && pluginRef.vaultConfig?.explorerLetterSort !== false) {
+          return pluginRef.sortExplorerRootItems(folder, items);
+        }
+      } catch {}
+      return items;
+    };
+    wrapped.__fcWrapped = true;
+    wrapped.__fcPlugin = pluginRef;
+    wrapped.__fcOrig = orig;
+    proto.getSortedFolderItems = wrapped;
+    this._patchedExplorerProto = { proto, orig, wrapped };
+    for (const leaf of leaves) {
+      try { leaf?.view?.requestSort?.(); } catch {}
+    }
+  }
+
+  unpatchFileExplorerSorting() {
+    const rec = this._patchedExplorerProto;
+    if (rec && rec.proto && rec.proto.getSortedFolderItems === rec.wrapped) {
+      rec.proto.getSortedFolderItems = rec.orig;
+      const leaves = this.app?.workspace?.getLeavesOfType?.("file-explorer") || [];
+      for (const leaf of leaves) {
+        try { leaf?.view?.requestSort?.(); } catch {}
+      }
+    }
+    this._patchedExplorerProto = null;
   }
 
   applyExplorerLetterGrouping(rootDoc = typeof document !== "undefined" ? document : null) {
@@ -5762,33 +5880,37 @@ module.exports = class FlightClubMarkdown extends Plugin {
       if (!container) return;
       container.classList?.remove?.("fc-fe-sorted-root");
       for (const sep of container.querySelectorAll?.("[data-fc-fe-separator]") || []) {
-        if (sep.parentElement === container) sep.remove();
+        sep.remove();
       }
       for (const ch of container.children || []) {
-        ch.classList?.remove?.("fc-fe-letter-item", "fc-fe-other-item", "fc-fe-other-hidden");
+        ch.classList?.remove?.("fc-fe-letter-item", "fc-fe-other-item", "fc-fe-other-anchor", "fc-fe-other-hidden");
         if (ch.style && ch.style.order) ch.style.order = "";
       }
     };
 
     if (!enabled) {
+      this.unpatchFileExplorerSorting();
       for (const container of rootDoc.querySelectorAll(".fc-fe-sorted-root")) cleanupContainer(container);
-      for (const sep of rootDoc.querySelectorAll("[data-fc-fe-separator]")) sep.remove();
+      for (const sep of rootDoc.querySelectorAll("[data-fc-fe-separator]")) {
+        const p = sep.closest?.(".nav-folder-children, [data-root-list]") || sep.parentElement;
+        sep.remove();
+        if (p) cleanupContainer(p);
+      }
+      for (const el of rootDoc.querySelectorAll(".fc-fe-letter-item, .fc-fe-other-item, .fc-fe-other-anchor, .fc-fe-other-hidden")) {
+        el.classList?.remove?.("fc-fe-letter-item", "fc-fe-other-item", "fc-fe-other-anchor", "fc-fe-other-hidden");
+        if (el.style && el.style.order) el.style.order = "";
+      }
+      try { this.fileExplorerObserver?.takeRecords?.(); } catch {}
       return;
     }
 
-    const customDomainFolders = new Set(
-      (this.getEffectiveGraphConfig?.().categories || FC_DEFAULT_LETTER_DOMAINS)
-        .filter((c) => c && c.id !== "dir_other" && typeof c.folder === "string" && c.folder.trim())
-        .map((c) => c.folder.trim().toLowerCase()),
-    );
-    const isLetterFolderName = (name) => {
-      const clean = String(name || "").trim();
-      if (!clean) return false;
-      if (customDomainFolders.has(clean.toLowerCase())) return true;
-      return /^[A-Z]\s*[-–—]\s*\S/u.test(clean);
-    };
+    this.patchFileExplorerSorting();
 
-    const titles = rootDoc.querySelectorAll(".nav-folder-title[data-path], .nav-file-title[data-path]");
+    const customDomainFolders = this._getExplorerDomainFolderSet();
+    const explorerPanes = rootDoc.querySelectorAll?.(".workspace-leaf-content[data-type='file-explorer']");
+    const titles = explorerPanes?.length > 0
+      ? rootDoc.querySelectorAll(".workspace-leaf-content[data-type='file-explorer'] .nav-folder-title[data-path], .workspace-leaf-content[data-type='file-explorer'] .nav-file-title[data-path]")
+      : rootDoc.querySelectorAll(".nav-folder-title[data-path], .nav-file-title[data-path]");
     const rootsMap = new Map();
     for (const titleEl of titles) {
       const p = String(titleEl.getAttribute("data-path") || "").trim();
@@ -5802,6 +5924,46 @@ module.exports = class FlightClubMarkdown extends Plugin {
       rootsMap.get(parentEl).push({ el: itemEl, path: p, isFolder });
     }
 
+    let vaultLetterCount = null;
+    let vaultOtherCount = null;
+    const rootChildren = this.app?.vault?.getRoot?.()?.children;
+    if (Array.isArray(rootChildren) && rootChildren.length > 0) {
+      vaultLetterCount = 0;
+      vaultOtherCount = 0;
+      for (const ch of rootChildren) {
+        const chIsFolder = Array.isArray(ch?.children) || ch?.constructor?.name === "TFolder" || ch?.isFolder === true;
+        const chName = String(ch?.name || ch?.path || "").trim();
+        if (!chName) continue;
+        if (chIsFolder && this.isExplorerLetterFolderName(chName, customDomainFolders)) vaultLetterCount += 1;
+        else vaultOtherCount += 1;
+      }
+    }
+
+    let canonicalFirstOtherPath = null;
+    const feLeaves = this.app?.workspace?.getLeavesOfType?.("file-explorer") || [];
+    const vChildren = feLeaves[0]?.view?.root?.vChildren?._children;
+    if (Array.isArray(vChildren) && vChildren.length > 0) {
+      for (const vItem of vChildren) {
+        const f = vItem?.file || vItem;
+        const vPath = String(f?.path || f?.name || "").trim();
+        if (!vPath || vPath === "/" || vPath.includes("/")) continue;
+        const vIsFolder = Boolean(
+          f && (
+            Array.isArray(f.children)
+            || f.isFolder === true
+            || vItem?.isFolder === true
+            || f.constructor?.name === "TFolder"
+            || vItem?.vChildren
+            || vItem?.childrenEl
+          ),
+        );
+        if (!(vIsFolder && this.isExplorerLetterFolderName(vPath, customDomainFolders))) {
+          canonicalFirstOtherPath = vPath;
+          break;
+        }
+      }
+    }
+
     for (const [container, entries] of rootsMap.entries()) {
       const seenEls = new Set();
       const uniqueEntries = [];
@@ -5813,71 +5975,199 @@ module.exports = class FlightClubMarkdown extends Plugin {
       const letterItems = [];
       const otherItems = [];
       for (const e of uniqueEntries) {
-        if (e.isFolder && isLetterFolderName(e.path)) letterItems.push(e);
+        if (e.isFolder && this.isExplorerLetterFolderName(e.path, customDomainFolders)) letterItems.push(e);
         else otherItems.push(e);
       }
 
-      if (!letterItems.length || !otherItems.length) {
+      const hasBoth = (vaultLetterCount !== null && vaultOtherCount !== null)
+        ? (vaultLetterCount > 0 && vaultOtherCount > 0 && (letterItems.length > 0 || otherItems.length > 0))
+        : (letterItems.length > 0 && otherItems.length > 0);
+      if (!hasBoth) {
         cleanupContainer(container);
         continue;
       }
 
-      container.classList?.add?.("fc-fe-sorted-root");
-      letterItems.sort((a, b) => a.path.localeCompare(b.path, "uk", { sensitivity: "base" }));
-      otherItems.sort((a, b) => {
-        if (a.isFolder !== b.isFolder) return a.isFolder ? -1 : 1;
-        return a.path.localeCompare(b.path, "uk", { sensitivity: "base" });
-      });
-
-      let orderIdx = 1;
-      for (const item of letterItems) {
-        item.el.classList?.add?.("fc-fe-letter-item");
-        item.el.classList?.remove?.("fc-fe-other-item", "fc-fe-other-hidden");
-        if (item.el.style) item.el.style.order = String(orderIdx++);
-      }
-
-      let sep = null;
-      for (const child of container.children || []) {
-        if (child.hasAttribute?.("data-fc-fe-separator")) {
-          sep = child;
-          break;
+      const domChildren = Array.from(container.children || []);
+      const letterSet = new Set(letterItems.map((i) => i.el));
+      const otherSet = new Set(otherItems.map((i) => i.el));
+      let seenOther = false;
+      let alreadyOrdered = true;
+      for (const ch of domChildren) {
+        if (letterSet.has(ch)) {
+          if (seenOther) {
+            alreadyOrdered = false;
+            break;
+          }
+        } else if (otherSet.has(ch)) {
+          seenOther = true;
         }
       }
-      if (!sep) {
-        sep = rootDoc.createElement("button");
-        sep.type = "button";
-        sep.className = "fc-fe-other-sep";
-        sep.setAttribute("data-fc-fe-separator", "true");
-        sep.addEventListener("click", (ev) => {
-          ev.preventDefault();
-          ev.stopPropagation();
-          this.vaultConfig.explorerOtherCollapsed = !this.vaultConfig.explorerOtherCollapsed;
-          void this.persist?.().catch?.(() => {});
-          this.renderFileExplorerBadges(rootDoc);
-        });
-        container.append(sep);
+      if (alreadyOrdered && letterItems.length > 1) {
+        const domLetters = domChildren
+          .filter((ch) => letterSet.has(ch))
+          .map((ch) => letterItems.find((i) => i.el === ch))
+          .filter(Boolean);
+        for (let i = 1; i < domLetters.length; i++) {
+          if (this._compareExplorerLetterPaths(domLetters[i - 1].path, domLetters[i].path) > 0) {
+            alreadyOrdered = false;
+            break;
+          }
+        }
       }
-      if (sep.style) sep.style.order = "5000";
-      sep.setAttribute("aria-expanded", String(!collapsed));
-      sep.classList?.toggle?.("is-collapsed", collapsed);
-      const nextSepLabel = `——— Інше (${otherItems.length}) ${collapsed ? "▸" : "▾"}`;
-      if (sep.textContent !== nextSepLabel) sep.textContent = nextSepLabel;
-      sep.setAttribute("title", collapsed ? "Розгорнути решту папок і файлів" : "Згорнути решту папок і файлів");
+
+      if (alreadyOrdered) {
+        container.classList?.remove?.("fc-fe-sorted-root");
+        for (const ch of domChildren) {
+          if (ch.style && ch.style.order) ch.style.order = "";
+        }
+        for (const item of letterItems) {
+          item.el.classList?.add?.("fc-fe-letter-item");
+          item.el.classList?.remove?.("fc-fe-other-item", "fc-fe-other-anchor", "fc-fe-other-hidden");
+        }
+      } else {
+        container.classList?.add?.("fc-fe-sorted-root");
+        letterItems.sort((a, b) => this._compareExplorerLetterPaths(a.path, b.path));
+        otherItems.sort((a, b) => {
+          if (a.isFolder !== b.isFolder) return a.isFolder ? -1 : 1;
+          return a.path.localeCompare(b.path, "uk", { sensitivity: "base" });
+        });
+        let orderIdx = 1;
+        for (const item of letterItems) {
+          item.el.classList?.add?.("fc-fe-letter-item");
+          item.el.classList?.remove?.("fc-fe-other-item", "fc-fe-other-anchor", "fc-fe-other-hidden");
+          if (item.el.style) item.el.style.order = String(orderIdx++);
+        }
+      }
+
+      let anchorItem = null;
+      if (canonicalFirstOtherPath) {
+        anchorItem = otherItems.find((i) => i.path === canonicalFirstOtherPath) || null;
+      } else {
+        anchorItem = otherItems[0] || null;
+      }
+
+      for (const staleSep of container.querySelectorAll?.("[data-fc-fe-separator]") || []) {
+        if (!anchorItem || staleSep.parentElement !== anchorItem.el) {
+          staleSep.remove();
+        }
+      }
+
+      const displayOtherCount = vaultOtherCount !== null ? vaultOtherCount : otherItems.length;
+      if (anchorItem) {
+        let sep = null;
+        for (const child of anchorItem.el.children || []) {
+          if (child.hasAttribute?.("data-fc-fe-separator")) {
+            sep = child;
+            break;
+          }
+        }
+        if (!sep) {
+          sep = rootDoc.createElement("div");
+          sep.className = "fc-fe-other-sep";
+          sep.setAttribute("role", "button");
+          sep.setAttribute("tabindex", "0");
+          sep.setAttribute("draggable", "false");
+          sep.setAttribute("data-fc-fe-separator", "true");
+
+          const leftLine = rootDoc.createElement("span");
+          leftLine.className = "fc-fe-other-sep-line";
+          leftLine.setAttribute("aria-hidden", "true");
+
+          const content = rootDoc.createElement("span");
+          content.className = "fc-fe-other-sep-content";
+          if (typeof rootDoc.createElementNS === "function") {
+            const chevSvg = rootDoc.createElementNS("http://www.w3.org/2000/svg", "svg");
+            chevSvg.setAttribute("class", "fc-fe-other-sep-chevron");
+            chevSvg.setAttribute("width", "12");
+            chevSvg.setAttribute("height", "12");
+            chevSvg.setAttribute("viewBox", "0 0 12 12");
+            chevSvg.setAttribute("fill", "none");
+            chevSvg.setAttribute("stroke", "currentColor");
+            chevSvg.setAttribute("stroke-width", "1.5");
+            chevSvg.setAttribute("stroke-linecap", "round");
+            chevSvg.setAttribute("stroke-linejoin", "round");
+            chevSvg.setAttribute("aria-hidden", "true");
+            const chevPath = rootDoc.createElementNS("http://www.w3.org/2000/svg", "path");
+            chevPath.setAttribute("d", "M3 4.5L6 7.5L9 4.5");
+            chevSvg.append(chevPath);
+            content.append(chevSvg);
+          }
+          const labelSpan = rootDoc.createElement("span");
+          labelSpan.className = "fc-fe-other-sep-label";
+          labelSpan.textContent = "Інше";
+          const countSpan = rootDoc.createElement("span");
+          countSpan.className = "fc-fe-other-sep-count";
+          content.append(labelSpan, countSpan);
+
+          const rightLine = rootDoc.createElement("span");
+          rightLine.className = "fc-fe-other-sep-line";
+          rightLine.setAttribute("aria-hidden", "true");
+
+          sep.append(leftLine, content, rightLine);
+
+          const toggleOther = (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            this.vaultConfig.explorerOtherCollapsed = !this.vaultConfig.explorerOtherCollapsed;
+            void this.persist?.().catch?.(() => {});
+            this.applyExplorerLetterGrouping(rootDoc);
+          };
+          sep.addEventListener("click", toggleOther);
+          sep.addEventListener("keydown", (ev) => {
+            if (ev.key === "Enter" || ev.key === " ") {
+              toggleOther(ev);
+            }
+          });
+          for (const evtName of ["mousedown", "pointerdown", "mouseup", "pointerup", "auxclick", "touchstart", "dblclick", "contextmenu", "dragstart", "dragover", "dragenter", "drop"]) {
+            sep.addEventListener(evtName, (ev) => {
+              ev.stopPropagation();
+              if (evtName === "dragstart" || evtName === "dragover" || evtName === "dragenter" || evtName === "drop") {
+                ev.preventDefault();
+              }
+            });
+          }
+        }
+        if (sep.parentElement !== anchorItem.el || anchorItem.el.firstElementChild !== sep) {
+          anchorItem.el.insertBefore(sep, anchorItem.el.firstElementChild || anchorItem.el.firstChild || null);
+        }
+        const expandedStr = String(!collapsed);
+        if (sep.getAttribute("aria-expanded") !== expandedStr) sep.setAttribute("aria-expanded", expandedStr);
+        sep.classList?.toggle?.("is-collapsed", collapsed);
+        const countStr = String(displayOtherCount);
+        if (sep.getAttribute("data-fc-fe-count") !== countStr) sep.setAttribute("data-fc-fe-count", countStr);
+        const countEl = sep.querySelector?.(".fc-fe-other-sep-count");
+        if (countEl && countEl.textContent !== countStr) countEl.textContent = countStr;
+        const titleTip = collapsed ? "Розгорнути решту папок і файлів" : "Згорнути решту папок і файлів";
+        if (sep.getAttribute("title") !== titleTip) sep.setAttribute("title", titleTip);
+      }
 
       let otherIdx = 6000;
       for (const item of otherItems) {
         item.el.classList?.add?.("fc-fe-other-item");
         item.el.classList?.remove?.("fc-fe-letter-item");
+        item.el.classList?.toggle?.("fc-fe-other-anchor", item === anchorItem);
         item.el.classList?.toggle?.("fc-fe-other-hidden", collapsed);
-        if (item.el.style) item.el.style.order = String(otherIdx++);
+        if (item.el.style) {
+          if (alreadyOrdered) {
+            if (item.el.style.order) item.el.style.order = "";
+          } else {
+            item.el.style.order = String(otherIdx++);
+          }
+        }
       }
     }
+
+    try { this.fileExplorerObserver?.takeRecords?.(); } catch {}
   }
 
   setupFileExplorerObserver() {
     this.teardownFileExplorerObserver();
+    if (this.vaultConfig?.explorerLetterSort !== false) {
+      this.patchFileExplorerSorting();
+    }
     if (typeof MutationObserver !== "function" || typeof document === "undefined" || !document.body) return;
     let scheduled = false;
+    let needsBadgePass = false;
     const isOwnBadgeNode = (node) =>
       Boolean(
         node?.hasAttribute
@@ -5888,24 +6178,68 @@ module.exports = class FlightClubMarkdown extends Plugin {
           || node.hasAttribute("data-fc-fe-separator")
         ),
       );
+    const isExplorerSubtreeNode = (node) => {
+      if (!node || node.nodeType !== 1) return false;
+      if (node.closest?.(".workspace-leaf-content[data-type='file-explorer'], .nav-files-container")) return true;
+      if (node.matches?.(".workspace-leaf-content[data-type='file-explorer'], .nav-files-container, .nav-folder, .nav-file, [data-fc-fe-separator]")) return true;
+      return Boolean(node.querySelector?.(".nav-folder-title[data-path], .nav-file-title[data-path], [data-fc-fe-separator]"));
+    };
+    const isWordCountOrSelfTextMutation = (m) => {
+      const targetEl = m.target?.nodeType === 1 ? m.target : m.target?.parentElement;
+      if (!targetEl) return false;
+      const inSelf = targetEl.closest?.(".tree-item-self, .nav-folder-title, .nav-file-title");
+      if (!inSelf) return false;
+      for (const n of m.addedNodes || []) {
+        if (n?.nodeType === 1 && n.matches?.(".nav-folder-title[data-path], .nav-file-title[data-path], [data-fc-fe-separator]")) return false;
+      }
+      for (const n of m.removedNodes || []) {
+        if (n?.nodeType === 1 && n.matches?.(".nav-folder-title[data-path], .nav-file-title[data-path], [data-fc-fe-separator]")) return false;
+      }
+      return true;
+    };
     this.fileExplorerObserver = new MutationObserver((mutations) => {
-      if (!this.alive || scheduled || this.driveDownloading) return;
+      if (!this.alive) return;
       const hasWork = Boolean(this.unreviewedUpdates?.size || this.driveFiles?.size || this.vaultConfig?.explorerLetterSort !== false);
       if (!hasWork) return;
-      const relevant = mutations.some((m) => {
-        if (isOwnBadgeNode(m.target)) return false;
+      let sawGroupingChange = false;
+      for (const m of mutations) {
+        if (isOwnBadgeNode(m.target)) continue;
+        if (isWordCountOrSelfTextMutation(m)) continue;
+        const targetInExplorer = isExplorerSubtreeNode(m.target);
         for (const n of m.addedNodes || []) {
-          if (n?.nodeType === 1 && !isOwnBadgeNode(n)) return true;
+          if (n?.nodeType === 1 && !isOwnBadgeNode(n) && (targetInExplorer || isExplorerSubtreeNode(n))) {
+            sawGroupingChange = true;
+            needsBadgePass = true;
+            break;
+          }
         }
-        return false;
-      });
-      if (!relevant) return;
+        for (const n of m.removedNodes || []) {
+          if (n?.nodeType === 1 && (targetInExplorer || isExplorerSubtreeNode(n))) {
+            if (
+              n.hasAttribute?.("data-fc-fe-separator")
+              || n.querySelector?.("[data-fc-fe-separator]")
+              || n.matches?.(".tree-item, .nav-folder, .nav-file, .nav-folder-children, .nav-files-container")
+            ) {
+              sawGroupingChange = true;
+              break;
+            }
+          }
+        }
+      }
+      if (!sawGroupingChange || scheduled) return;
       scheduled = true;
       const schedule = typeof requestAnimationFrame === "function" ? requestAnimationFrame : (fn) => setTimeout(fn, 60);
       this.fileExplorerRaf = schedule(() => {
         scheduled = false;
+        const runFullBadges = needsBadgePass;
+        needsBadgePass = false;
         this.fileExplorerRaf = null;
-        if (this.alive) this.renderFileExplorerBadges();
+        if (!this.alive) return;
+        if (this.driveDownloading || !runFullBadges) {
+          this.applyExplorerLetterGrouping();
+        } else {
+          this.renderFileExplorerBadges();
+        }
       });
     });
     try {
@@ -5914,6 +6248,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
   }
 
   teardownFileExplorerObserver() {
+    this.unpatchFileExplorerSorting();
     if (this.fileExplorerObserver) {
       try { this.fileExplorerObserver.disconnect(); } catch {}
       this.fileExplorerObserver = null;
@@ -5928,9 +6263,13 @@ module.exports = class FlightClubMarkdown extends Plugin {
       for (const root of document.querySelectorAll(".fc-fe-sorted-root")) {
         root.classList?.remove?.("fc-fe-sorted-root");
         for (const ch of root.children || []) {
-          ch.classList?.remove?.("fc-fe-letter-item", "fc-fe-other-item", "fc-fe-other-hidden");
+          ch.classList?.remove?.("fc-fe-letter-item", "fc-fe-other-item", "fc-fe-other-anchor", "fc-fe-other-hidden");
           if (ch.style && ch.style.order) ch.style.order = "";
         }
+      }
+      for (const el of document.querySelectorAll(".fc-fe-letter-item, .fc-fe-other-item, .fc-fe-other-anchor, .fc-fe-other-hidden")) {
+        el.classList?.remove?.("fc-fe-letter-item", "fc-fe-other-item", "fc-fe-other-anchor", "fc-fe-other-hidden");
+        if (el.style && el.style.order) el.style.order = "";
       }
     }
   }
@@ -23281,6 +23620,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
     explorerSortCb.addEventListener("change", async () => {
       this.vaultConfig.explorerLetterSort = explorerSortCb.checked;
       await this.persist().catch(() => {});
+      if (explorerSortCb.checked) this.patchFileExplorerSorting();
+      else this.unpatchFileExplorerSorting();
       this.renderFileExplorerBadges();
     });
     const effGraphCfg = this.getEffectiveGraphConfig();

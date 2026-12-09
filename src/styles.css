@@ -9535,33 +9535,88 @@ body .fc-zgraph-gantt-row .fc-zgraph-gantt-bar.fc-zgraph-gantt-bar.is-light-bar 
   white-space: nowrap;
 }
 
-/* File Explorer A-T letter sorting & collapsible Инше separator (#34) */
+/* File Explorer A-T letter sorting & collapsible Інше separator (#34 / v1.18.2) */
 .fc-fe-sorted-root {
   display: flex;
   flex-direction: column;
 }
+.nav-files-container .fc-fe-other-sep,
 .fc-fe-other-sep {
   display: flex;
   align-items: center;
+  gap: 8px;
   width: 100%;
-  margin: 4px 0 2px;
-  padding: 4px 8px;
+  height: 26px;
+  min-height: 26px;
+  margin: 6px 0 4px;
+  padding: 0 6px;
   border: 0;
-  border-top: 1px solid rgba(255, 255, 255, 0.08);
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 2px;
   background: transparent;
-  color: var(--text-muted);
-  font-size: 11px;
+  box-shadow: none;
+  color: var(--text-muted, #A1A8B3);
+  font-family: var(--font-interface, "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+  font-size: 12px;
   font-weight: 500;
+  line-height: 1.3;
   letter-spacing: 0.01em;
   text-align: left;
   cursor: pointer;
+  user-select: none;
+  transition: color 120ms ease, background-color 120ms ease;
 }
+.nav-files-container .fc-fe-other-sep:hover,
 .fc-fe-other-sep:hover {
-  color: var(--text-normal);
-  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-normal, #F4F6F9);
+  background: var(--nav-item-background-hover, rgba(255, 255, 255, 0.04));
 }
-.fc-fe-other-hidden {
+.nav-files-container .fc-fe-other-sep:focus-visible,
+.fc-fe-other-sep:focus-visible {
+  outline: 1px solid rgba(255, 255, 255, 0.22);
+  outline-offset: -1px;
+}
+.fc-fe-other-sep-line {
+  flex: 1 1 auto;
+  height: 1px;
+  min-width: 12px;
+  background: var(--background-modifier-border, rgba(255, 255, 255, 0.08));
+}
+.fc-fe-other-sep-content {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+.fc-fe-other-sep-chevron {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+  opacity: 0.72;
+  transition: transform 140ms ease;
+}
+.fc-fe-other-sep.is-collapsed .fc-fe-other-sep-chevron {
+  transform: rotate(-90deg);
+}
+.fc-fe-other-sep-label {
+  font-weight: 500;
+}
+.fc-fe-other-sep-count {
+  font-family: var(--font-monospace, "JetBrains Mono", monospace);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  opacity: 0.65;
+}
+body.is-mobile .nav-files-container .fc-fe-other-sep,
+body.is-mobile .fc-fe-other-sep {
+  height: 44px;
+  min-height: 44px;
+  padding: 0 10px;
+}
+.fc-fe-other-hidden:not(.fc-fe-other-anchor) {
+  display: none;
+}
+.fc-fe-other-anchor.fc-fe-other-hidden > :not([data-fc-fe-separator]) {
   display: none;
 }
 
