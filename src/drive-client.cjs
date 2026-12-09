@@ -699,35 +699,31 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     return !tree.complete;
   };
 
+  const inflightManifest = new Map();
   async function manifest(identity, { shouldContinue = () => true } = {}) {
     if (!shouldContinue()) throw syncError("SYNC_CANCELLED");
-    const initial = await call(identity, {});
-    if (!shouldContinue()) throw syncError("SYNC_CANCELLED");
-    if (!Array.isArray(initial.tree?.items) || !ID.test(initial.rootId) || !initial.bindingRevision) throw syncError("SYNC_UNAVAILABLE");
-    if (!initial.tree.items.length && initial.tree.policyExcluded > 0 && !initial.volunteerScoped) throw syncError("INDEX_OR_ACCESS");
-    if (!isTreeTruncated(initial.tree) || initial.volunteerScoped) {
-      return { ...initial, files: initial.tree.items, partial: false };
+    const inflightKey = `${identity.userId}:${identity.token}`;
+    const existing = inflightManifest.get(inflightKey);
+    if (existing) {
+      existing.waiters++;
+      const sharedRes = await existing.promise;
+      if (!shouldContinue()) throw syncError("SYNC_CANCELLED");
+      return sharedRes;
     }
-    const files = [], seenIds = new Set(), folders = [initial.rootId], visited = new Set();
-    let partial = false;
-    for (const item of initial.tree.items) {
-      if (files.length >= ROOT_LIMIT) { partial = true; break; }
-      if (item?.id && !seenIds.has(item.id)) {
-        seenIds.add(item.id);
-        files.push(item);
-        if (item.kind === "folder" && ID.test(item.id)) folders.push(item.id);
+    const state = { waiters: 1, promise: null };
+    const checkContinue = () => (state.waiters > 1 ? true : shouldContinue());
+    const run = (async () => {
+      if (!checkContinue()) throw syncError("SYNC_CANCELLED");
+      const initial = await call(identity, {});
+      if (!checkContinue()) throw syncError("SYNC_CANCELLED");
+      if (!Array.isArray(initial.tree?.items) || !ID.test(initial.rootId) || !initial.bindingRevision) throw syncError("SYNC_UNAVAILABLE");
+      if (!initial.tree.items.length && initial.tree.policyExcluded > 0 && !initial.volunteerScoped) throw syncError("INDEX_OR_ACCESS");
+      if (!isTreeTruncated(initial.tree) || initial.volunteerScoped) {
+        return { ...initial, files: initial.tree.items, partial: false };
       }
-    }
-    for (let index = 0; index < folders.length && files.length < ROOT_LIMIT; index++) {
-      if (!shouldContinue()) throw syncError("SYNC_CANCELLED");
-      const folder = folders[index];
-      if (visited.has(folder)) continue;
-      visited.add(folder);
-      const page = await call(identity, { folder, revision: initial.bindingRevision });
-      if (!shouldContinue()) throw syncError("SYNC_CANCELLED");
-      if (page.rootId !== initial.rootId || !Array.isArray(page.tree?.items)) throw syncError("ROOT_BINDING_CHANGED");
-      partial ||= isTreeTruncated(page.tree);
-      for (const item of page.tree.items) {
+      const files = [], seenIds = new Set(), folders = [initial.rootId], visited = new Set();
+      let partial = false;
+      for (const item of initial.tree.items) {
         if (files.length >= ROOT_LIMIT) { partial = true; break; }
         if (item?.id && !seenIds.has(item.id)) {
           seenIds.add(item.id);
@@ -735,8 +731,35 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
           if (item.kind === "folder" && ID.test(item.id)) folders.push(item.id);
         }
       }
+      for (let index = 0; index < folders.length && files.length < ROOT_LIMIT; index++) {
+        if (!checkContinue()) throw syncError("SYNC_CANCELLED");
+        const folder = folders[index];
+        if (visited.has(folder)) continue;
+        visited.add(folder);
+        const page = await call(identity, { folder, revision: initial.bindingRevision });
+        if (!checkContinue()) throw syncError("SYNC_CANCELLED");
+        if (page.rootId !== initial.rootId || !Array.isArray(page.tree?.items)) throw syncError("ROOT_BINDING_CHANGED");
+        partial ||= isTreeTruncated(page.tree);
+        for (const item of page.tree.items) {
+          if (files.length >= ROOT_LIMIT) { partial = true; break; }
+          if (item?.id && !seenIds.has(item.id)) {
+            seenIds.add(item.id);
+            files.push(item);
+            if (item.kind === "folder" && ID.test(item.id)) folders.push(item.id);
+          }
+        }
+      }
+      return { ...initial, files, partial: partial || files.length >= ROOT_LIMIT };
+    })();
+    state.promise = run;
+    inflightManifest.set(inflightKey, state);
+    try {
+      const result = await run;
+      if (!shouldContinue()) throw syncError("SYNC_CANCELLED");
+      return result;
+    } finally {
+      if (inflightManifest.get(inflightKey) === state) inflightManifest.delete(inflightKey);
     }
-    return { ...initial, files, partial: partial || files.length >= ROOT_LIMIT };
   }
 
   function importPrefix(loaded, remoteFiles, localPaths) {
@@ -900,6 +923,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
       canEdit: listing.canEdit === true,
       rootId: typeof listing.rootId === "string" && ID.test(listing.rootId) ? listing.rootId : null,
       source: driveSource(listing, prefix),
+      _listing: listing,
       desync: {
         hasDesync: totalIssues > 0,
         totalIssues,
@@ -1815,6 +1839,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
       canEdit: Boolean(listing.canEdit),
       fileCount: listing.files.filter(copyable).length,
       signature: await computeManifestSignature(listing),
+      listing,
     };
   }
 
@@ -1833,6 +1858,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     // delete for the structure prompt instead of being downloaded again.
     recordDelete = () => {},
     clearFailedCooldowns = false,
+    prefetchedListing = null,
   } = {}) {
     if (clearFailedCooldowns) {
       for (const [failPath, meta] of failedCreates.entries()) {
@@ -1960,7 +1986,9 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     }
     const identity = getIdentity();
     if (!identity) throw syncError("AUTH_REQUIRED");
-    const listing = await manifest(identity, { shouldContinue });
+    const listing = (prefetchedListing && Array.isArray(prefetchedListing.files) && UUID.test(String(prefetchedListing.bindingRevision || "")) && ID.test(String(prefetchedListing.rootId || "")))
+      ? prefetchedListing
+      : await manifest(identity, { shouldContinue });
     const loaded = vault.getAllLoadedFiles();
 
     const distinct = new Map();
@@ -4278,61 +4306,92 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
       : null;
     const cleanTitle = typeof remoteTitle === "string" && remoteTitle.trim() ? nfc(remoteTitle.trim()) : null;
 
+    let remote = null;
     if (!targetId) {
       if (!resolvedRelPath && !cleanTitle) return { ok: false, status: "not_on_drive" };
-      const listing = await manifest(identity);
-      rev = listing.bindingRevision || rev;
-      knownCanEdit = Boolean(listing.canEdit);
-      const norm = p => String(p || "").normalize("NFC").replace(/^\/+/, "").replace(/^FlightClub(?:_Vault[^/]*)?\//i, "").normalize("NFKC").toLowerCase();
-      const stripExt = p => String(p || "").replace(/\.(?:md|markdown|canvas|base)$/i, "");
-      const wantNorm = norm(resolvedRelPath || "");
-      const wantStripped = wantNorm.includes("/") ? wantNorm.split("/").slice(1).join("/") : wantNorm;
-      const wantBase = wantNorm ? (wantNorm.split("/").pop() || "") : "";
-      const wantStem = stripExt(wantBase) || stripExt(norm(cleanTitle || ""));
-      let matched = null;
-      const baseHits = [];
-      const stemHits = [];
-      for (const f of listing.files || []) {
-        if (!copyable(f)) continue;
-        const fp = norm(f.path);
-        if (wantNorm && (fp === wantNorm || fp === wantStripped || fp.endsWith("/" + wantNorm))) {
-          matched = f;
-          break;
+      // Fast server-side index/recent-commit lookup (~25ms) instead of downloading the full 700-file manifest.
+      let fallbackListing = null;
+      try {
+        const resolved = await call(identity, {
+          ...(resolvedRelPath ? { resolvePath: resolvedRelPath } : {}),
+          ...(cleanTitle ? { resolveTitle: cleanTitle } : {}),
+          ...(rev ? { revision: rev } : {}),
+        });
+        if (resolved?.notFound === true) return { ok: false, status: "not_on_drive" };
+        if (ID.test(String(resolved?.file?.id || "")) && typeof resolved?.base64 === "string") {
+          targetId = String(resolved.file.id);
+          resolvedRelPath = resolved.file.path || resolvedRelPath;
+          rev = resolved.bindingRevision || rev;
+          if (typeof resolved.canEdit === "boolean") knownCanEdit = Boolean(resolved.canEdit);
+          remote = resolved;
+        } else if (Array.isArray(resolved?.tree?.items)) {
+          fallbackListing = {
+            bindingRevision: resolved.bindingRevision || rev,
+            canEdit: Boolean(resolved.canEdit),
+            files: resolved.tree.items.filter((item) => item && item.kind !== "folder"),
+          };
         }
-        const fBase = fp.split("/").pop() || "";
-        if (wantBase && fBase === wantBase) baseHits.push(f);
-        if (wantStem && stripExt(fBase) === wantStem) stemHits.push(f);
+      } catch (resolveErr) {
+        if (GONE_CODES.has(resolveErr?.code)) return { ok: false, status: "not_on_drive" };
+        if (resolveErr?.code !== "INVALID_INPUT" && resolveErr?.code !== "ROOT_BINDING_CHANGED" && resolveErr?.code !== "SYNC_UNAVAILABLE") {
+          throw resolveErr;
+        }
       }
-      if (!matched && baseHits.length === 1) matched = baseHits[0];
-      if (!matched && stemHits.length === 1) matched = stemHits[0];
-      if (!matched || !ID.test(String(matched.id || ""))) return { ok: false, status: "not_on_drive" };
-      targetId = String(matched.id);
-      resolvedRelPath = matched.path;
+      if (!targetId) {
+        const listing = fallbackListing || await manifest(identity);
+        rev = listing.bindingRevision || rev;
+        knownCanEdit = Boolean(listing.canEdit);
+        const norm = p => String(p || "").normalize("NFC").replace(/^\/+/, "").replace(/^FlightClub(?:_Vault[^/]*)?\//i, "").normalize("NFKC").toLowerCase();
+        const stripExt = p => String(p || "").replace(/\.(?:md|markdown|canvas|base)$/i, "");
+        const wantNorm = norm(resolvedRelPath || "");
+        const wantStripped = wantNorm.includes("/") ? wantNorm.split("/").slice(1).join("/") : wantNorm;
+        const wantBase = wantNorm ? (wantNorm.split("/").pop() || "") : "";
+        const wantStem = stripExt(wantBase) || stripExt(norm(cleanTitle || ""));
+        let matched = null;
+        const baseHits = [];
+        const stemHits = [];
+        for (const f of listing.files || []) {
+          if (!copyable(f)) continue;
+          const fp = norm(f.path);
+          if (wantNorm && (fp === wantNorm || fp === wantStripped || fp.endsWith("/" + wantNorm))) {
+            matched = f;
+            break;
+          }
+          const fBase = fp.split("/").pop() || "";
+          if (wantBase && fBase === wantBase) baseHits.push(f);
+          if (wantStem && stripExt(fBase) === wantStem) stemHits.push(f);
+        }
+        if (!matched && baseHits.length === 1) matched = baseHits[0];
+        if (!matched && stemHits.length === 1) matched = stemHits[0];
+        if (!matched || !ID.test(String(matched.id || ""))) return { ok: false, status: "not_on_drive" };
+        targetId = String(matched.id);
+        resolvedRelPath = matched.path;
+      }
     }
 
-    if (!rev) {
-      const listing = await manifest(identity);
-      rev = listing.bindingRevision || null;
-      knownCanEdit = Boolean(listing.canEdit);
-    }
-
-    let remote;
-    try {
-      remote = await call(identity, { file: targetId, ...(rev ? { revision: rev } : {}) });
-    } catch (err) {
-      if (GONE_CODES.has(err?.code)) return { ok: false, status: "not_on_drive" };
-      if (err?.code === "ROOT_BINDING_CHANGED" || err?.code === "INVALID_INPUT") {
+    if (!remote) {
+      if (!rev) {
         const listing = await manifest(identity);
         rev = listing.bindingRevision || null;
         knownCanEdit = Boolean(listing.canEdit);
-        try {
-          remote = await call(identity, { file: targetId, ...(rev ? { revision: rev } : {}) });
-        } catch (retryErr) {
-          if (GONE_CODES.has(retryErr?.code)) return { ok: false, status: "not_on_drive" };
-          throw retryErr;
+      }
+      try {
+        remote = await call(identity, { file: targetId, ...(rev ? { revision: rev } : {}) });
+      } catch (err) {
+        if (GONE_CODES.has(err?.code)) return { ok: false, status: "not_on_drive" };
+        if (err?.code === "ROOT_BINDING_CHANGED" || err?.code === "INVALID_INPUT") {
+          const listing = await manifest(identity);
+          rev = listing.bindingRevision || null;
+          knownCanEdit = Boolean(listing.canEdit);
+          try {
+            remote = await call(identity, { file: targetId, ...(rev ? { revision: rev } : {}) });
+          } catch (retryErr) {
+            if (GONE_CODES.has(retryErr?.code)) return { ok: false, status: "not_on_drive" };
+            throw retryErr;
+          }
+        } else {
+          throw err;
         }
-      } else {
-        throw err;
       }
     }
     if (remote.file?.id !== targetId || !VERSION.test(remote.revision?.version) || !SHA.test(remote.sha256) || typeof remote.base64 !== "string" || remote.base64.length > 11_400_000) {

@@ -9,7 +9,7 @@ const { MarkdownView, Menu, Modal, Notice, Platform, Plugin, TFile, TFolder, req
 /*__FC_PLUGIN_UPDATE__*/
 /*__FC_MARKDOWN_MEDIA__*/
 /*__FC_MARKDOWN_DIFF__*/
-const PLUGIN_VERSION = "1.18.2";
+const PLUGIN_VERSION = "1.18.3";
 const FC_PRESENCE_BUCKET_LABEL = {
   online: "онлайн",
   day: "на днях",
@@ -3484,7 +3484,7 @@ function readVaultConfig(raw) {
       return { property: prop, ...(colors ? { colors } : {}) };
     })(),
     explorerLetterSort: v.explorerLetterSort !== false,
-    explorerOtherCollapsed: v.explorerOtherCollapsed === true,
+    explorerOtherCollapsed: false,
     structureAutoLog: Array.isArray(v.structureAutoLog)
       ? v.structureAutoLog
           .filter(e => e && typeof e === "object" && typeof e.at === "string")
@@ -5038,8 +5038,10 @@ module.exports = class FlightClubMarkdown extends Plugin {
       this.enhanceNativeObsidianGraphLeaves();
       if (this.vaultConfig?.explorerLetterSort !== false) {
         this.patchFileExplorerSorting?.();
-        this.applyExplorerLetterGrouping?.();
+      } else {
+        this.unpatchFileExplorerSorting?.();
       }
+      this.setupFileExplorerObserver?.(true);
     }));
     this.registerEvent(this.app.workspace.on("active-leaf-change", () => {
       this.enhanceNativeObsidianGraphLeaves();
@@ -5756,7 +5758,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       }
     }
 
-    this.applyExplorerLetterGrouping(rootDoc);
+    this.cleanupExplorerArtifacts(rootDoc);
     try { this.fileExplorerObserver?.takeRecords?.(); } catch {}
   }
 
@@ -5792,8 +5794,14 @@ module.exports = class FlightClubMarkdown extends Plugin {
     if (!this.alive || this.vaultConfig?.explorerLetterSort === false || !Array.isArray(items) || items.length < 2) {
       return items;
     }
+    const rawPath = String(folder?.path || "").trim().replace(/^\/+|\/+$/g, "");
+    const localRoot = String(this.vaultConfig?.localVaultRoot || "").trim().replace(/^\/+|\/+$/g, "");
     const isRoot = Boolean(
-      folder && (folder.path === "" || folder.path === "/" || (typeof folder.isRoot === "function" && folder.isRoot())),
+      folder && (
+        rawPath === ""
+        || (typeof folder.isRoot === "function" && folder.isRoot())
+        || (localRoot && rawPath === localRoot)
+      ),
     );
     if (!isRoot) return items;
     const customDomainFolders = this._getExplorerDomainFolderSet();
@@ -5871,303 +5879,79 @@ module.exports = class FlightClubMarkdown extends Plugin {
     this._patchedExplorerProto = null;
   }
 
-  applyExplorerLetterGrouping(rootDoc = typeof document !== "undefined" ? document : null) {
+  cleanupExplorerArtifacts(rootDoc = typeof document !== "undefined" ? document : null) {
     if (!rootDoc || typeof rootDoc.querySelectorAll !== "function") return;
-    const enabled = this.vaultConfig?.explorerLetterSort !== false;
-    const collapsed = this.vaultConfig?.explorerOtherCollapsed === true;
-
-    const cleanupContainer = (container) => {
-      if (!container) return;
+    if (
+      typeof rootDoc.querySelector === "function"
+      && !rootDoc.querySelector("[data-fc-fe-separator], .fc-fe-sorted-root, .fc-fe-letter-item, .fc-fe-other-item, .fc-fe-other-anchor, .fc-fe-other-hidden")
+    ) {
+      return;
+    }
+    for (const sep of rootDoc.querySelectorAll("[data-fc-fe-separator]")) sep.remove();
+    for (const container of rootDoc.querySelectorAll(".fc-fe-sorted-root")) {
       container.classList?.remove?.("fc-fe-sorted-root");
-      for (const sep of container.querySelectorAll?.("[data-fc-fe-separator]") || []) {
-        sep.remove();
-      }
       for (const ch of container.children || []) {
         ch.classList?.remove?.("fc-fe-letter-item", "fc-fe-other-item", "fc-fe-other-anchor", "fc-fe-other-hidden");
         if (ch.style && ch.style.order) ch.style.order = "";
       }
-    };
+    }
+    for (const el of rootDoc.querySelectorAll(".fc-fe-letter-item, .fc-fe-other-item, .fc-fe-other-anchor, .fc-fe-other-hidden")) {
+      el.classList?.remove?.("fc-fe-letter-item", "fc-fe-other-item", "fc-fe-other-anchor", "fc-fe-other-hidden");
+      if (el.style && el.style.order) el.style.order = "";
+    }
+  }
 
-    if (!enabled) {
+  applyExplorerLetterGrouping(rootDoc = typeof document !== "undefined" ? document : null) {
+    if (this.vaultConfig?.explorerLetterSort !== false) {
+      this.patchFileExplorerSorting();
+    } else {
       this.unpatchFileExplorerSorting();
-      for (const container of rootDoc.querySelectorAll(".fc-fe-sorted-root")) cleanupContainer(container);
-      for (const sep of rootDoc.querySelectorAll("[data-fc-fe-separator]")) {
-        const p = sep.closest?.(".nav-folder-children, [data-root-list]") || sep.parentElement;
-        sep.remove();
-        if (p) cleanupContainer(p);
-      }
-      for (const el of rootDoc.querySelectorAll(".fc-fe-letter-item, .fc-fe-other-item, .fc-fe-other-anchor, .fc-fe-other-hidden")) {
-        el.classList?.remove?.("fc-fe-letter-item", "fc-fe-other-item", "fc-fe-other-anchor", "fc-fe-other-hidden");
-        if (el.style && el.style.order) el.style.order = "";
-      }
-      try { this.fileExplorerObserver?.takeRecords?.(); } catch {}
-      return;
     }
-
-    this.patchFileExplorerSorting();
-
-    const customDomainFolders = this._getExplorerDomainFolderSet();
-    const explorerPanes = rootDoc.querySelectorAll?.(".workspace-leaf-content[data-type='file-explorer']");
-    const titles = explorerPanes?.length > 0
-      ? rootDoc.querySelectorAll(".workspace-leaf-content[data-type='file-explorer'] .nav-folder-title[data-path], .workspace-leaf-content[data-type='file-explorer'] .nav-file-title[data-path]")
-      : rootDoc.querySelectorAll(".nav-folder-title[data-path], .nav-file-title[data-path]");
-    const rootsMap = new Map();
-    for (const titleEl of titles) {
-      const p = String(titleEl.getAttribute("data-path") || "").trim();
-      if (!p || p === "/" || p.includes("/")) continue;
-      const isFolder = Boolean(titleEl.classList?.contains?.("nav-folder-title"));
-      if (isFolder && titleEl.closest?.(".mod-root") === titleEl.parentElement) continue;
-      const itemEl = titleEl.closest?.(".tree-item, .nav-folder, .nav-file") || titleEl.parentElement;
-      const parentEl = itemEl?.parentElement;
-      if (!itemEl || !parentEl) continue;
-      if (!rootsMap.has(parentEl)) rootsMap.set(parentEl, []);
-      rootsMap.get(parentEl).push({ el: itemEl, path: p, isFolder });
-    }
-
-    let vaultLetterCount = null;
-    let vaultOtherCount = null;
-    const rootChildren = this.app?.vault?.getRoot?.()?.children;
-    if (Array.isArray(rootChildren) && rootChildren.length > 0) {
-      vaultLetterCount = 0;
-      vaultOtherCount = 0;
-      for (const ch of rootChildren) {
-        const chIsFolder = Array.isArray(ch?.children) || ch?.constructor?.name === "TFolder" || ch?.isFolder === true;
-        const chName = String(ch?.name || ch?.path || "").trim();
-        if (!chName) continue;
-        if (chIsFolder && this.isExplorerLetterFolderName(chName, customDomainFolders)) vaultLetterCount += 1;
-        else vaultOtherCount += 1;
-      }
-    }
-
-    let canonicalFirstOtherPath = null;
-    const feLeaves = this.app?.workspace?.getLeavesOfType?.("file-explorer") || [];
-    const vChildren = feLeaves[0]?.view?.root?.vChildren?._children;
-    if (Array.isArray(vChildren) && vChildren.length > 0) {
-      for (const vItem of vChildren) {
-        const f = vItem?.file || vItem;
-        const vPath = String(f?.path || f?.name || "").trim();
-        if (!vPath || vPath === "/" || vPath.includes("/")) continue;
-        const vIsFolder = Boolean(
-          f && (
-            Array.isArray(f.children)
-            || f.isFolder === true
-            || vItem?.isFolder === true
-            || f.constructor?.name === "TFolder"
-            || vItem?.vChildren
-            || vItem?.childrenEl
-          ),
-        );
-        if (!(vIsFolder && this.isExplorerLetterFolderName(vPath, customDomainFolders))) {
-          canonicalFirstOtherPath = vPath;
-          break;
-        }
-      }
-    }
-
-    for (const [container, entries] of rootsMap.entries()) {
-      const seenEls = new Set();
-      const uniqueEntries = [];
-      for (const e of entries) {
-        if (seenEls.has(e.el)) continue;
-        seenEls.add(e.el);
-        uniqueEntries.push(e);
-      }
-      const letterItems = [];
-      const otherItems = [];
-      for (const e of uniqueEntries) {
-        if (e.isFolder && this.isExplorerLetterFolderName(e.path, customDomainFolders)) letterItems.push(e);
-        else otherItems.push(e);
-      }
-
-      const hasBoth = (vaultLetterCount !== null && vaultOtherCount !== null)
-        ? (vaultLetterCount > 0 && vaultOtherCount > 0 && (letterItems.length > 0 || otherItems.length > 0))
-        : (letterItems.length > 0 && otherItems.length > 0);
-      if (!hasBoth) {
-        cleanupContainer(container);
-        continue;
-      }
-
-      const domChildren = Array.from(container.children || []);
-      const letterSet = new Set(letterItems.map((i) => i.el));
-      const otherSet = new Set(otherItems.map((i) => i.el));
-      let seenOther = false;
-      let alreadyOrdered = true;
-      for (const ch of domChildren) {
-        if (letterSet.has(ch)) {
-          if (seenOther) {
-            alreadyOrdered = false;
-            break;
-          }
-        } else if (otherSet.has(ch)) {
-          seenOther = true;
-        }
-      }
-      if (alreadyOrdered && letterItems.length > 1) {
-        const domLetters = domChildren
-          .filter((ch) => letterSet.has(ch))
-          .map((ch) => letterItems.find((i) => i.el === ch))
-          .filter(Boolean);
-        for (let i = 1; i < domLetters.length; i++) {
-          if (this._compareExplorerLetterPaths(domLetters[i - 1].path, domLetters[i].path) > 0) {
-            alreadyOrdered = false;
-            break;
-          }
-        }
-      }
-
-      if (alreadyOrdered) {
-        container.classList?.remove?.("fc-fe-sorted-root");
-        for (const ch of domChildren) {
-          if (ch.style && ch.style.order) ch.style.order = "";
-        }
-        for (const item of letterItems) {
-          item.el.classList?.add?.("fc-fe-letter-item");
-          item.el.classList?.remove?.("fc-fe-other-item", "fc-fe-other-anchor", "fc-fe-other-hidden");
-        }
-      } else {
-        container.classList?.add?.("fc-fe-sorted-root");
-        letterItems.sort((a, b) => this._compareExplorerLetterPaths(a.path, b.path));
-        otherItems.sort((a, b) => {
-          if (a.isFolder !== b.isFolder) return a.isFolder ? -1 : 1;
-          return a.path.localeCompare(b.path, "uk", { sensitivity: "base" });
-        });
-        let orderIdx = 1;
-        for (const item of letterItems) {
-          item.el.classList?.add?.("fc-fe-letter-item");
-          item.el.classList?.remove?.("fc-fe-other-item", "fc-fe-other-anchor", "fc-fe-other-hidden");
-          if (item.el.style) item.el.style.order = String(orderIdx++);
-        }
-      }
-
-      let anchorItem = null;
-      if (canonicalFirstOtherPath) {
-        anchorItem = otherItems.find((i) => i.path === canonicalFirstOtherPath) || null;
-      } else {
-        anchorItem = otherItems[0] || null;
-      }
-
-      for (const staleSep of container.querySelectorAll?.("[data-fc-fe-separator]") || []) {
-        if (!anchorItem || staleSep.parentElement !== anchorItem.el) {
-          staleSep.remove();
-        }
-      }
-
-      const displayOtherCount = vaultOtherCount !== null ? vaultOtherCount : otherItems.length;
-      if (anchorItem) {
-        let sep = null;
-        for (const child of anchorItem.el.children || []) {
-          if (child.hasAttribute?.("data-fc-fe-separator")) {
-            sep = child;
-            break;
-          }
-        }
-        if (!sep) {
-          sep = rootDoc.createElement("div");
-          sep.className = "fc-fe-other-sep";
-          sep.setAttribute("role", "button");
-          sep.setAttribute("tabindex", "0");
-          sep.setAttribute("draggable", "false");
-          sep.setAttribute("data-fc-fe-separator", "true");
-
-          const leftLine = rootDoc.createElement("span");
-          leftLine.className = "fc-fe-other-sep-line";
-          leftLine.setAttribute("aria-hidden", "true");
-
-          const content = rootDoc.createElement("span");
-          content.className = "fc-fe-other-sep-content";
-          if (typeof rootDoc.createElementNS === "function") {
-            const chevSvg = rootDoc.createElementNS("http://www.w3.org/2000/svg", "svg");
-            chevSvg.setAttribute("class", "fc-fe-other-sep-chevron");
-            chevSvg.setAttribute("width", "12");
-            chevSvg.setAttribute("height", "12");
-            chevSvg.setAttribute("viewBox", "0 0 12 12");
-            chevSvg.setAttribute("fill", "none");
-            chevSvg.setAttribute("stroke", "currentColor");
-            chevSvg.setAttribute("stroke-width", "1.5");
-            chevSvg.setAttribute("stroke-linecap", "round");
-            chevSvg.setAttribute("stroke-linejoin", "round");
-            chevSvg.setAttribute("aria-hidden", "true");
-            const chevPath = rootDoc.createElementNS("http://www.w3.org/2000/svg", "path");
-            chevPath.setAttribute("d", "M3 4.5L6 7.5L9 4.5");
-            chevSvg.append(chevPath);
-            content.append(chevSvg);
-          }
-          const labelSpan = rootDoc.createElement("span");
-          labelSpan.className = "fc-fe-other-sep-label";
-          labelSpan.textContent = "Інше";
-          const countSpan = rootDoc.createElement("span");
-          countSpan.className = "fc-fe-other-sep-count";
-          content.append(labelSpan, countSpan);
-
-          const rightLine = rootDoc.createElement("span");
-          rightLine.className = "fc-fe-other-sep-line";
-          rightLine.setAttribute("aria-hidden", "true");
-
-          sep.append(leftLine, content, rightLine);
-
-          const toggleOther = (ev) => {
-            ev.preventDefault();
-            ev.stopPropagation();
-            this.vaultConfig.explorerOtherCollapsed = !this.vaultConfig.explorerOtherCollapsed;
-            void this.persist?.().catch?.(() => {});
-            this.applyExplorerLetterGrouping(rootDoc);
-          };
-          sep.addEventListener("click", toggleOther);
-          sep.addEventListener("keydown", (ev) => {
-            if (ev.key === "Enter" || ev.key === " ") {
-              toggleOther(ev);
-            }
-          });
-          for (const evtName of ["mousedown", "pointerdown", "mouseup", "pointerup", "auxclick", "touchstart", "dblclick", "contextmenu", "dragstart", "dragover", "dragenter", "drop"]) {
-            sep.addEventListener(evtName, (ev) => {
-              ev.stopPropagation();
-              if (evtName === "dragstart" || evtName === "dragover" || evtName === "dragenter" || evtName === "drop") {
-                ev.preventDefault();
-              }
-            });
-          }
-        }
-        if (sep.parentElement !== anchorItem.el || anchorItem.el.firstElementChild !== sep) {
-          anchorItem.el.insertBefore(sep, anchorItem.el.firstElementChild || anchorItem.el.firstChild || null);
-        }
-        const expandedStr = String(!collapsed);
-        if (sep.getAttribute("aria-expanded") !== expandedStr) sep.setAttribute("aria-expanded", expandedStr);
-        sep.classList?.toggle?.("is-collapsed", collapsed);
-        const countStr = String(displayOtherCount);
-        if (sep.getAttribute("data-fc-fe-count") !== countStr) sep.setAttribute("data-fc-fe-count", countStr);
-        const countEl = sep.querySelector?.(".fc-fe-other-sep-count");
-        if (countEl && countEl.textContent !== countStr) countEl.textContent = countStr;
-        const titleTip = collapsed ? "Розгорнути решту папок і файлів" : "Згорнути решту папок і файлів";
-        if (sep.getAttribute("title") !== titleTip) sep.setAttribute("title", titleTip);
-      }
-
-      let otherIdx = 6000;
-      for (const item of otherItems) {
-        item.el.classList?.add?.("fc-fe-other-item");
-        item.el.classList?.remove?.("fc-fe-letter-item");
-        item.el.classList?.toggle?.("fc-fe-other-anchor", item === anchorItem);
-        item.el.classList?.toggle?.("fc-fe-other-hidden", collapsed);
-        if (item.el.style) {
-          if (alreadyOrdered) {
-            if (item.el.style.order) item.el.style.order = "";
-          } else {
-            item.el.style.order = String(otherIdx++);
-          }
-        }
-      }
-    }
-
+    this.cleanupExplorerArtifacts(rootDoc);
     try { this.fileExplorerObserver?.takeRecords?.(); } catch {}
   }
 
-  setupFileExplorerObserver() {
-    this.teardownFileExplorerObserver();
+  setupFileExplorerObserver(refreshOnly = false) {
     if (this.vaultConfig?.explorerLetterSort !== false) {
       this.patchFileExplorerSorting();
     }
-    if (typeof MutationObserver !== "function" || typeof document === "undefined" || !document.body) return;
-    let scheduled = false;
-    let needsBadgePass = false;
+    const doc = typeof document !== "undefined" ? document : null;
+    this.cleanupExplorerArtifacts(doc);
+    if (typeof MutationObserver !== "function" || !doc) return;
+    const isMakeMdNode = (el) => Boolean(el?.closest?.("[data-type^='mk-'], .mk-space-view, .mk-tree-wrapper"));
+    const targets = [];
+    for (const el of doc.querySelectorAll?.(".workspace-leaf-content[data-type='file-explorer'] .nav-files-container") || []) {
+      if (!isMakeMdNode(el)) targets.push(el);
+    }
+    if (!targets.length) {
+      for (const el of doc.querySelectorAll?.(".nav-files-container") || []) {
+        if (!isMakeMdNode(el)) targets.push(el);
+      }
+    }
+    if (!targets.length) {
+      if (this.fileExplorerObserver) {
+        try { this.fileExplorerObserver.disconnect(); } catch {}
+        this.fileExplorerObserver = null;
+      }
+      this._observedExplorerContainers = null;
+      return;
+    }
+    const sameTargets = refreshOnly
+      && this.fileExplorerObserver
+      && this._observedExplorerContainers instanceof Set
+      && this._observedExplorerContainers.size === targets.length
+      && targets.every((t) => this._observedExplorerContainers.has(t));
+    if (sameTargets) return;
+
+    if (this.fileExplorerObserver) {
+      try { this.fileExplorerObserver.disconnect(); } catch {}
+      this.fileExplorerObserver = null;
+    }
+    if (this.fileExplorerDebounceTimer) {
+      clearTimeout(this.fileExplorerDebounceTimer);
+      this.fileExplorerDebounceTimer = null;
+    }
+
     const isOwnBadgeNode = (node) =>
       Boolean(
         node?.hasAttribute
@@ -6178,73 +5962,51 @@ module.exports = class FlightClubMarkdown extends Plugin {
           || node.hasAttribute("data-fc-fe-separator")
         ),
       );
-    const isExplorerSubtreeNode = (node) => {
-      if (!node || node.nodeType !== 1) return false;
-      if (node.closest?.(".workspace-leaf-content[data-type='file-explorer'], .nav-files-container")) return true;
-      if (node.matches?.(".workspace-leaf-content[data-type='file-explorer'], .nav-files-container, .nav-folder, .nav-file, [data-fc-fe-separator]")) return true;
-      return Boolean(node.querySelector?.(".nav-folder-title[data-path], .nav-file-title[data-path], [data-fc-fe-separator]"));
-    };
     const isWordCountOrSelfTextMutation = (m) => {
       const targetEl = m.target?.nodeType === 1 ? m.target : m.target?.parentElement;
       if (!targetEl) return false;
       const inSelf = targetEl.closest?.(".tree-item-self, .nav-folder-title, .nav-file-title");
       if (!inSelf) return false;
       for (const n of m.addedNodes || []) {
-        if (n?.nodeType === 1 && n.matches?.(".nav-folder-title[data-path], .nav-file-title[data-path], [data-fc-fe-separator]")) return false;
+        if (n?.nodeType === 1 && n.matches?.(".nav-folder-title[data-path], .nav-file-title[data-path]")) return false;
       }
       for (const n of m.removedNodes || []) {
-        if (n?.nodeType === 1 && n.matches?.(".nav-folder-title[data-path], .nav-file-title[data-path], [data-fc-fe-separator]")) return false;
+        if (n?.nodeType === 1 && n.matches?.(".nav-folder-title[data-path], .nav-file-title[data-path]")) return false;
       }
       return true;
     };
+
     this.fileExplorerObserver = new MutationObserver((mutations) => {
-      if (!this.alive) return;
-      const hasWork = Boolean(this.unreviewedUpdates?.size || this.driveFiles?.size || this.vaultConfig?.explorerLetterSort !== false);
-      if (!hasWork) return;
-      let sawGroupingChange = false;
+      if (!this.alive || this.driveDownloading) return;
+      if (!this.unreviewedUpdates?.size && !this.driveFiles?.size) return;
+      let sawTreeAdd = false;
       for (const m of mutations) {
-        if (isOwnBadgeNode(m.target)) continue;
-        if (isWordCountOrSelfTextMutation(m)) continue;
-        const targetInExplorer = isExplorerSubtreeNode(m.target);
+        if (isOwnBadgeNode(m.target) || isWordCountOrSelfTextMutation(m)) continue;
         for (const n of m.addedNodes || []) {
-          if (n?.nodeType === 1 && !isOwnBadgeNode(n) && (targetInExplorer || isExplorerSubtreeNode(n))) {
-            sawGroupingChange = true;
-            needsBadgePass = true;
+          if (n?.nodeType !== 1 || isOwnBadgeNode(n)) continue;
+          if (
+            n.matches?.(".tree-item, .nav-folder, .nav-file, .nav-folder-title[data-path], .nav-file-title[data-path]")
+            || n.querySelector?.(".nav-folder-title[data-path], .nav-file-title[data-path]")
+          ) {
+            sawTreeAdd = true;
             break;
           }
         }
-        for (const n of m.removedNodes || []) {
-          if (n?.nodeType === 1 && (targetInExplorer || isExplorerSubtreeNode(n))) {
-            if (
-              n.hasAttribute?.("data-fc-fe-separator")
-              || n.querySelector?.("[data-fc-fe-separator]")
-              || n.matches?.(".tree-item, .nav-folder, .nav-file, .nav-folder-children, .nav-files-container")
-            ) {
-              sawGroupingChange = true;
-              break;
-            }
-          }
-        }
+        if (sawTreeAdd) break;
       }
-      if (!sawGroupingChange || scheduled) return;
-      scheduled = true;
-      const schedule = typeof requestAnimationFrame === "function" ? requestAnimationFrame : (fn) => setTimeout(fn, 60);
-      this.fileExplorerRaf = schedule(() => {
-        scheduled = false;
-        const runFullBadges = needsBadgePass;
-        needsBadgePass = false;
-        this.fileExplorerRaf = null;
-        if (!this.alive) return;
-        if (this.driveDownloading || !runFullBadges) {
-          this.applyExplorerLetterGrouping();
-        } else {
-          this.renderFileExplorerBadges();
-        }
-      });
+      if (!sawTreeAdd || this.fileExplorerDebounceTimer) return;
+      this.fileExplorerDebounceTimer = setTimeout(() => {
+        this.fileExplorerDebounceTimer = null;
+        if (!this.alive || this.driveDownloading) return;
+        this.renderFileExplorerBadges();
+      }, 180);
     });
-    try {
-      this.fileExplorerObserver.observe(document.body, { childList: true, subtree: true });
-    } catch {}
+    this._observedExplorerContainers = new Set(targets);
+    for (const target of targets) {
+      try {
+        this.fileExplorerObserver.observe(target, { childList: true, subtree: true });
+      } catch {}
+    }
   }
 
   teardownFileExplorerObserver() {
@@ -6253,24 +6015,19 @@ module.exports = class FlightClubMarkdown extends Plugin {
       try { this.fileExplorerObserver.disconnect(); } catch {}
       this.fileExplorerObserver = null;
     }
+    this._observedExplorerContainers = null;
+    if (this.fileExplorerDebounceTimer) {
+      clearTimeout(this.fileExplorerDebounceTimer);
+      this.fileExplorerDebounceTimer = null;
+    }
     if (this.fileExplorerRaf) {
       if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(this.fileExplorerRaf);
       else clearTimeout(this.fileExplorerRaf);
       this.fileExplorerRaf = null;
     }
     if (typeof document !== "undefined" && typeof document.querySelectorAll === "function") {
-      for (const b of document.querySelectorAll("[data-fc-tree-badge], [data-fc-tree-status], [data-fc-fe-separator]")) b.remove();
-      for (const root of document.querySelectorAll(".fc-fe-sorted-root")) {
-        root.classList?.remove?.("fc-fe-sorted-root");
-        for (const ch of root.children || []) {
-          ch.classList?.remove?.("fc-fe-letter-item", "fc-fe-other-item", "fc-fe-other-anchor", "fc-fe-other-hidden");
-          if (ch.style && ch.style.order) ch.style.order = "";
-        }
-      }
-      for (const el of document.querySelectorAll(".fc-fe-letter-item, .fc-fe-other-item, .fc-fe-other-anchor, .fc-fe-other-hidden")) {
-        el.classList?.remove?.("fc-fe-letter-item", "fc-fe-other-item", "fc-fe-other-anchor", "fc-fe-other-hidden");
-        if (el.style && el.style.order) el.style.order = "";
-      }
+      for (const b of document.querySelectorAll("[data-fc-tree-badge], [data-fc-tree-status]")) b.remove();
+      this.cleanupExplorerArtifacts(document);
     }
   }
 
@@ -8163,6 +7920,15 @@ module.exports = class FlightClubMarkdown extends Plugin {
       if (file && this.sharedNotePath?.(file)) {
         return {state:"live",eligible:false,label:"Опублікований вольт активний",hint:"Опублікований вольт (FlightClub Shared) синхронізується автоматично кожні 15 секунд."};
       }
+      if (file && this.isOutsideLocalDriveRoot?.(file)) {
+        const localRoot = String(this.vaultConfig?.localVaultRoot || "").trim().replace(/^\/+|\/+$/g, "") || "FlightClub";
+        return {
+          state: "outside_root",
+          eligible: false,
+          label: "Поза папкою Drive",
+          hint: `Файл знаходиться поза папкою «${localRoot}», тому не синхронізується з Google Drive і недоступний для телепорту.`,
+        };
+      }
       if (file && this.isPathInDriveRoot?.(file.path)) {
         return {state:"unlinked",eligible:false,label:"Нова нотатка для Drive",hint:"Після синхронізації з Google Drive файл автоматично отримає Live Edit та присутність."};
       }
@@ -9951,7 +9717,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       editing: editing || selecting,
       line: lineNum,
       canvasNodeLabel: null,
-      heading: heading || null,
+      heading: heading && !detail.includes("§") ? heading : null,
     };
   }
 
@@ -10033,6 +9799,9 @@ module.exports = class FlightClubMarkdown extends Plugin {
         if (room.path && (!target.path || room.path.length > target.path.length)) target.path = room.path;
         if (room.title && (!target.title || target.title === "Опублікований вольт")) target.title = room.title;
         if (room.slug && room.slug === this.liveSlug) target.slug = room.slug;
+        if (room.outsideDriveRoot && !target.fileId) target.outsideDriveRoot = true;
+        if (room.peerDriveRoot && !target.peerDriveRoot) target.peerDriveRoot = room.peerDriveRoot;
+        if (target.fileId) delete target.outsideDriveRoot;
       }
       if (target.fileId) mergedByKey.set("fid:" + String(target.fileId), target);
       const np = normPath(target.path || room.path || "");
@@ -10452,6 +10221,19 @@ module.exports = class FlightClubMarkdown extends Plugin {
       ),
     );
     let targetFile = isCurrent ? active : null;
+    if (!targetFile && room.kind === "drive" && !room.fileId && (room.outsideDriveRoot || peer?.outsideDriveRoot)) {
+      const localFound = this.findLiveDriveFile?.(null, room.path || room.title || null) || null;
+      if (localFound instanceof TFile) {
+        await this.openFileInMainWorkspace(localFound);
+        targetFile = localFound;
+      } else {
+        const docLabel = room.title || room.path || "Файл";
+        const peerLabel = peer?.name || "автор";
+        const rootNote = room.peerDriveRoot ? ` (поза «${room.peerDriveRoot}/»)` : "";
+        new Notice(`«${docLabel}» створено поза папкою синхронізації Drive у ${peerLabel}${rootNote}. Попросіть перенести файл у папку Drive.`, 7000);
+        return false;
+      }
+    }
     if (!targetFile) {
       if (room.kind === "drive" && (room.fileId || room.path || (room.title && room.title !== "Obsidian Vault" && !room.isGantt))) {
         targetFile = await this.openDriveFileInObsidian(room.fileId, room.path, { noWebFallback: true, forceSync: true, remoteTitle: room.title || null });
@@ -11224,6 +11006,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       }
       const activeTitle = active?.basename ? active.basename.normalize("NFC") : (activeLeafType === ZONE_GRAPH_VIEW_TYPE ? "Gantt View" : "Obsidian Vault");
       const fileId = active ? (this.resolveDriveIdForFile?.(active) || this.driveFilesLookup?.(active.path)?.fileId || null) : null;
+      const outsideDriveRoot = !fileId && this.isOutsideLocalDriveRoot(active);
       const isBase = /\.base$/i.test(String(active?.path || ""));
       const pausedSuffix = (!this.vaultConfig?.liveEnabled && this.vaultConfig?.livePausedByUser) ? " · Live-синхрон на паузі" : "";
       const actionDetail = (activeLeafType === ZONE_GRAPH_VIEW_TYPE
@@ -11244,6 +11027,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
           activePath,
           activeTitle,
           fileId,
+          outsideDriveRoot,
+          localVaultRoot: localRoot,
           actionDetail,
         }),
         throw: false,
@@ -11970,6 +11755,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
     if (refresh) void this.startVaultDownload(undefined, {
       automatic: true, includePlatform: true,
       pushLocal: Boolean(this.drivePreview?.matches || this.driveFilesCount()),
+      prefetchedListing: this.drivePreview?._listing || null,
     });
   }
 
@@ -12084,6 +11870,70 @@ module.exports = class FlightClubMarkdown extends Plugin {
     const nfcPath = filePath.normalize("NFC");
     const nfcRoot = localRoot.normalize("NFC");
     return nfcPath === nfcRoot || nfcPath.startsWith(nfcRoot + "/");
+  }
+
+  isOutsideLocalDriveRoot(file) {
+    if (!file || typeof file.path !== "string") return false;
+    const isFileObj = (typeof TFile === "function" && file instanceof TFile) || (!Array.isArray(file.children) && Boolean(file.path));
+    if (!isFileObj) return false;
+    const localRoot = String(this.vaultConfig?.localVaultRoot || "").trim().replace(/^\/+|\/+$/g, "");
+    if (!localRoot) return false;
+    const p = file.path;
+    if (!/\.(?:md|markdown|canvas|base)$/i.test(p)) return false;
+    if (this.isPathInDriveRoot(p)) return false;
+    if (this.platformNote?.(file) || this.sharedNotePath?.(file)) return false;
+    if (isSyncArchivePath(p) || isTemplateOrArchivePath(p) || isPlatformFolderPath(p)) return false;
+    const cfgDir = String(this.app?.vault?.configDir || ".obsidian").replace(/\/+$/, "");
+    if (p.startsWith("FlightClub Shared/") || p === "FlightClub Shared" ||
+        (cfgDir && (p.startsWith(cfgDir + "/") || p === cfgDir)) ||
+        /^(?:\.obsidian|\.trash|\.git|\.makemd|\.space)(?:\/|$)/i.test(p)) {
+      return false;
+    }
+    return true;
+  }
+
+  async moveActiveFileIntoDriveRoot(file = this.activeNote()) {
+    const isFileObj = Boolean(file && ((typeof TFile === "function" && file instanceof TFile) || (!Array.isArray(file.children) && typeof file.path === "string")));
+    if (!isFileObj) { new Notice("Відкрийте нотатку або Canvas."); return { ok: false }; }
+    const localRoot = String(this.vaultConfig?.localVaultRoot || "").trim().replace(/^\/+|\/+$/g, "");
+    if (!localRoot) {
+      await this.pushActiveFileToDrive(file);
+      return { ok: true, moved: false, path: file.path };
+    }
+    if (this.isPathInDriveRoot(file.path)) {
+      const queued = this.queueOpenCanvasCreate?.(file, { immediate: true });
+      if (!queued) await this.pushActiveFileToDrive(file);
+      return { ok: true, moved: false, path: file.path };
+    }
+    if (typeof this.app?.vault?.getAbstractFileByPath === "function" && !this.app.vault.getAbstractFileByPath(localRoot)) {
+      if (typeof this.app?.vault?.createFolder === "function") {
+        await this.app.vault.createFolder(localRoot).catch(() => {});
+      }
+    }
+    const rawName = String(file.name || file.path.split("/").pop() || "note.md");
+    const extMatch = /\.([^.]+)$/.exec(rawName);
+    const ext = extMatch ? `.${extMatch[1]}` : "";
+    const stem = ext ? rawName.slice(0, -ext.length) : rawName;
+    let destPath = `${localRoot}/${rawName}`;
+    for (let idx = 2; idx < 100 && typeof this.app?.vault?.getAbstractFileByPath === "function" && this.app.vault.getAbstractFileByPath(destPath); idx++) {
+      destPath = `${localRoot}/${stem} (${idx})${ext}`;
+    }
+    try {
+      if (typeof this.app?.fileManager?.renameFile === "function") await this.app.fileManager.renameFile(file, destPath);
+      else if (typeof this.app?.vault?.rename === "function") await this.app.vault.rename(file, destPath);
+      else throw new Error("Перейменування файлів недоступне в цьому клієнті.");
+    } catch (err) {
+      new Notice(`⚠️ Не вдалося перенести файл у «${localRoot}/»: ${err?.message || "помилка доступу"}`);
+      return { ok: false };
+    }
+    new Notice(`📁 «${file.basename || rawName}» перенесено у «${localRoot}/» — синхронізуємо з Drive.`);
+    const movedFile = this.app?.vault?.getAbstractFileByPath?.(destPath) || file;
+    const queued = this.vaultConfig?.driveAutoSync !== false ? this.queueOpenCanvasCreate?.(movedFile, { immediate: true }) : false;
+    if (!queued) void this.pushActiveFileToDrive(movedFile);
+    void this.sendVaultHeartbeat?.(true);
+    this.attachLiveSessionToActiveNote?.(movedFile);
+    this.refreshDockViews?.(true);
+    return { ok: true, moved: true, path: destPath };
   }
 
   markInternalSyncWrite(filePath) {
@@ -13127,7 +12977,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
     modal.open();
   }
 
-  queueOpenCanvasCreate(file) {
+  queueOpenCanvasCreate(file, opts = {}) {
     const path = file?.path;
     const revision = this.vaultConfig?.revision;
     const canWrite = this.vaultConfig?.pairedCanSyncWrite ?? this.vaultConfig?.pairedCanEdit ?? this.accountIsAdmax;
@@ -13135,22 +12985,38 @@ module.exports = class FlightClubMarkdown extends Plugin {
     const isMd = /\.md$/i.test(String(path || ""));
     if (!this.alive || !this.accountVerified || !this.vaultConfig?.deviceToken ||
         this.vaultConfig.driveAutoSync === false || this.updatingPlugin || this.updater?.blocked() || !canWrite ||
-        this.driveDownloading || !UUID.test(revision || "") || !path || (!isCanvas && !isMd) ||
+        !UUID.test(revision || "") || !path || (!isCanvas && !isMd) ||
         isSyncArchivePath(path) || isTemplateOrArchivePath(path) ||
         /(?:^|\/)FlightClub Canvas — /i.test(path) || !this.isPathInDriveRoot(path) ||
         this.driveBaselineFor(file) || !this.driveClient?.pushSingleFile) return false;
     this.priorityCanvasJobs ??= new Map();
-    if (this.priorityCanvasJobs.has(path)) return true;
+    if (this.priorityCanvasJobs.has(path)) {
+      if (!opts?.immediate) return true;
+      clearTimeout(this.priorityCanvasJobs.get(path));
+      this.priorityCanvasJobs.delete(path);
+    }
     if (this.priorityCanvasJobs.size >= 4) return false;
     const isUntitled = /(?:^|\/)(?:Untitled|Без назви)(?:\s+\d+)?\.(?:canvas|md)$/i.test(path);
-    const delayMs = isCanvas ? (isUntitled ? 1800 : 250) : 1500;
+    const delayMs = opts?.immediate ? 0 : (isCanvas ? (isUntitled ? 1800 : 250) : 1500);
     let currentTimer = null;
+    let busyRetries = 0;
     const runJob = async () => {
       const myTimer = currentTimer;
       try {
         if (!this.alive || this.vaultConfig?.revision !== revision || this.vaultConfig.driveAutoSync === false ||
             this.app.vault.getAbstractFileByPath(path) !== file || this.driveBaselineFor(file)) return;
-        if (isMd && this.isActivelyTyping?.(file)) {
+        if (this.driveDownloading) {
+          if (busyRetries++ < 15) {
+            currentTimer = setTimeout(runJob, 2_000);
+            this.priorityCanvasJobs.set(path, currentTimer);
+          } else {
+            this.dirtyDriveFiles ??= new Set();
+            this.dirtyDriveFiles.add(path);
+            this.scheduleDriveSync(path);
+          }
+          return;
+        }
+        if (!opts?.immediate && isMd && this.isActivelyTyping?.(file)) {
           currentTimer = setTimeout(runJob, 1500);
           this.priorityCanvasJobs.set(path, currentTimer);
           return;
@@ -13331,6 +13197,10 @@ module.exports = class FlightClubMarkdown extends Plugin {
     if (!file || !(file instanceof TFile)) { new Notice("Відкрийте нотатку або Canvas."); return; }
     if (!this.accountVerified || !this.vaultConfig?.deviceToken) { new Notice("Спочатку підключіть акаунт FlightClub."); return; }
     if (this.driveDownloading || this.publishingDrive) { new Notice("Дочекайтеся завершення поточної синхронізації."); return; }
+    if (this.isOutsideLocalDriveRoot?.(file)) {
+      await this.moveActiveFileIntoDriveRoot(file);
+      return;
+    }
     // While Live Edit owns this file the live room is its only writer to Drive. A second, direct save
     // raced the room flush and the server merged both copies of the same typing (duplicate text, 07.12.2026).
     const live = this.liveSession;
@@ -13578,20 +13448,21 @@ module.exports = class FlightClubMarkdown extends Plugin {
     if (periodic && !restoreRoot && this.lastDriveSyncFinishedAt && Date.now() - this.lastDriveSyncFinishedAt < 45_000) return;
     if (periodic && restoreRoot && this._lastRestoreAttemptAt && Date.now() - this._lastRestoreAttemptAt < 30_000) return;
     if (restoreRoot) this._lastRestoreAttemptAt = Date.now();
+    const deletedSet = new Set((this.pendingDriveDeletes || []).map(d => d?.path).filter(Boolean));
+    const movedSet = new Set((this.pendingDriveMoves || []).flatMap(m => [m?.oldPath, m?.newPath]).filter(Boolean));
+    const fastDirtyPaths = dirtyPaths.filter(p => !deletedSet.has(p) && !movedSet.has(p));
+    const canWriteDrive = Boolean(this.vaultConfig?.pairedCanSyncWrite ?? this.vaultConfig?.pairedCanEdit ?? this.accountIsAdmax);
     if (
       !periodic &&
       !duePlatform &&
       !restoreRoot &&
-      !hasStructureChanges &&
-      !(this.pendingDriveDeletes?.length) &&
-      !(this.pendingDriveMoves?.length) &&
-      dirtyPaths.length > 0 &&
-      dirtyPaths.length <= 12 &&
+      fastDirtyPaths.length > 0 &&
+      fastDirtyPaths.length <= 12 &&
       typeof this.driveClient?.pushSingleFile === "function"
     ) {
       let needsFullFallback = false;
       let hadError = false;
-      for (const p of dirtyPaths) {
+      for (const p of fastDirtyPaths) {
         const tf = this.app?.vault?.getAbstractFileByPath?.(p);
         const isFileObj = tf && (typeof TFile === "function" ? tf instanceof TFile : !Array.isArray(tf.children));
         if (!isFileObj) { this.dirtyDriveFiles.delete(p); continue; }
@@ -13600,9 +13471,9 @@ module.exports = class FlightClubMarkdown extends Plugin {
         const canDirectCreate = Boolean(
           !base &&
           UUID.test(this.vaultConfig?.revision || "") &&
-          (this.vaultConfig?.pairedCanEdit || this.accountIsAdmax) &&
+          canWriteDrive &&
           /\.(?:md|markdown|canvas|base|txt|yaml|yml|json|csv)$/i.test(p) &&
-          !(this.pendingDriveDeletes || []).some((d) => d?.path === p),
+          !deletedSet.has(p),
         );
         if (!base && !canDirectCreate) { needsFullFallback = true; continue; }
         if (base && !base.canEdit) { needsFullFallback = true; continue; }
@@ -13670,6 +13541,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       return;
     }
     // Silent manifest signature check: avoid scanning disk or flashing the dock when Drive hasn't changed.
+    let prefetchedListing = null;
     if (
       periodic &&
       !duePlatform &&
@@ -13686,6 +13558,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
           this.lastDriveSyncFinishedAt = Date.now();
           return;
         }
+        prefetchedListing = peek?.listing || null;
       } catch {
         /* Fall back cleanly to startVaultDownload if peek fails */
       }
@@ -13699,6 +13572,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       pushLocal: !restoreRoot && (!periodic || pushLocalAuto),
       includePlatform: duePlatform,
       structureMode: restoreRoot || hasStructureChanges ? "prompt" : "push",
+      prefetchedListing,
     });
   }
 
@@ -13762,7 +13636,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
     }
   }
 
-  async startVaultDownload(report, { automatic = false, quiet = false, includePlatform = !automatic, structureMode, pushLocal = true, confirmBulkTrash = false, showResults = false } = {}) {
+  async startVaultDownload(report, { automatic = false, quiet = false, includePlatform = !automatic, structureMode, pushLocal = true, confirmBulkTrash = false, showResults = false, prefetchedListing = null } = {}) {
     if (!this.vaultConfig.deviceToken) {
       if (!quiet && !automatic && typeof Notice === "function") new Notice("Спочатку підключіть акаунт FlightClub.");
       return;
@@ -13949,6 +13823,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
             allowBulkTrash: !automatic && pushLocal && Boolean(confirmBulkTrash),
             pushLocal,
             clearFailedCooldowns: !automatic,
+            prefetchedListing,
             getShareMeta: (localPath, fileId) => this.shareMetaForSync(localPath, fileId),
             lastBindingRevision: this.vaultConfig.revision || null,
             onEntry,
@@ -23616,7 +23491,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
     const explorerSortSetting = graphSection.createEl("label", { cls: "fc-import-setting" });
     const explorerSortCb = explorerSortSetting.createEl("input", { attr: { type: "checkbox", "data-fc-settings-explorer-sort": "" } });
     explorerSortCb.checked = this.vaultConfig.explorerLetterSort !== false;
-    explorerSortSetting.createSpan({ text: "Файловий провідник: папки з літерами A–T вгорі та розділювач «Інше»" });
+    explorerSortSetting.createSpan({ text: "Файловий провідник: папки напрямів A–T вгорі" });
     explorerSortCb.addEventListener("change", async () => {
       this.vaultConfig.explorerLetterSort = explorerSortCb.checked;
       await this.persist().catch(() => {});
@@ -25336,18 +25211,24 @@ module.exports = class FlightClubMarkdown extends Plugin {
           }
         }
 
-        // 2) Active Document Live Mode toggle card
-        if (file && !isArchiveActive && !platform && liveMode.eligible) {
+        // 2) Active Document Live Mode toggle card (plus 1-click move CTA when note is outside localVaultRoot)
+        const canShowOutsideRootMove = Boolean(
+          liveMode.state === "outside_root" &&
+          (this.vaultConfig?.pairedCanSyncWrite ?? this.vaultConfig?.pairedCanEdit ?? this.accountIsAdmax),
+        );
+        if (file && !isArchiveActive && !platform && (liveMode.eligible || canShowOutsideRootMove)) {
           const liveCard = bodySlot.createDiv({ cls: "fc-deck-card" });
           const lcHead = liveCard.createDiv({ cls: "fc-deck-header" });
           lcHead.createEl("h4", { text: file.basename, cls: "fc-deck-title" });
           lcHead.createSpan({
-            text: isCanvasFile ? "Canvas" : isBaseFile ? "Base" : driveId ? "Drive" : activeLink ? `/m/${activeLink.slug}` : "Нотатка",
+            text: liveMode.state === "outside_root" ? "Локально" : isCanvasFile ? "Canvas" : isBaseFile ? "Base" : driveId ? "Drive" : activeLink ? `/m/${activeLink.slug}` : "Нотатка",
             cls: "fc-deck-badge" + (driveId || activeLink ? " fc-deck-badge-ok" : ""),
           });
+          const isOutsideCard = liveMode.state === "outside_root";
+          const effectiveCollapsed = !isOutsideCard && liveHeroCollapsed;
           const liveHero = liveCard.createDiv({
-            cls: "fc-live-hero" + (liveHeroCollapsed ? " is-collapsed" : ""),
-            attr: { "data-state": liveMode.state, "data-collapsed": String(liveHeroCollapsed), role: "status" },
+            cls: "fc-live-hero" + (effectiveCollapsed ? " is-collapsed" : ""),
+            attr: { "data-state": liveMode.state, "data-collapsed": String(effectiveCollapsed), role: "status" },
           });
           const liveHead = liveHero.createDiv({ cls: "fc-live-mode", attr: { "data-state": liveMode.state } });
           liveHead.createSpan({ cls: "fc-live-mode-indicator", attr: { "aria-hidden": "true" } });
@@ -25356,37 +25237,48 @@ module.exports = class FlightClubMarkdown extends Plugin {
             ? "Опублікований вольт (FlightClub Shared) синхронізується автоматично кожні 15 секунд."
             : liveMode.hint;
           const liveGuideEl = liveHero.createEl("p", { cls: "fc-live-guide", text: guideText });
-          if (liveHeroCollapsed) liveGuideEl.hidden = true;
-          const liveOn = Boolean(this.vaultConfig.liveEnabled);
-          const toggleLiveBtn = fcAppendButton(liveHero, {
-            text: liveOn ? "Призупинити Live Edit" : "Увімкнути Live Edit",
-            icon: "edit",
-            cls: (!liveOn ? "mod-cta " : "") + "fc-deck-btn fc-live-hero-btn",
-            attr: { "aria-pressed": String(liveOn) },
-            onClick: () => void this.toggleLiveMode({ fromSyncPanel: true }),
-          });
-          toggleLiveBtn.disabled = this.liveModeChanging;
-          if (liveHeroCollapsed) toggleLiveBtn.hidden = true;
-          const liveCollapseBtn = fcAppendChevronCollapseBtn(liveHead, {
-            key: "live-hero",
-            collapsed: liveHeroCollapsed,
-            title: liveHeroCollapsed ? "Розгорнути Live Edit" : "Згорнути Live Edit",
-            onClick: (e) => {
-              e.stopPropagation();
-              const nextCollapsed = !this.vaultConfig.liveHeroCollapsed;
-              this.vaultConfig.liveHeroCollapsed = nextCollapsed;
-              liveHero.classList?.toggle?.("is-collapsed", nextCollapsed);
-              liveHero.setAttribute?.("data-collapsed", String(nextCollapsed));
-              liveGuideEl.hidden = nextCollapsed;
-              toggleLiveBtn.hidden = nextCollapsed;
-              const nextLiveLbl = nextCollapsed ? "Розгорнути Live Edit" : "Згорнути Live Edit";
-              liveCollapseBtn.setAttribute?.("aria-expanded", String(!nextCollapsed));
-              liveCollapseBtn.setAttribute?.("aria-label", nextLiveLbl);
-              liveCollapseBtn.setAttribute?.("title", nextLiveLbl);
-              void this.persist().catch(() => {});
-              this.refreshDockViews();
-            },
-          });
+          if (effectiveCollapsed) liveGuideEl.hidden = true;
+          if (isOutsideCard) {
+            const targetRoot = String(this.vaultConfig?.localVaultRoot || "").trim().replace(/^\/+|\/+$/g, "") || "FlightClub";
+            fcAppendButton(liveHero, {
+              text: `Перенести у «${targetRoot}» і синхронізувати`,
+              icon: "push",
+              cls: "mod-cta fc-deck-btn fc-live-hero-btn",
+              attr: { "data-fc-move-into-drive-root": "true" },
+              onClick: () => void this.moveActiveFileIntoDriveRoot(file),
+            });
+          } else {
+            const liveOn = Boolean(this.vaultConfig.liveEnabled);
+            const toggleLiveBtn = fcAppendButton(liveHero, {
+              text: liveOn ? "Призупинити Live Edit" : "Увімкнути Live Edit",
+              icon: "edit",
+              cls: (!liveOn ? "mod-cta " : "") + "fc-deck-btn fc-live-hero-btn",
+              attr: { "aria-pressed": String(liveOn) },
+              onClick: () => void this.toggleLiveMode({ fromSyncPanel: true }),
+            });
+            toggleLiveBtn.disabled = this.liveModeChanging;
+            if (effectiveCollapsed) toggleLiveBtn.hidden = true;
+            const liveCollapseBtn = fcAppendChevronCollapseBtn(liveHead, {
+              key: "live-hero",
+              collapsed: effectiveCollapsed,
+              title: effectiveCollapsed ? "Розгорнути Live Edit" : "Згорнути Live Edit",
+              onClick: (e) => {
+                e.stopPropagation();
+                const nextCollapsed = !this.vaultConfig.liveHeroCollapsed;
+                this.vaultConfig.liveHeroCollapsed = nextCollapsed;
+                liveHero.classList?.toggle?.("is-collapsed", nextCollapsed);
+                liveHero.setAttribute?.("data-collapsed", String(nextCollapsed));
+                liveGuideEl.hidden = nextCollapsed;
+                toggleLiveBtn.hidden = nextCollapsed;
+                const nextLiveLbl = nextCollapsed ? "Розгорнути Live Edit" : "Згорнути Live Edit";
+                liveCollapseBtn.setAttribute?.("aria-expanded", String(!nextCollapsed));
+                liveCollapseBtn.setAttribute?.("aria-label", nextLiveLbl);
+                liveCollapseBtn.setAttribute?.("title", nextLiveLbl);
+                void this.persist().catch(() => {});
+                this.refreshDockViews();
+              },
+            });
+          }
         }
 
         // 3) Quick @ Mentions Search Card (preserved across live presence ticks to keep input focus & scroll)
