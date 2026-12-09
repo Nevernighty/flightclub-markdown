@@ -9174,3 +9174,418 @@ body .fc-daily-cal-day.fc-daily-cal-day:focus-visible {
   .fc-relink-stat { padding: 8px; }
   .fc-relink-actions button { min-height: 44px; flex: 1; }
 }
+
+/* v1.18.1 · Sync Toast + Structure Log + Canvas Archive + Gantt Colors/Legend/Periods + Explorer Letter Grouping + Team Env Sync */
+.fc-structure-toast {
+  position: fixed;
+  left: 16px;
+  bottom: 16px;
+  z-index: 95;
+  width: min(360px, calc(100vw - 32px));
+  background: #0b0d12;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 8px;
+  padding: 12px 14px;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
+  color: #f4f6f9;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  pointer-events: auto;
+}
+.fc-structure-toast-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.fc-structure-toast-title {
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+.fc-structure-toast-countdown {
+  font-family: var(--font-monospace, "JetBrains Mono", monospace);
+  font-size: 11px;
+  color: #94a3b8;
+  padding: 2px 0;
+  white-space: nowrap;
+}
+.fc-structure-toast-bar {
+  height: 2px;
+  width: 100%;
+  background: rgba(255, 255, 255, 0.08);
+  border-radius: 2px;
+  overflow: hidden;
+}
+.fc-structure-toast-bar-fill {
+  height: 100%;
+  background: #ed2939;
+  transform-origin: left center;
+  transition: transform 140ms linear, width 220ms linear;
+}
+.fc-structure-toast-close {
+  border: 0;
+  background: transparent;
+  color: #94a3b8;
+  font-size: 16px;
+  line-height: 1;
+  padding: 2px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.fc-structure-toast-close:hover {
+  color: #f4f6f9;
+  background: rgba(255, 255, 255, 0.08);
+}
+.fc-structure-toast-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 12px;
+  color: #cbd5e1;
+  max-height: 108px;
+  overflow-y: auto;
+}
+.fc-structure-toast-item {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fc-structure-toast-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 4px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+.fc-structure-toast-actions .fc-deck-btn,
+.fc-structure-toast-btn {
+  min-height: 30px;
+  padding: 0 10px;
+  font-size: 12px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.04);
+  color: #f4f6f9;
+  cursor: pointer;
+}
+.fc-structure-toast-btn.mod-cta {
+  background: #ed2939;
+  border-color: #ed2939;
+  color: #ffffff;
+}
+
+.fc-structure-log-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+}
+.fc-structure-log-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  font-size: 12px;
+}
+.fc-structure-log-row:last-child {
+  border-bottom: 0;
+}
+.fc-structure-log-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.fc-structure-log-time {
+  font-family: var(--font-monospace, "JetBrains Mono", monospace);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.fc-structure-log-summary {
+  color: var(--text-normal);
+  overflow-wrap: anywhere;
+}
+.fc-structure-log-badge {
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.fc-canvas-archive-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.fc-canvas-archive-btn:hover {
+  color: var(--text-normal);
+  border-color: rgba(255, 255, 255, 0.24);
+  background: rgba(255, 255, 255, 0.05);
+}
+
+/* Gantt period vertical guides (#35) */
+.fc-zgraph-gantt-year-line {
+  width: 2px;
+  background: rgba(255, 255, 255, 0.16);
+  z-index: 2;
+}
+.fc-zgraph-gantt-year-line.is-current {
+  width: 2px;
+  background: rgba(237, 41, 57, 0.34);
+}
+.fc-zgraph-gantt-month-line {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: rgba(255, 255, 255, 0.08);
+  pointer-events: none;
+  z-index: 1;
+}
+.fc-zgraph-gantt-week-line {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 0;
+  border-left: 1px dashed rgba(255, 255, 255, 0.05);
+  pointer-events: none;
+  z-index: 1;
+}
+
+/* Gantt status color-coding (#31), contrast on 00 white bar, middle drag (#30) */
+body .fc-zgraph-gantt-row .fc-zgraph-gantt-bar.fc-zgraph-gantt-bar {
+  border-color: color-mix(in srgb, var(--fc-gantt-bar-color, var(--fc-z-color, #94a3b8)) 78%, #ffffff);
+  background: color-mix(in srgb, var(--fc-gantt-bar-color, var(--fc-z-color, #64748b)) 76%, #0b0d12);
+  cursor: grab;
+}
+body .fc-zgraph-gantt-row .fc-zgraph-gantt-bar.fc-zgraph-gantt-bar.is-dragging {
+  cursor: grabbing;
+}
+body .fc-zgraph-gantt-row .fc-zgraph-gantt-bar.fc-zgraph-gantt-bar.is-light-bar {
+  background: color-mix(in srgb, var(--fc-gantt-bar-color, #f4f6f9) 92%, #ffffff);
+  border-color: rgba(11, 13, 18, 0.28);
+  color: #0b0d12;
+}
+body .fc-zgraph-gantt-row .fc-zgraph-gantt-bar.fc-zgraph-gantt-bar.is-light-bar .fc-zgraph-gantt-bar-lbl {
+  color: #0b0d12;
+}
+body .fc-zgraph-gantt-row .fc-zgraph-gantt-bar.fc-zgraph-gantt-bar.is-light-bar .fc-gantt-handle:hover {
+  background: rgba(11, 13, 18, 0.16);
+}
+
+/* Properties popover show-all footer (#32) */
+.fc-props-foot {
+  padding-top: 8px;
+  margin-top: 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+.fc-props-all-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+/* Gantt bottom-left color legend & editable popover (#36) */
+.fc-zgraph-gantt {
+  position: relative;
+}
+.fc-gantt-legend-wrap {
+  position: sticky;
+  left: 10px;
+  bottom: 8px;
+  z-index: 18;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  margin-top: 8px;
+}
+.fc-gantt-color-legend {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(11, 13, 18, 0.92);
+  color: #e2e8f0;
+  font-size: 11px;
+  cursor: pointer;
+}
+.fc-gantt-color-legend:hover,
+.fc-gantt-color-legend.is-open {
+  border-color: rgba(237, 41, 57, 0.55);
+}
+.fc-gantt-legend-prop-tag {
+  font-family: var(--font-monospace, "JetBrains Mono", monospace);
+  color: #94a3b8;
+  border-right: 1px solid rgba(255, 255, 255, 0.1);
+  padding-right: 8px;
+}
+.fc-gantt-legend-mini-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.fc-gantt-legend-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  display: inline-block;
+}
+.fc-gantt-legend-code {
+  font-family: var(--font-monospace, "JetBrains Mono", monospace);
+  font-size: 11px;
+  color: #cbd5e1;
+}
+.fc-gantt-legend-popover {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 6px);
+  width: min(300px, calc(100vw - 32px));
+  background: #0b0d12;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 8px;
+  padding: 10px 12px;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.6);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  z-index: 25;
+}
+.fc-gantt-legend-pop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.fc-gantt-legend-pop-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: #f4f6f9;
+}
+.fc-gantt-legend-prop-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.fc-gantt-legend-field-lbl {
+  font-size: 12px;
+  color: #94a3b8;
+}
+.fc-gantt-legend-select {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  background: #12151c;
+  color: #f4f6f9;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 6px;
+  font-size: 12px;
+  padding: 0 6px;
+}
+.fc-gantt-legend-items {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 200px;
+  overflow-y: auto;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  padding-top: 6px;
+}
+.fc-gantt-legend-item-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: #e2e8f0;
+  cursor: pointer;
+}
+.fc-gantt-legend-color-input {
+  width: 22px;
+  height: 18px;
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 4px;
+  background: transparent;
+  cursor: pointer;
+}
+.fc-gantt-legend-item-lbl {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* File Explorer A-T letter sorting & collapsible Инше separator (#34) */
+.fc-fe-sorted-root {
+  display: flex;
+  flex-direction: column;
+}
+.fc-fe-other-sep {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  margin: 4px 0 2px;
+  padding: 4px 8px;
+  border: 0;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  text-align: left;
+  cursor: pointer;
+}
+.fc-fe-other-sep:hover {
+  color: var(--text-normal);
+  background: rgba(255, 255, 255, 0.04);
+}
+.fc-fe-other-hidden {
+  display: none;
+}
+
+/* Team workspace environment sync box (#37) */
+.fc-team-env-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 0;
+  margin-bottom: 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+.fc-team-env-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-normal);
+}
+.fc-team-env-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+

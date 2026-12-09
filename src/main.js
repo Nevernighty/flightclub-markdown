@@ -9,7 +9,7 @@ const { MarkdownView, Menu, Modal, Notice, Platform, Plugin, TFile, TFolder, req
 /*__FC_PLUGIN_UPDATE__*/
 /*__FC_MARKDOWN_MEDIA__*/
 /*__FC_MARKDOWN_DIFF__*/
-const PLUGIN_VERSION = "1.18.0";
+const PLUGIN_VERSION = "1.18.1";
 const FC_PRESENCE_BUCKET_LABEL = {
   online: "онлайн",
   day: "на днях",
@@ -876,6 +876,7 @@ function parseFlexibleFcDate(raw) {
 const FC_DATE_FM_PRIORITY = [
   ["project-start", "Старт"],
   ["project-deadline", "Дедлайн"],
+  ["project-end", "Кінець"],
   ["project-redline", "Redline"],
   ["05 знайшов роботу", "Робота"],
   ["07 знайшов альту", "Альта"],
@@ -919,6 +920,94 @@ function extractObsidianNoteDate(file, fm = null) {
     if (parsed) return { ...parsed, source: "Файл", field: "mtime" };
   }
   return null;
+}
+
+const FC_GANTT_DEFAULT_STATUS_COLORS = [
+  { code: "00", label: "00 Ідея", aliases: ["00", "ідея", "idea"], color: "#F4F6F9" },
+  { code: "01", label: "01 Підготовка", aliases: ["01", "підготовка", "discovery", "draft"], color: "#7C93A8" },
+  { code: "02", label: "02 Планування", aliases: ["02", "планування", "plan", "planning", "todo"], color: "#3B82F6" },
+  { code: "03", label: "03 В роботі", aliases: ["03", "в роботі", "робот", "active", "in progress", "progress"], color: "#22C55E" },
+  { code: "04", label: "04 Заблоковано", aliases: ["04", "blocked", "block", "блок"], color: "#ED2939" },
+  { code: "05", label: "05 Пауза", aliases: ["05", "pause", "on hold", "пауза", "wait"], color: "#F87171" },
+];
+
+const FC_GANTT_FALLBACK_PROP_PALETTE = [
+  "#3B82F6",
+  "#22C55E",
+  "#F59E0B",
+  "#A855F7",
+  "#06B6D4",
+  "#F43F5E",
+  "#84CC16",
+  "#EC4899",
+];
+
+function fcIsLightHexColor(hex) {
+  const m = /^#([0-9a-fA-F]{6})$/.exec(String(hex || "").trim());
+  if (!m) return false;
+  const n = parseInt(m[1], 16);
+  const r = (n >> 16) & 255;
+  const g = (n >> 8) & 255;
+  const b = n & 255;
+  return (0.299 * r + 0.587 * g + 0.114 * b) / 255 >= 0.62;
+}
+
+function fcFormatGanttColorValue(rawVal) {
+  if (rawVal == null) return "";
+  const val = Array.isArray(rawVal) ? rawVal[0] : rawVal;
+  if (val == null || typeof val === "object") return "";
+  return String(val)
+    .replace(/\[\[([^|\]]+)\|([^\]]+)\]\]/g, "$2")
+    .replace(/\[\[([^\]]+)\]\]/g, "$1")
+    .trim();
+}
+
+function fcResolveGanttBarColor(note, fallbackZoneColor, colorConfig, propColorMap = null) {
+  const propName = String(colorConfig?.property || "status-project").trim() || "status-project";
+  const fm = note?.frontmatter;
+  const rawVal = propName === "tags"
+    ? (Array.isArray(note?.tags) && note.tags.length ? note.tags[0] : fm?.tags)
+    : fm?.[propName];
+  const valStr = fcFormatGanttColorValue(rawVal);
+  if (!valStr) {
+    return { color: fallbackZoneColor || "#7C93A8", key: "", matched: false, isLight: fcIsLightHexColor(fallbackZoneColor) };
+  }
+  const lower = valStr.toLowerCase();
+  const codePrefix = /^(\d{2})(?:\b|[\s\-–—._:])/.exec(lower)?.[1] || "";
+  const customColors = colorConfig?.colors && typeof colorConfig.colors === "object" ? colorConfig.colors : {};
+
+  for (const [k, hex] of Object.entries(customColors)) {
+    if (!/^#[0-9a-fA-F]{6}$/.test(String(hex || ""))) continue;
+    const kl = String(k).trim().toLowerCase();
+    if (kl === lower || (codePrefix && kl === codePrefix)) {
+      return { color: hex, key: k, matched: true, code: codePrefix || k, isLight: fcIsLightHexColor(hex) };
+    }
+  }
+
+  if (propName === "status-project" || codePrefix) {
+    for (const def of FC_GANTT_DEFAULT_STATUS_COLORS) {
+      if (codePrefix && def.code === codePrefix) {
+        const overrideHex = customColors[def.code];
+        const finalHex = /^#[0-9a-fA-F]{6}$/.test(String(overrideHex || "")) ? overrideHex : def.color;
+        return { color: finalHex, key: def.code, matched: true, code: def.code, isLight: fcIsLightHexColor(finalHex) };
+      }
+    }
+    if (propName === "status-project") {
+      for (const def of FC_GANTT_DEFAULT_STATUS_COLORS) {
+        if (def.aliases.some((a) => lower === a || lower.includes(a))) {
+          const overrideHex = customColors[def.code];
+          const finalHex = /^#[0-9a-fA-F]{6}$/.test(String(overrideHex || "")) ? overrideHex : def.color;
+          return { color: finalHex, key: def.code, matched: true, code: def.code, isLight: fcIsLightHexColor(finalHex) };
+        }
+      }
+    }
+  }
+
+  if (propColorMap && propColorMap.has(lower)) {
+    const mapped = propColorMap.get(lower);
+    return { color: mapped, key: valStr, matched: true, isLight: fcIsLightHexColor(mapped) };
+  }
+  return { color: fallbackZoneColor || "#7C93A8", key: valStr, matched: false, isLight: fcIsLightHexColor(fallbackZoneColor) };
 }
 
 const GRAPH_LAYOUT_ORDER = ["gantt", "calendar", "tasks", "assignees", "zones", "obsidian", "roadmap"];
@@ -1065,7 +1154,7 @@ function extractObsidianDateTimeline(file, fm = null, primaryDate = null) {
   };
   const pStart = fm ? parseFlexibleFcDate(fm["project-start"]) : null;
   const pRedline = fm ? parseFlexibleFcDate(fm["project-redline"]) : null;
-  const pDeadline = fm ? parseFlexibleFcDate(fm["project-deadline"]) : null;
+  const pDeadline = fm ? (parseFlexibleFcDate(fm["project-deadline"]) || parseFlexibleFcDate(fm["project-end"])) : null;
   if (pStart) pushDate(pStart, "Старт");
   if (pRedline) pushDate(pRedline, "Redline");
   if (pDeadline) pushDate(pDeadline, "Дедлайн");
@@ -3379,6 +3468,37 @@ function readVaultConfig(raw) {
     ganttLeftWidth: Number.isFinite(Number(v.ganttLeftWidth))
       ? Math.max(120, Math.min(420, Math.round(Number(v.ganttLeftWidth))))
       : null,
+    ganttColorCode: (() => {
+      const rawCc = v.ganttColorCode && typeof v.ganttColorCode === "object" && !Array.isArray(v.ganttColorCode)
+        ? v.ganttColorCode : {};
+      const prop = typeof rawCc.property === "string" && rawCc.property.trim()
+        ? rawCc.property.trim().slice(0, 80) : "status-project";
+      const colors = rawCc.colors && typeof rawCc.colors === "object" && !Array.isArray(rawCc.colors)
+        ? Object.fromEntries(
+            Object.entries(rawCc.colors)
+              .filter(([k, val]) => typeof k === "string" && k.trim() && typeof val === "string" && /^#[0-9a-fA-F]{6}$/.test(val.trim()))
+              .slice(0, 40)
+              .map(([k, val]) => [k.trim().slice(0, 40), val.trim()]),
+          )
+        : null;
+      return { property: prop, ...(colors ? { colors } : {}) };
+    })(),
+    explorerLetterSort: v.explorerLetterSort !== false,
+    explorerOtherCollapsed: v.explorerOtherCollapsed === true,
+    structureAutoLog: Array.isArray(v.structureAutoLog)
+      ? v.structureAutoLog
+          .filter(e => e && typeof e === "object" && typeof e.at === "string")
+          .slice(0, 30)
+          .map(e => ({
+            id: typeof e.id === "string" ? e.id.slice(0, 64) : fcRandomUuid(),
+            at: e.at.slice(0, 40),
+            auto: Boolean(e.auto),
+            total: Math.max(0, Number(e.total) || 0),
+            summary: Array.isArray(e.summary) ? e.summary.filter(s => typeof s === "string").slice(0, 12).map(s => s.slice(0, 200)) : [],
+            ops: e.ops && typeof e.ops === "object" ? e.ops : {},
+            reverted: Boolean(e.reverted),
+          }))
+      : [],
     liveBannerPos: v.liveBannerPos && typeof v.liveBannerPos === "object" && !Array.isArray(v.liveBannerPos)
       && Number.isFinite(Number(v.liveBannerPos.right)) && Number.isFinite(Number(v.liveBannerPos.top))
       ? {
@@ -4442,6 +4562,12 @@ module.exports = class FlightClubMarkdown extends Plugin {
               .setIcon("link")
               .onClick(() => void this.openCanvasRelink(file)),
           );
+          menu.addItem((item) =>
+            item
+              .setTitle("Зібрати архів Canvas (папка + файли)")
+              .setIcon("archive")
+              .onClick(() => void this.collectCanvasArchive(file)),
+          );
         }
         if (file instanceof TFolder) {
           menu.addSeparator();
@@ -4584,6 +4710,16 @@ module.exports = class FlightClubMarkdown extends Plugin {
         const file = this.app.workspace.getActiveFile?.();
         if (!(file instanceof TFile) || file.extension !== "canvas") return false;
         if (!checking) void this.openCanvasRelink(file);
+        return true;
+      },
+    });
+    this.addCommand({
+      id: "collect-canvas-archive",
+      name: "Зібрати архів Canvas (папка + файли)",
+      checkCallback: (checking) => {
+        const file = this.app.workspace.getActiveFile?.();
+        if (!(file instanceof TFile) || file.extension !== "canvas") return false;
+        if (!checking) void this.collectCanvasArchive(file);
         return true;
       },
     });
@@ -4861,26 +4997,30 @@ module.exports = class FlightClubMarkdown extends Plugin {
       this.renderYouTubeBlock(source, element, context);
     });
     this.registerMentionEditor();
-    this.registerEvent(this.app.vault.on("rename", (file, oldPath) => {
-      this.onVaultFileChanged("rename", file, oldPath);
-      this.rekey(oldPath, file.path);
-      this.queueFolderSync(file.path, oldPath);
-    }));
-    this.registerEvent(this.app.vault.on("delete", (file) => {
-      this.onVaultFileChanged("delete", file);
-      this.rekey(file.path);
-      this.queueFolderSync(file.path);
-    }));
-    this.registerEvent(this.app.vault.on("create", (file) => {
-      this.onVaultFileChanged("create", file);
-      this.queueFolderSync(file.path);
-    }));
-    this.registerEvent(this.app.vault.on("modify", (file) => {
-      this.onVaultFileChanged("modify", file);
-      if (this.driveFiles.get(file.path)?.entity === "item") this.lastPlatformAutoSyncAt = 0;
-      this.queueFolderSync(file.path);
-      if (this.app.workspace.getActiveFile() === file) this.queuePublishCheck();
-    }));
+    const registerVaultWatchers = () => {
+      if (!this.alive || this._vaultWatchersRegistered) return;
+      this._vaultWatchersRegistered = true;
+      this.registerEvent(this.app.vault.on("rename", (file, oldPath) => {
+        this.onVaultFileChanged("rename", file, oldPath);
+        this.rekey(oldPath, file.path);
+        this.queueFolderSync(file.path, oldPath);
+      }));
+      this.registerEvent(this.app.vault.on("delete", (file) => {
+        this.onVaultFileChanged("delete", file);
+        this.rekey(file.path);
+        this.queueFolderSync(file.path);
+      }));
+      this.registerEvent(this.app.vault.on("create", (file) => {
+        this.onVaultFileChanged("create", file);
+        this.queueFolderSync(file.path);
+      }));
+      this.registerEvent(this.app.vault.on("modify", (file) => {
+        this.onVaultFileChanged("modify", file);
+        if (this.driveFilesLookup(file.path)?.entity === "item") this.lastPlatformAutoSyncAt = 0;
+        this.queueFolderSync(file.path);
+        if (this.app.workspace.getActiveFile() === file) this.queuePublishCheck();
+      }));
+    };
     this.registerEvent(this.app.workspace.on("file-open", () => {
       this.enhanceGeneratedCanvasLeaves();
       this.queuePublishCheck();
@@ -4919,6 +5059,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
     if (this.app.workspace?.onLayoutReady) {
       this.app.workspace.onLayoutReady(() => {
         if (!this.alive) return;
+        registerVaultWatchers();
+        this.pruneStaleDriveTrackers?.();
         this.versionPromptReady=true;void this.checkPluginVersion(false,true);
         void this.activateDockView(false);
         void this.syncIndexFromSite(false);
@@ -4931,6 +5073,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
         this.attachLiveSessionToActiveNote(active);
       });
     } else {
+      registerVaultWatchers();
       this.setupFileExplorerObserver();
       this.renderFileExplorerBadges();
       this.enhanceNativeObsidianGraphLeaves();
@@ -4997,6 +5140,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
     }
     this.teardownFileExplorerObserver();
     this.teardownNativeGraphOverlays();
+    this.dismissStructureToastBanner?.();
     this.updateDialog?.close();
     for(const done of this.requestWaiters||[])done();this.requestWaiters?.clear();
     this.pending = null;
@@ -5605,6 +5749,129 @@ module.exports = class FlightClubMarkdown extends Plugin {
         el.classList?.remove?.("fc-has-unreviewed-update");
       }
     }
+
+    this.applyExplorerLetterGrouping(rootDoc);
+  }
+
+  applyExplorerLetterGrouping(rootDoc = typeof document !== "undefined" ? document : null) {
+    if (!rootDoc || typeof rootDoc.querySelectorAll !== "function") return;
+    const enabled = this.vaultConfig?.explorerLetterSort !== false;
+    const collapsed = this.vaultConfig?.explorerOtherCollapsed === true;
+
+    const cleanupContainer = (container) => {
+      if (!container) return;
+      container.classList?.remove?.("fc-fe-sorted-root");
+      for (const sep of container.querySelectorAll?.("[data-fc-fe-separator]") || []) {
+        if (sep.parentElement === container) sep.remove();
+      }
+      for (const ch of container.children || []) {
+        ch.classList?.remove?.("fc-fe-letter-item", "fc-fe-other-item", "fc-fe-other-hidden");
+        if (ch.style && ch.style.order) ch.style.order = "";
+      }
+    };
+
+    if (!enabled) {
+      for (const container of rootDoc.querySelectorAll(".fc-fe-sorted-root")) cleanupContainer(container);
+      for (const sep of rootDoc.querySelectorAll("[data-fc-fe-separator]")) sep.remove();
+      return;
+    }
+
+    const customDomainFolders = new Set(
+      (this.getEffectiveGraphConfig?.().categories || FC_DEFAULT_LETTER_DOMAINS)
+        .filter((c) => c && c.id !== "dir_other" && typeof c.folder === "string" && c.folder.trim())
+        .map((c) => c.folder.trim().toLowerCase()),
+    );
+    const isLetterFolderName = (name) => {
+      const clean = String(name || "").trim();
+      if (!clean) return false;
+      if (customDomainFolders.has(clean.toLowerCase())) return true;
+      return /^[A-Z]\s*[-–—]\s*\S/u.test(clean);
+    };
+
+    const titles = rootDoc.querySelectorAll(".nav-folder-title[data-path], .nav-file-title[data-path]");
+    const rootsMap = new Map();
+    for (const titleEl of titles) {
+      const p = String(titleEl.getAttribute("data-path") || "").trim();
+      if (!p || p === "/" || p.includes("/")) continue;
+      const isFolder = Boolean(titleEl.classList?.contains?.("nav-folder-title"));
+      if (isFolder && titleEl.closest?.(".mod-root") === titleEl.parentElement) continue;
+      const itemEl = titleEl.closest?.(".tree-item, .nav-folder, .nav-file") || titleEl.parentElement;
+      const parentEl = itemEl?.parentElement;
+      if (!itemEl || !parentEl) continue;
+      if (!rootsMap.has(parentEl)) rootsMap.set(parentEl, []);
+      rootsMap.get(parentEl).push({ el: itemEl, path: p, isFolder });
+    }
+
+    for (const [container, entries] of rootsMap.entries()) {
+      const seenEls = new Set();
+      const uniqueEntries = [];
+      for (const e of entries) {
+        if (seenEls.has(e.el)) continue;
+        seenEls.add(e.el);
+        uniqueEntries.push(e);
+      }
+      const letterItems = [];
+      const otherItems = [];
+      for (const e of uniqueEntries) {
+        if (e.isFolder && isLetterFolderName(e.path)) letterItems.push(e);
+        else otherItems.push(e);
+      }
+
+      if (!letterItems.length || !otherItems.length) {
+        cleanupContainer(container);
+        continue;
+      }
+
+      container.classList?.add?.("fc-fe-sorted-root");
+      letterItems.sort((a, b) => a.path.localeCompare(b.path, "uk", { sensitivity: "base" }));
+      otherItems.sort((a, b) => {
+        if (a.isFolder !== b.isFolder) return a.isFolder ? -1 : 1;
+        return a.path.localeCompare(b.path, "uk", { sensitivity: "base" });
+      });
+
+      let orderIdx = 1;
+      for (const item of letterItems) {
+        item.el.classList?.add?.("fc-fe-letter-item");
+        item.el.classList?.remove?.("fc-fe-other-item", "fc-fe-other-hidden");
+        if (item.el.style) item.el.style.order = String(orderIdx++);
+      }
+
+      let sep = null;
+      for (const child of container.children || []) {
+        if (child.hasAttribute?.("data-fc-fe-separator")) {
+          sep = child;
+          break;
+        }
+      }
+      if (!sep) {
+        sep = rootDoc.createElement("button");
+        sep.type = "button";
+        sep.className = "fc-fe-other-sep";
+        sep.setAttribute("data-fc-fe-separator", "true");
+        sep.addEventListener("click", (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          this.vaultConfig.explorerOtherCollapsed = !this.vaultConfig.explorerOtherCollapsed;
+          void this.persist?.().catch?.(() => {});
+          this.renderFileExplorerBadges(rootDoc);
+        });
+        container.append(sep);
+      }
+      if (sep.style) sep.style.order = "5000";
+      sep.setAttribute("aria-expanded", String(!collapsed));
+      sep.classList?.toggle?.("is-collapsed", collapsed);
+      const nextSepLabel = `——— Інше (${otherItems.length}) ${collapsed ? "▸" : "▾"}`;
+      if (sep.textContent !== nextSepLabel) sep.textContent = nextSepLabel;
+      sep.setAttribute("title", collapsed ? "Розгорнути решту папок і файлів" : "Згорнути решту папок і файлів");
+
+      let otherIdx = 6000;
+      for (const item of otherItems) {
+        item.el.classList?.add?.("fc-fe-other-item");
+        item.el.classList?.remove?.("fc-fe-letter-item");
+        item.el.classList?.toggle?.("fc-fe-other-hidden", collapsed);
+        if (item.el.style) item.el.style.order = String(otherIdx++);
+      }
+    }
   }
 
   setupFileExplorerObserver() {
@@ -5612,11 +5879,19 @@ module.exports = class FlightClubMarkdown extends Plugin {
     if (typeof MutationObserver !== "function" || typeof document === "undefined" || !document.body) return;
     let scheduled = false;
     const isOwnBadgeNode = (node) =>
-      Boolean(node?.hasAttribute && (node.hasAttribute("data-fc-tree-badge") || node.hasAttribute("data-fc-tree-status") || node.hasAttribute("data-fc-tree-sync")));
+      Boolean(
+        node?.hasAttribute
+        && (
+          node.hasAttribute("data-fc-tree-badge")
+          || node.hasAttribute("data-fc-tree-status")
+          || node.hasAttribute("data-fc-tree-sync")
+          || node.hasAttribute("data-fc-fe-separator")
+        ),
+      );
     this.fileExplorerObserver = new MutationObserver((mutations) => {
       if (!this.alive || scheduled || this.driveDownloading) return;
-      const hasAnyBadges = Boolean(this.unreviewedUpdates?.size || this.driveFiles?.size);
-      if (!hasAnyBadges) return;
+      const hasWork = Boolean(this.unreviewedUpdates?.size || this.driveFiles?.size || this.vaultConfig?.explorerLetterSort !== false);
+      if (!hasWork) return;
       const relevant = mutations.some((m) => {
         if (isOwnBadgeNode(m.target)) return false;
         for (const n of m.addedNodes || []) {
@@ -5649,7 +5924,14 @@ module.exports = class FlightClubMarkdown extends Plugin {
       this.fileExplorerRaf = null;
     }
     if (typeof document !== "undefined" && typeof document.querySelectorAll === "function") {
-      for (const b of document.querySelectorAll("[data-fc-tree-badge], [data-fc-tree-status]")) b.remove();
+      for (const b of document.querySelectorAll("[data-fc-tree-badge], [data-fc-tree-status], [data-fc-fe-separator]")) b.remove();
+      for (const root of document.querySelectorAll(".fc-fe-sorted-root")) {
+        root.classList?.remove?.("fc-fe-sorted-root");
+        for (const ch of root.children || []) {
+          ch.classList?.remove?.("fc-fe-letter-item", "fc-fe-other-item", "fc-fe-other-hidden");
+          if (ch.style && ch.style.order) ch.style.order = "";
+        }
+      }
     }
   }
 
@@ -6614,7 +6896,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
     }
     const root = String(this.vaultConfig?.localVaultRoot || "").replace(/^\/+|\/+$/g, "");
     if (remotePath && typeof remotePath === "string") {
-      const clean = remotePath.trim().replace(/^\/+/, "");
+      const clean = remotePath.trim().normalize("NFC").replace(/^\/+/, "");
       const stripped = clean.includes("/") ? clean.split("/").slice(1).join("/") : clean;
       const candidates = [root ? `${root}/${clean}` : clean, clean, root ? `${root}/${stripped}` : stripped, stripped]
         .filter((c, idx, arr) => c && !isSyncArchivePath(c) && arr.indexOf(c) === idx);
@@ -6623,16 +6905,22 @@ module.exports = class FlightClubMarkdown extends Plugin {
         if (found instanceof TFile) return found;
       }
       if (typeof this.app?.vault?.getFiles === "function") {
+        const stripExt = s => String(s || "").replace(/\.(?:md|markdown|canvas|base)$/i, "");
         const normTarget = clean.replace(/^FlightClub(?:_Vault[^/]*)?\//i, "").normalize("NFKC").toLocaleLowerCase("uk");
         const targetBase = normTarget.split("/").pop() || "";
+        const targetStem = stripExt(targetBase);
         let baseMatch = null;
+        const stemMatches = [];
         for (const f of this.app.vault.getFiles()) {
           if (isSyncArchivePath(f.path)) continue;
-          const np = f.path.replace(/^FlightClub(?:_Vault[^/]*)?\//i, "").normalize("NFKC").toLocaleLowerCase("uk");
+          const np = f.path.normalize("NFC").replace(/^FlightClub(?:_Vault[^/]*)?\//i, "").normalize("NFKC").toLocaleLowerCase("uk");
           if (np === normTarget || np.endsWith("/" + normTarget)) return f;
-          if (!baseMatch && targetBase && (np.split("/").pop() === targetBase)) baseMatch = f;
+          const fBase = np.split("/").pop() || "";
+          if (!baseMatch && targetBase && fBase === targetBase) baseMatch = f;
+          if (targetStem && stripExt(fBase) === targetStem) stemMatches.push(f);
         }
         if (baseMatch) return baseMatch;
+        if (stemMatches.length === 1) return stemMatches[0];
       }
     }
     if (fileId && typeof this.app?.vault?.getMarkdownFiles === "function") {
@@ -6730,7 +7018,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
 
   async openDriveFileInObsidian(fileId, remotePath, opts = {}) {
     this._lastOpenDriveFileStatus = null;
-    const target = this.findLiveDriveFile(fileId, remotePath);
+    this._lastOpenDriveFileError = null;
+    const target = this.findLiveDriveFile(fileId, remotePath || opts?.remoteTitle || null);
     if (target) {
       let syncedLatest = false;
       if (opts?.forceSync && !opts?.skipRemotePull && this.accountVerified && this.vaultConfig?.deviceToken && !this.isActivelyTyping?.(target)) {
@@ -6770,11 +7059,12 @@ module.exports = class FlightClubMarkdown extends Plugin {
               await this.persist?.().catch(() => {});
             }
           } catch { /* Non-fatal: still open local copy and let live room refresh */ }
-        } else if ((fileId || remotePath) && typeof this.driveClient?.pullRemoteFileById === "function") {
+        } else if ((fileId || remotePath || opts?.remoteTitle) && typeof this.driveClient?.pullRemoteFileById === "function") {
           try {
             const pulled = await this.driveClient.pullRemoteFileById({
               fileId: fileId || null,
               remotePath: remotePath || null,
+              remoteTitle: opts?.remoteTitle || null,
               bindingRevision: this.vaultConfig?.revision || null,
               getShareMeta: (lp, fid) => this.shareMetaForSync(lp, fid),
               markInternalPath: (p) => this.markInternalSyncWrite(p),
@@ -6796,12 +7086,13 @@ module.exports = class FlightClubMarkdown extends Plugin {
       this._lastOpenDriveFileStatus = syncedLatest ? "synced" : "local";
       return target;
     }
-    if (!opts?.skipRemotePull && (fileId || remotePath) && this.accountVerified && this.vaultConfig?.deviceToken &&
+    if (!opts?.skipRemotePull && (fileId || remotePath || opts?.remoteTitle) && this.accountVerified && this.vaultConfig?.deviceToken &&
         typeof this.driveClient?.pullRemoteFileById === "function") {
       try {
         const pulled = await this.driveClient.pullRemoteFileById({
           fileId: fileId || null,
           remotePath: remotePath || null,
+          remoteTitle: opts?.remoteTitle || null,
           bindingRevision: this.vaultConfig?.revision || null,
           getShareMeta: (lp, fid) => this.shareMetaForSync(lp, fid),
           markInternalPath: (p) => this.markInternalSyncWrite(p),
@@ -6823,8 +7114,9 @@ module.exports = class FlightClubMarkdown extends Plugin {
           this._lastOpenDriveFileStatus = "not_on_drive";
           return null;
         }
-      } catch {
+      } catch (err) {
         this._lastOpenDriveFileStatus = "error";
+        this._lastOpenDriveFileError = err?.message || err?.code || "помилка з'єднання";
       }
     }
     if (!opts?.noWebFallback && fileId) {
@@ -9822,8 +10114,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
     );
     let targetFile = isCurrent ? active : null;
     if (!targetFile) {
-      if (room.kind === "drive" && (room.fileId || room.path)) {
-        targetFile = await this.openDriveFileInObsidian(room.fileId, room.path, { noWebFallback: true, forceSync: true });
+      if (room.kind === "drive" && (room.fileId || room.path || (room.title && room.title !== "Obsidian Vault" && !room.isGantt))) {
+        targetFile = await this.openDriveFileInObsidian(room.fileId, room.path, { noWebFallback: true, forceSync: true, remoteTitle: room.title || null });
       } else if (room.kind === "shared" && room.path) {
         const found = this.app?.vault?.getAbstractFileByPath?.(room.path)
           || this.app?.vault?.getAbstractFileByPath?.(`FlightClub Shared/${room.path}`);
@@ -9840,7 +10132,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
           this.liveSession.forceRefresh = true;
           this.queueLiveCheck?.(this.liveSession, 20);
         } else {
-          await this.openDriveFileInObsidian(room.fileId, room.path, { noWebFallback: true, forceSync: true });
+          await this.openDriveFileInObsidian(room.fileId, room.path, { noWebFallback: true, forceSync: true, remoteTitle: room.title || null });
         }
       } else {
         await this.openFileInMainWorkspace(targetFile);
@@ -9850,6 +10142,11 @@ module.exports = class FlightClubMarkdown extends Plugin {
       if (room.title === "Gantt View" && typeof this.activateZoneGraphView === "function") {
         await this.activateZoneGraphView("domains", { layout: "gantt" });
         return true;
+      }
+      if (room.kind === "drive" && this._lastOpenDriveFileStatus === "error") {
+        const docLabel = room.title || room.path || "Файл";
+        new Notice(`Не вдалося завантажити «${docLabel}» з Google Drive (${this._lastOpenDriveFileError || "помилка мережі"}). Спробуйте ще раз.`, 7000);
+        return false;
       }
       if (room.kind === "drive" && (this._lastOpenDriveFileStatus === "not_on_drive" || !room.fileId)) {
         const docLabel = room.title || room.path || "Файл";
@@ -10569,7 +10866,10 @@ module.exports = class FlightClubMarkdown extends Plugin {
     // Active Drive live session already reports presence in real time.
     if (this.liveSession?.kind === "drive" && this.liveSession?.joined) return;
     if (!force && Date.now() - (this.lastVaultHeartbeatAt || 0) < 14_000) return;
-    if (this.vaultHeartbeatBusy) return;
+    if (this.vaultHeartbeatBusy) {
+      if (force) this.vaultHeartbeatQueued = true;
+      return;
+    }
     this.vaultHeartbeatBusy = true;
     this.lastVaultHeartbeatAt = Date.now();
     try {
@@ -10577,9 +10877,14 @@ module.exports = class FlightClubMarkdown extends Plugin {
       const activeLeafType = this.app?.workspace?.getActiveViewOfType?.(obsidian.ItemView)?.getViewType?.()
         || this.app?.workspace?.activeLeaf?.view?.getViewType?.()
         || "";
-      const activePath = active?.path || (activeLeafType === ZONE_GRAPH_VIEW_TYPE ? "Gantt / Граф проєктів" : "");
-      const activeTitle = active?.basename || (activeLeafType === ZONE_GRAPH_VIEW_TYPE ? "Gantt View" : "Obsidian Vault");
-      const fileId = active ? (this.resolveDriveIdForFile?.(active) || this.driveFiles?.get?.(active.path)?.fileId || null) : null;
+      const localRoot = String(this.vaultConfig?.localVaultRoot || "").trim().replace(/^\/+|\/+$/g, "");
+      const nfcRoot = localRoot ? localRoot.normalize("NFC") : "";
+      let activePath = active?.path ? active.path.normalize("NFC") : (activeLeafType === ZONE_GRAPH_VIEW_TYPE ? "Gantt / Граф проєктів" : "");
+      if (nfcRoot && activePath.startsWith(nfcRoot + "/")) {
+        activePath = activePath.slice(nfcRoot.length + 1);
+      }
+      const activeTitle = active?.basename ? active.basename.normalize("NFC") : (activeLeafType === ZONE_GRAPH_VIEW_TYPE ? "Gantt View" : "Obsidian Vault");
+      const fileId = active ? (this.resolveDriveIdForFile?.(active) || this.driveFilesLookup?.(active.path)?.fileId || null) : null;
       const isBase = /\.base$/i.test(String(active?.path || ""));
       const pausedSuffix = (!this.vaultConfig?.liveEnabled && this.vaultConfig?.livePausedByUser) ? " · Live-синхрон на паузі" : "";
       const actionDetail = (activeLeafType === ZONE_GRAPH_VIEW_TYPE
@@ -10607,6 +10912,10 @@ module.exports = class FlightClubMarkdown extends Plugin {
     } catch { /* Best-effort heartbeat on weak connections. */ }
     finally {
       this.vaultHeartbeatBusy = false;
+      if (this.vaultHeartbeatQueued && this.alive) {
+        this.vaultHeartbeatQueued = false;
+        setTimeout(() => void this.sendVaultHeartbeat(true), 60);
+      }
     }
   }
 
@@ -11433,7 +11742,9 @@ module.exports = class FlightClubMarkdown extends Plugin {
     }
     const localRoot = String(this.vaultConfig?.localVaultRoot || "").trim();
     if (!localRoot) return true;
-    return filePath === localRoot || filePath.startsWith(localRoot + "/");
+    const nfcPath = filePath.normalize("NFC");
+    const nfcRoot = localRoot.normalize("NFC");
+    return nfcPath === nfcRoot || nfcPath.startsWith(nfcRoot + "/");
   }
 
   markInternalSyncWrite(filePath) {
@@ -11625,7 +11936,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       if (this.liveSession?.file?.path === file.path) {
         void this.detachLiveSession?.().catch(() => {});
       }
-      const base = this.driveFiles?.get(file.path);
+      const base = this.driveFilesLookup(file.path);
       const userOk = !base?.userId || !this.vaultConfig?.pairedUserId || base.userId === this.vaultConfig.pairedUserId;
       if (base && base.kind !== "platform" && base.fileId && userOk && this.isPathInDriveRoot(file.path)) {
         this.pendingDriveMoves = (this.pendingDriveMoves || []).filter(m => m.fileId !== base.fileId);
@@ -11645,7 +11956,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
         this.priorityCanvasJobs.delete(oldPath);
       }
       this.dirtyDriveFiles?.delete(oldPath);
-      const base = this.driveFiles?.get(oldPath) || this.driveFiles?.get(file.path);
+      const base = this.driveFilesLookup(oldPath) || this.driveFilesLookup(file.path);
       if (base && base.kind !== "platform" && base.fileId && base.userId === this.vaultConfig?.pairedUserId &&
           (this.isPathInDriveRoot(oldPath) || this.isPathInDriveRoot(file.path))) {
         if (oldPath !== file.path && this.driveFiles instanceof Map && this.driveFiles.has(oldPath) && !this.driveFiles.has(file.path)) {
@@ -11715,6 +12026,12 @@ module.exports = class FlightClubMarkdown extends Plugin {
     const getEntry = typeof this.app?.vault?.getAbstractFileByPath === "function"
       ? p => this.app.vault.getAbstractFileByPath(p)
       : null;
+    const vaultHasLoadedEntries = Boolean(
+      getEntry && (
+        (this.app?.vault?.getAllLoadedFiles?.()?.length || 0) > 0 ||
+        (this.app?.vault?.getFiles?.()?.length || 0) > 0
+      ),
+    );
     const isReservedOpPath = p => typeof p === "string" && (
       isSyncArchivePath(p) ||
       /^(?:(?:(?:інше|other)\/)?(?:(?:00\s+)?(?:FlightClub Shared|FlightClub Platform|FlightClub Sync Archive)|00\s+FlightClub)(?=\/|$)|\.obsidian|\.trash|\.git|\.makemd|\.space)(?:\/|$)/iu.test(p)
@@ -11737,11 +12054,28 @@ module.exports = class FlightClubMarkdown extends Plugin {
           if (!existsLocally || canonicalTrackedOrExists) {
             toDelete.push(trackedPath);
           }
+        } else if (!localRoot && trackedPath.startsWith("FlightClub/") && row.sourcePath &&
+                   trackedPath.slice("FlightClub/".length).normalize("NFC") === String(row.sourcePath).normalize("NFC")) {
+          const existsLocally = getEntry ? Boolean(getEntry(trackedPath)) : false;
+          const canonicalTrackedOrExists = Boolean(
+            this.driveFiles.has(row.sourcePath) || (getEntry && getEntry(row.sourcePath)),
+          );
+          if (!existsLocally || canonicalTrackedOrExists) {
+            toDelete.push(trackedPath);
+          }
         }
       }
       for (const p of toDelete) {
         this.driveFiles.delete(p);
         pruned++;
+      }
+    }
+    if (this.dirtyDriveFiles && typeof this.dirtyDriveFiles.delete === "function") {
+      for (const dp of [...this.dirtyDriveFiles]) {
+        if (isReservedOpPath(dp) || !this.isPathInDriveRoot(dp) || (vaultHasLoadedEntries && !getEntry(dp))) {
+          this.dirtyDriveFiles.delete(dp);
+          pruned++;
+        }
       }
     }
     if (Array.isArray(this.pendingDriveMoves) && this.pendingDriveMoves.length) {
@@ -11889,6 +12223,231 @@ module.exports = class FlightClubMarkdown extends Plugin {
     };
   }
 
+  dismissStructureToastBanner() {
+    if (this._structureToastTimer && typeof clearInterval === "function") {
+      clearInterval(this._structureToastTimer);
+      this._structureToastTimer = null;
+    }
+    if (this._structureToastEl) {
+      try { this._structureToastEl.remove?.(); } catch {}
+      this._structureToastEl = null;
+    }
+  }
+
+  recordStructureAutoLog({ auto = false, summary = null } = {}) {
+    if (!this.vaultConfig || !summary) return null;
+    const ops = {
+      fileMoves: (summary.fileMoves || []).map((m) => ({ fileId: m.fileId, oldPath: m.oldPath, newPath: m.newPath })),
+      fileDeletes: (summary.fileDeletes || []).map((d) => ({ fileId: d.fileId, path: d.path })),
+      folderRenames: (summary.folderRenames || []).map((op) => ({ oldPath: op.oldPath, newPath: op.newPath, folderId: op.folderId || null })),
+    };
+    const entry = {
+      id: fcRandomUuid(),
+      at: new Date().toISOString(),
+      auto: Boolean(auto),
+      total: Number(summary.total) || 0,
+      summary: Array.isArray(summary.items) ? summary.items.slice(0, 8) : [],
+      ops,
+      reverted: false,
+    };
+    const prev = Array.isArray(this.vaultConfig.structureAutoLog) ? this.vaultConfig.structureAutoLog : [];
+    this.vaultConfig.structureAutoLog = [entry, ...prev].slice(0, 30);
+    return entry;
+  }
+
+  async rollbackStructureLogEntry(entryId) {
+    const logList = Array.isArray(this.vaultConfig?.structureAutoLog) ? this.vaultConfig.structureAutoLog : [];
+    const entry = logList.find((e) => e.id === entryId);
+    if (!entry || entry.reverted) return false;
+    const rename = this.app.fileManager?.renameFile?.bind(this.app.fileManager) ?? this.app.vault?.rename?.bind(this.app.vault);
+    let restoredCount = 0;
+    const ensureParent = async (targetPath) => {
+      const parts = String(targetPath || "").split("/").slice(0, -1);
+      for (let i = 1; i <= parts.length; i++) {
+        const dir = parts.slice(0, i).join("/");
+        if (dir && !(this.app.vault.getAbstractFileByPath(dir) instanceof TFolder)) {
+          await this.app.vault.createFolder(dir).catch(() => {});
+        }
+      }
+    };
+    for (const op of entry.ops?.folderRenames || []) {
+      const curFolder = this.app.vault.getAbstractFileByPath(op.newPath);
+      if (curFolder instanceof TFolder && rename && !this.app.vault.getAbstractFileByPath(op.oldPath)) {
+        await ensureParent(op.oldPath);
+        await rename(curFolder, op.oldPath).catch(() => {});
+        restoredCount++;
+      }
+    }
+    for (const m of entry.ops?.fileMoves || []) {
+      const curFile = this.app.vault.getAbstractFileByPath(m.newPath);
+      if (curFile instanceof TFile && rename && !this.app.vault.getAbstractFileByPath(m.oldPath)) {
+        await ensureParent(m.oldPath);
+        await rename(curFile, m.oldPath).catch(() => {});
+        restoredCount++;
+      }
+    }
+    const deletedCount = (entry.ops?.fileDeletes || []).length;
+    entry.reverted = true;
+    await this.persist().catch(() => {});
+    if (restoredCount > 0) {
+      await this.pushStructureChangesToDrive();
+    } else if (deletedCount > 0) {
+      new Notice("Видалені файли збережено у «FlightClub Sync Archive» або кошику Google Drive.", 6000);
+    } else {
+      new Notice("Шляхи вже змінено або переміщено вручну.");
+    }
+    this.refreshDockViews();
+    return true;
+  }
+
+  showStructureToastBanner(summary) {
+    if (!this.alive || !summary?.hasChanges || typeof document === "undefined" || !document.body) return;
+    const existingSig = this._structureToastEl?.getAttribute?.("data-fc-structure-sig");
+    if (existingSig && existingSig === summary.signature) return;
+    this.dismissStructureToastBanner();
+
+    const doc = document;
+    const canAutoAccept = Boolean(
+      summary.total > 0 &&
+      summary.total <= 10 &&
+      (summary.fileDeletes?.length || 0) <= 5 &&
+      (this.vaultConfig?.pairedCanEdit || this.accountIsAdmax),
+    );
+    const toast = doc.createElement("aside");
+    toast.className = "fc-structure-toast";
+    toast.setAttribute("data-fc-structure-toast", "true");
+    toast.setAttribute("data-fc-structure-sig", summary.signature || "");
+    toast.setAttribute("role", "status");
+    toast.setAttribute("aria-live", "polite");
+    this._structureToastEl = toast;
+
+    const head = doc.createElement("div");
+    head.className = "fc-structure-toast-head";
+    const title = doc.createElement("strong");
+    title.className = "fc-structure-toast-title";
+    title.textContent = `Зміни структури · ${summary.total}`;
+    const closeBtn = doc.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "fc-structure-toast-close";
+    closeBtn.setAttribute("aria-label", "Закрити повідомлення про структуру");
+    closeBtn.setAttribute("data-fc-structure-toast-close", "1");
+    closeBtn.textContent = "×";
+    closeBtn.addEventListener("click", () => {
+      this.structureSnoozedAt = Date.now();
+      this.dismissStructureToastBanner();
+    });
+    head.append(title, closeBtn);
+    toast.append(head);
+
+    if (Array.isArray(summary.lines) && summary.lines.length) {
+      const list = doc.createElement("ul");
+      list.className = "fc-structure-toast-list";
+      for (const line of summary.lines.slice(0, 3)) {
+        const li = doc.createElement("li");
+        li.textContent = `${line.badge}: ${line.text}`;
+        li.title = line.fullText || line.text;
+        list.append(li);
+      }
+      if (summary.lines.length > 3) {
+        const more = doc.createElement("li");
+        more.className = "is-more";
+        more.textContent = `…та ще ${summary.lines.length - 3}`;
+        list.append(more);
+      }
+      toast.append(list);
+    }
+
+    const countdownEl = doc.createElement("div");
+    countdownEl.className = "fc-structure-toast-countdown";
+    countdownEl.setAttribute("data-fc-structure-countdown", "");
+    countdownEl.textContent = canAutoAccept
+      ? "Автозастосування через 5 с…"
+      : "Потрібне підтвердження масових або видалень";
+    toast.append(countdownEl);
+
+    const actions = doc.createElement("div");
+    actions.className = "fc-structure-toast-actions";
+
+    const applyNow = async (wasAuto = false) => {
+      const snap = this.pendingStructureSummary();
+      this.dismissStructureToastBanner();
+      if (!snap?.hasChanges) return;
+      this.recordStructureAutoLog({ auto: wasAuto, summary: snap });
+      await this.pushStructureChangesToDrive();
+    };
+
+    const applyBtn = doc.createElement("button");
+    applyBtn.type = "button";
+    applyBtn.className = "fc-structure-toast-btn mod-cta";
+    applyBtn.setAttribute("data-fc-structure-toast-apply", "1");
+    applyBtn.textContent = "Застосувати";
+    applyBtn.addEventListener("click", () => { void applyNow(false); });
+
+    const revertBtn = doc.createElement("button");
+    revertBtn.type = "button";
+    revertBtn.className = "fc-structure-toast-btn";
+    revertBtn.setAttribute("data-fc-structure-toast-revert", "1");
+    revertBtn.textContent = "Відкотити";
+    revertBtn.addEventListener("click", () => {
+      this.dismissStructureToastBanner();
+      void this.revertStructureChangesToDrive();
+    });
+
+    const detailsBtn = doc.createElement("button");
+    detailsBtn.type = "button";
+    detailsBtn.className = "fc-structure-toast-btn";
+    detailsBtn.setAttribute("data-fc-structure-toast-details", "1");
+    detailsBtn.textContent = "Деталі";
+    detailsBtn.addEventListener("click", () => {
+      this.dismissStructureToastBanner();
+      this.openStructureSyncModal({ force: true });
+    });
+
+    actions.append(applyBtn, revertBtn, detailsBtn);
+    toast.append(actions);
+
+    const barTrack = doc.createElement("div");
+    barTrack.className = "fc-structure-toast-bar";
+    const barFill = doc.createElement("div");
+    barFill.className = "fc-structure-toast-bar-fill";
+    barTrack.append(barFill);
+    toast.append(barTrack);
+
+    doc.body.append(toast);
+
+    if (canAutoAccept && typeof setInterval === "function") {
+      let remainingMs = 5_000;
+      let paused = false;
+      const tickMs = 100;
+      const updateBar = () => {
+        const secs = Math.max(1, Math.ceil(remainingMs / 1000));
+        countdownEl.textContent = paused ? `На паузі (${secs} с)` : `Автозастосування через ${secs} с…`;
+        barFill.style.transform = `scaleX(${Math.max(0, Math.min(1, remainingMs / 5_000)).toFixed(3)})`;
+      };
+      updateBar();
+      toast.addEventListener("mouseenter", () => { paused = true; updateBar(); });
+      toast.addEventListener("mouseleave", () => { paused = false; updateBar(); });
+      toast.addEventListener("focusin", () => { paused = true; updateBar(); });
+      toast.addEventListener("focusout", () => { paused = false; updateBar(); });
+      this._structureToastTimer = setInterval(() => {
+        if (!this.alive || this._structureToastEl !== toast) {
+          if (typeof clearInterval === "function") clearInterval(this._structureToastTimer);
+          this._structureToastTimer = null;
+          return;
+        }
+        if (paused) return;
+        remainingMs -= tickMs;
+        if (remainingMs <= 0) {
+          void applyNow(true);
+          return;
+        }
+        updateBar();
+      }, tickMs);
+    } else {
+      barFill.style.transform = "scaleX(0)";
+    }
+  }
+
   scheduleStructurePrompt() {
     if (!this.alive) return;
     this.updateStatusBar();
@@ -11901,13 +12460,16 @@ module.exports = class FlightClubMarkdown extends Plugin {
       this.structurePromptTimer = null;
       if (!this.alive) return;
       const summary = this.pendingStructureSummary();
-      if (!summary.hasChanges) return;
+      if (!summary.hasChanges) {
+        this.dismissStructureToastBanner();
+        return;
+      }
       this.updateStatusBar();
       this.refreshDockViews();
       const snoozed = this.structureSnoozedAt && Date.now() - this.structureSnoozedAt < 10 * 60_000;
       if (!snoozed && summary.signature !== this.lastPromptedStructureSig && !this.dialog) {
         this.lastPromptedStructureSig = summary.signature;
-        this.openStructureSyncModal({ force: false });
+        this.showStructureToastBanner(summary);
       }
     }, 1_800);
   }
@@ -12696,27 +13258,40 @@ module.exports = class FlightClubMarkdown extends Plugin {
         if (!isFileObj) { this.dirtyDriveFiles.delete(p); continue; }
         if (this.isActivelyTyping(tf)) { this.scheduleDriveSync(p); continue; }
         const base = this.driveBaselineFor(tf);
-        if (!base || !base.canEdit) { needsFullFallback = true; continue; }
+        const canDirectCreate = Boolean(
+          !base &&
+          UUID.test(this.vaultConfig?.revision || "") &&
+          (this.vaultConfig?.pairedCanEdit || this.accountIsAdmax) &&
+          /\.(?:md|markdown|canvas|base|txt|yaml|yml|json|csv)$/i.test(p) &&
+          !(this.pendingDriveDeletes || []).some((d) => d?.path === p),
+        );
+        if (!base && !canDirectCreate) { needsFullFallback = true; continue; }
+        if (base && !base.canEdit) { needsFullFallback = true; continue; }
         try {
           this.publishingDrive = true;
           this.activeSyncPath = p;
           const pushRes = await this.driveClient.pushSingleFile({
-            file: tf, baseline: base,
+            file: tf,
+            ...(base ? { baseline: base } : { createBindingRevision: this.vaultConfig.revision }),
             getShareMeta: (localPath, fileId) => this.shareMetaForSync(localPath, fileId),
             markInternalPath: mp => this.markInternalSyncWrite(mp),
           });
           this.dirtyDriveFiles.delete(p);
           this.lastLocalModifyAt?.delete(p);
+          if (pushRes?.status === "created" && this.activeNote?.() === tf) {
+            this.attachLiveSessionToActiveNote?.(tf);
+            void this.sendVaultHeartbeat?.(true);
+          }
           // If the user deleted the file locally while it was uploading, queue it for confirmed delete immediately.
           if (pushRes?.fileId && !this.app?.vault?.getAbstractFileByPath?.(p)) {
             this.pendingDriveDeletes = (this.pendingDriveDeletes || []).filter(d => d.fileId !== pushRes.fileId);
             this.pendingDriveDeletes.push({
               fileId: pushRes.fileId,
               path: p,
-              sourcePath: base.sourcePath || p,
-              bindingRevision: base.bindingRevision || this.vaultConfig?.revision || null,
-              version: pushRes.version || base.version,
-              sha256: pushRes.sha256 || base.sha256,
+              sourcePath: (base?.sourcePath || p),
+              bindingRevision: (base?.bindingRevision || this.vaultConfig?.revision || null),
+              version: pushRes.version || base?.version,
+              sha256: pushRes.sha256 || base?.sha256,
               deletedAt: Date.now(),
             });
             this.scheduleStructurePrompt();
@@ -13010,14 +13585,23 @@ module.exports = class FlightClubMarkdown extends Plugin {
               if (this.priorityCanvasJobs?.has(path)) return true;
               if (this.liveSession?.kind === "drive" && this.liveSession.file?.path === path) return true;
               if (this.vaultConfig?.liveEnabled && /\.canvas$/i.test(String(path || ""))) {
-                const knownId = this.driveFiles?.get(path)?.fileId;
+                const knownId = this.driveFilesLookup?.(path)?.fileId;
                 if (knownId) {
                   const openCanvas = (this.app?.workspace?.getLeavesOfType?.("canvas") || [])
                     .some((leaf) => leaf?.view?.file?.path === path);
                   if (openCanvas) {
                     const modAt = this.lastLocalModifyAt?.get(path);
-                    const hasPeers = Boolean((this.workspaceActivity || []).some((r) => r?.fileId === knownId && r?.peers?.length > 0));
-                    if (hasPeers || (typeof modAt === "number" && Date.now() - modAt < 20_000)) return true;
+                    const myClientId = this.clientId;
+                    const myUserId = this.vaultConfig?.pairedUserId || null;
+                    const hasOtherPeers = Boolean((this.workspaceActivity || []).some((r) =>
+                      r?.fileId === knownId && Array.isArray(r.peers) && r.peers.some((p) => {
+                        if (!p) return false;
+                        if (myClientId && p.clientId === myClientId) return false;
+                        if (myUserId && p.userId === myUserId && !p.clientId) return false;
+                        return true;
+                      }),
+                    ));
+                    if (hasOtherPeers || (typeof modAt === "number" && Date.now() - modAt < 20_000)) return true;
                   }
                 }
               }
@@ -17154,18 +17738,173 @@ module.exports = class FlightClubMarkdown extends Plugin {
     }
   }
 
+  async collectCanvasArchive(canvasFile) {
+    if (!this.alive || !(canvasFile instanceof TFile) || canvasFile.extension?.toLowerCase?.() !== "canvas") {
+      new Notice("Відкрийте файл Canvas (.canvas), щоб зібрати архів.");
+      return { ok: false, error: "not_canvas" };
+    }
+    const vault = this.app.vault;
+    const raw = await vault.read(canvasFile);
+    let parsed;
+    try {
+      parsed = JSON.parse(String(raw || "").replace(/^\uFEFF/, ""));
+    } catch {
+      new Notice("Canvas пошкоджений: не вдалося розібрати JSON.");
+      return { ok: false, error: "invalid_json" };
+    }
+    const nodes = Array.isArray(parsed?.nodes) ? parsed.nodes : [];
+    const resolveLinkedFile = (linkText) => {
+      const clean = String(linkText || "").trim().replace(/\\/g, "/").replace(/^\/+/, "");
+      if (!clean || /^(?:https?|obsidian|data|mailto):/i.test(clean)) return null;
+      const direct = vault.getAbstractFileByPath?.(clean);
+      if (direct instanceof TFile) return direct;
+      if (typeof this.app?.metadataCache?.getFirstLinkpathDest === "function") {
+        const dest = this.app.metadataCache.getFirstLinkpathDest(clean, canvasFile.path);
+        if (dest instanceof TFile) return dest;
+      }
+      const targetName = clean.split("/").pop()?.toLowerCase() || "";
+      if (targetName && typeof vault.getFiles === "function") {
+        const hits = vault.getFiles().filter((f) => f && f.name?.toLowerCase?.() === targetName && !isSyncArchivePath(f.path));
+        if (hits.length === 1) return hits[0];
+      }
+      return null;
+    };
+
+    const parentDir = canvasFile.path.includes("/") ? canvasFile.path.slice(0, canvasFile.path.lastIndexOf("/")) : "";
+    const baseArchiveName = `${canvasFile.basename} — Архів`;
+    let archiveDir = parentDir ? `${parentDir}/${baseArchiveName}` : baseArchiveName;
+    for (let idx = 2; idx <= 99 && vault.getAbstractFileByPath?.(archiveDir); idx++) {
+      const suffix = `${baseArchiveName} (${idx})`;
+      archiveDir = parentDir ? `${parentDir}/${suffix}` : suffix;
+    }
+    const filesDir = `${archiveDir}/files`;
+    const ensureFolder = async (folderPath) => {
+      const parts = String(folderPath || "").split("/").filter(Boolean);
+      let cur = "";
+      for (const seg of parts) {
+        cur = cur ? `${cur}/${seg}` : seg;
+        if (!(vault.getAbstractFileByPath?.(cur) instanceof TFolder)) {
+          await vault.createFolder(cur).catch(() => {});
+        }
+      }
+    };
+    await ensureFolder(archiveDir);
+
+    const copiedBySourcePath = new Map();
+    const usedTargetNames = new Set();
+    let missingCount = 0;
+
+    const copyAsset = async (srcFile) => {
+      if (!(srcFile instanceof TFile) || srcFile.path === canvasFile.path) return null;
+      if (copiedBySourcePath.has(srcFile.path)) return copiedBySourcePath.get(srcFile.path);
+      await ensureFolder(filesDir);
+      let candidateName = srcFile.name || srcFile.path.split("/").pop() || "file";
+      if (usedTargetNames.has(candidateName.toLowerCase())) {
+        const dot = candidateName.lastIndexOf(".");
+        const stem = dot > 0 ? candidateName.slice(0, dot) : candidateName;
+        const ext = dot > 0 ? candidateName.slice(dot) : "";
+        let n = 2;
+        while (usedTargetNames.has(`${stem}_${n}${ext}`.toLowerCase())) n++;
+        candidateName = `${stem}_${n}${ext}`;
+      }
+      usedTargetNames.add(candidateName.toLowerCase());
+      const destPath = `${filesDir}/${candidateName}`;
+      const bytes = await vault.readBinary(srcFile);
+      await vault.createBinary(destPath, bytes);
+      copiedBySourcePath.set(srcFile.path, destPath);
+      return destPath;
+    };
+
+    const nextNodes = [];
+    for (const node of nodes) {
+      if (!node || typeof node !== "object") { nextNodes.push(node); continue; }
+      const clone = { ...node };
+      if (clone.type === "file" && typeof clone.file === "string" && clone.file.trim()) {
+        const src = resolveLinkedFile(clone.file);
+        if (src) {
+          const destPath = await copyAsset(src);
+          if (destPath) clone.file = destPath;
+        } else {
+          missingCount++;
+        }
+      }
+      if (clone.type === "text" && typeof clone.text === "string") {
+        let updatedText = clone.text;
+        const wikiMatches = [...updatedText.matchAll(/(!?\[\[)([^\]|#]+)([^\]\n]*\]\])/g)];
+        for (const m of wikiMatches) {
+          const rawLink = m[2];
+          const src = resolveLinkedFile(rawLink);
+          if (!src) { if (rawLink && !rawLink.startsWith("#")) missingCount++; continue; }
+          const destPath = await copyAsset(src);
+          if (destPath) {
+            updatedText = updatedText.replace(m[0], `${m[1]}${destPath}${m[3]}`);
+          }
+        }
+        const mdMatches = [...updatedText.matchAll(/(!?\[[^\]]*\]\()([^)\s]+)(\))/g)];
+        for (const m of mdMatches) {
+          const rawLink = m[2];
+          if (/^(?:https?|obsidian|data|mailto):/i.test(rawLink)) continue;
+          let decoded = rawLink;
+          try { decoded = decodeURIComponent(rawLink); } catch {}
+          const src = resolveLinkedFile(decoded);
+          if (!src) { missingCount++; continue; }
+          const destPath = await copyAsset(src);
+          if (destPath) {
+            updatedText = updatedText.replace(m[0], `${m[1]}${destPath}${m[3]}`);
+          }
+        }
+        clone.text = updatedText;
+      }
+      nextNodes.push(clone);
+    }
+
+    const archivedCanvas = { ...parsed, nodes: nextNodes };
+    const archivedCanvasPath = `${archiveDir}/${canvasFile.name}`;
+    await vault.create(archivedCanvasPath, JSON.stringify(archivedCanvas, null, 2) + "\n");
+    const copiedCount = copiedBySourcePath.size;
+    new Notice(
+      `Зібрано архів «${archiveDir}» · файлів: ${copiedCount}` +
+      (missingCount > 0 ? ` · не знайдено: ${missingCount}` : ""),
+      6000,
+    );
+    return { ok: true, archiveDir, canvasPath: archivedCanvasPath, copiedCount, missingCount };
+  }
+
   enhanceGeneratedCanvasLeaves() {
     const leaves = this.app?.workspace?.getLeavesOfType?.("canvas") || [];
     for (const { view } of leaves) {
       const path = view?.file?.path || view?.getState?.()?.file || "";
       const generated = /(?:^|\/)FlightClub Canvas — (domains|funnel|hubs|timeline|topics)(?: · (?:огляд|зв’язки|вітрина)(?: \(\d+\))?)?\.canvas$/.test(path);
       view?.contentEl?.classList?.toggle("fc-generated-canvas", generated);
+      const actionsEl = view?.containerEl?.querySelector?.(".view-actions")
+        || view?.contentEl?.closest?.(".workspace-leaf-content")?.querySelector?.(".view-actions");
+      if (actionsEl && view?.file instanceof TFile && !actionsEl.querySelector("[data-fc-canvas-archive-btn]")) {
+        const btn = actionsEl.createEl("button", {
+          cls: "clickable-icon view-action fc-canvas-archive-btn",
+          attr: {
+            type: "button",
+            "data-fc-canvas-archive-btn": "1",
+            "aria-label": "Зібрати архів Canvas",
+            title: "Зібрати архів Canvas (папка + файли)",
+          },
+        });
+        const svg = fcUiIconSvg("folder", actionsEl.ownerDocument, 15);
+        if (svg) btn.append(svg);
+        else btn.setText("Архів");
+        btn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          if (view?.file) void this.collectCanvasArchive(view.file);
+        });
+      }
     }
   }
 
   teardownNativeGraphOverlays() {
     for (const { view } of this.app?.workspace?.getLeavesOfType?.("canvas") || []) {
       view?.contentEl?.classList?.remove("fc-generated-canvas");
+      const btn = view?.containerEl?.querySelector?.("[data-fc-canvas-archive-btn]")
+        || view?.contentEl?.closest?.(".workspace-leaf-content")?.querySelector?.("[data-fc-canvas-archive-btn]");
+      try { btn?.remove?.(); } catch {}
     }
     for (const { view } of this.app?.workspace?.getLeavesOfType?.("empty") || []) {
       const box = view?.contentEl?.querySelector?.("[data-fc-newtab-actions]")
@@ -17477,6 +18216,77 @@ module.exports = class FlightClubMarkdown extends Plugin {
     if (tpl?.name && Object.hasOwn(folders, tpl.name)) return folders[tpl.name];
     if (tpl?.basename && Object.hasOwn(folders, tpl.basename)) return folders[tpl.basename];
     return this.defaultFolderForTemplate(tpl?.name || tpl?.path || "");
+  }
+
+  resolveProjectTemplatePropertyKeys() {
+    const templates = typeof this.listVaultTemplates === "function" ? this.listVaultTemplates({ includeHidden: true }) : [];
+    const projTpls = templates.filter((t) => /template[\s_-]*project|шаблон[\s_-]*про[єе]кт|^про[єе]кт$|^project$/iu.test(t.basename || t.path || ""));
+    const targets = projTpls.length ? projTpls : templates.filter((t) => /project|про[єе]кт/iu.test(t.basename || t.path || ""));
+    const ordered = [];
+    const seen = new Set();
+    const pushKey = (k) => {
+      const clean = String(k || "").trim();
+      if (!clean || clean === "position" || seen.has(clean)) return;
+      seen.add(clean);
+      ordered.push(clean);
+    };
+    for (const tpl of targets) {
+      const fm = tpl?.file ? this.app?.metadataCache?.getFileCache?.(tpl.file)?.frontmatter : null;
+      if (fm && typeof fm === "object") {
+        for (const k of Object.keys(fm)) pushKey(k);
+      }
+      const cachedKeys = tpl?.path && this._projectTemplateYamlKeys instanceof Map ? this._projectTemplateYamlKeys.get(tpl.path) : null;
+      if (Array.isArray(cachedKeys)) {
+        for (const k of cachedKeys) pushKey(k);
+      }
+    }
+    if (!ordered.length) {
+      for (const fallback of [
+        "status-project",
+        "project-accountable",
+        "project-RESP",
+        "project-ACCO",
+        "project-meta",
+        "project-start",
+        "project-deadline",
+        "project-end",
+        "project-redline",
+      ]) pushKey(fallback);
+    } else {
+      pushKey("project-accountable");
+    }
+    return ordered;
+  }
+
+  async refreshProjectTemplateKeys() {
+    if (this._projectTemplateKeysLoaded) return false;
+    this._projectTemplateKeysLoaded = true;
+    const templates = typeof this.listVaultTemplates === "function" ? this.listVaultTemplates({ includeHidden: true }) : [];
+    const targets = templates.filter((t) => /project|про[єе]кт/iu.test(t.basename || t.path || ""));
+    if (!targets.length || typeof this.app?.vault?.cachedRead !== "function") return false;
+    this._projectTemplateYamlKeys ??= new Map();
+    let changed = false;
+    for (const tpl of targets) {
+      try {
+        const raw = await this.app.vault.cachedRead(tpl.file);
+        const fmMatch = /^---\r?\n([\s\S]*?)\r?\n---/.exec(String(raw || ""));
+        if (!fmMatch) continue;
+        const parsedKeys = [];
+        for (const line of fmMatch[1].split(/\r?\n/)) {
+          const m = /^([A-Za-z0-9_\-\u0400-\u04FF ]+?)\s*:/.exec(line);
+          if (m && m[1].trim()) parsedKeys.push(m[1].trim().replace(/^["']|["']$/g, ""));
+        }
+        if (parsedKeys.length) {
+          const prev = JSON.stringify(this._projectTemplateYamlKeys.get(tpl.path) || []);
+          const next = JSON.stringify(parsedKeys);
+          if (prev !== next) {
+            this._projectTemplateYamlKeys.set(tpl.path, parsedKeys);
+            changed = true;
+          }
+        }
+      } catch {}
+    }
+    return changed;
   }
 
   // v1.17.4 · Daily Note
@@ -18081,6 +18891,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
       (win && ((win.innerWidth || 0) <= 760 || (win.innerHeight || 0) <= 540)),
     );
     const ganttVisibleProps = new Set(Array.isArray(plugin.vaultConfig?.ganttVisibleProperties) ? plugin.vaultConfig.ganttVisibleProperties : []);
+    let ganttPropsShowAll = false;
+    let ganttLegendOpen = false;
     const ganttExpandedTaskNotes = new Set();
     const ganttExpandedSubtasks = new Set();
     const ganttCollapsedLanes = new Set();
@@ -19162,6 +19974,11 @@ module.exports = class FlightClubMarkdown extends Plugin {
       propsPopover.empty?.();
       propsLabelText.setText(ganttVisibleProps.size ? `Властивості · ${ganttVisibleProps.size}` : "Властивості");
       propsSummary.classList.toggle("is-active", ganttVisibleProps.size > 0);
+      if (!plugin._projectTemplateKeysLoaded && typeof plugin.refreshProjectTemplateKeys === "function") {
+        void plugin.refreshProjectTemplateKeys().then((changed) => {
+          if (changed && !destroyed) renderPropertiesPopover();
+        });
+      }
       const records = model?.rawRecords || [];
       const keyCounts = new Map();
       for (const r of records) {
@@ -19170,15 +19987,22 @@ module.exports = class FlightClubMarkdown extends Plugin {
           keyCounts.set(k, (keyCounts.get(k) || 0) + 1);
         }
       }
-      const priorityKeys = ["status-project", "project-RESP", "project-ACCO", "project-meta", "project-deadline", "project-start", "project-redline", "priority", "assignee", "tags"];
-      const allKeys = [...keyCounts.keys()].sort((a, b) => {
+      const templateKeys = typeof plugin.resolveProjectTemplatePropertyKeys === "function"
+        ? plugin.resolveProjectTemplatePropertyKeys()
+        : ["status-project", "project-accountable", "project-RESP", "project-ACCO", "project-meta", "project-deadline", "project-start", "project-end", "project-redline"];
+      const priorityKeys = [...new Set(["status-project", "project-accountable", ...templateKeys, "project-RESP", "project-ACCO", "project-meta", "project-deadline", "project-start", "project-end", "project-redline", "priority", "assignee", "tags"])];
+      const templateSet = new Set(templateKeys);
+      const basePool = ganttPropsShowAll
+        ? [...new Set([...keyCounts.keys(), ...templateKeys])]
+        : [...new Set([...templateKeys, ...ganttVisibleProps])];
+      const allKeys = basePool.sort((a, b) => {
         const ia = priorityKeys.indexOf(a);
         const ib = priorityKeys.indexOf(b);
         if (ia !== -1 || ib !== -1) return (ia === -1 ? 999 : ia) - (ib === -1 ? 999 : ib);
         return (keyCounts.get(b) || 0) - (keyCounts.get(a) || 0) || a.localeCompare(b, "uk");
       });
       const head = propsPopover.createDiv({ cls: "fc-props-head" });
-      head.createSpan({ text: "Відображати під назвою", cls: "fc-props-title" });
+      head.createSpan({ text: ganttPropsShowAll ? "Усі властивості вольту" : "Властивості шаблону проєкту", cls: "fc-props-title" });
       if (ganttVisibleProps.size > 0) {
         const clearBtn = head.createEl("button", { text: "Сховати всі", cls: "fc-zgraph-mini-pill", attr: { type: "button", "data-fc-props-clear": "" } });
         clearBtn.addEventListener("click", () => {
@@ -19191,24 +20015,34 @@ module.exports = class FlightClubMarkdown extends Plugin {
       }
       if (!allKeys.length) {
         propsPopover.createDiv({ text: "У нотатках немає frontmatter-властивостей.", cls: "fc-zgraph-bar-label" });
-        return;
+      } else {
+        const list = propsPopover.createDiv({ cls: "fc-props-list" });
+        const limit = ganttPropsShowAll ? 60 : Math.max(40, templateSet.size + ganttVisibleProps.size);
+        for (const k of allKeys.slice(0, limit)) {
+          const row = list.createEl("label", { cls: "fc-props-row" });
+          const cb = row.createEl("input", { attr: { type: "checkbox", "data-fc-prop-toggle": k } });
+          cb.checked = ganttVisibleProps.has(k);
+          row.createSpan({ text: k, cls: "fc-props-key" });
+          row.createSpan({ text: String(keyCounts.get(k) || 0), cls: "fc-props-cnt" });
+          cb.addEventListener("change", () => {
+            if (cb.checked) ganttVisibleProps.add(k);
+            else ganttVisibleProps.delete(k);
+            plugin.vaultConfig.ganttVisibleProperties = [...ganttVisibleProps];
+            void plugin.persist?.().catch(() => {});
+            renderPropertiesPopover();
+            renderActiveDomView();
+          });
+        }
       }
-      const list = propsPopover.createDiv({ cls: "fc-props-list" });
-      for (const k of allKeys.slice(0, 40)) {
-        const row = list.createEl("label", { cls: "fc-props-row" });
-        const cb = row.createEl("input", { attr: { type: "checkbox", "data-fc-prop-toggle": k } });
-        cb.checked = ganttVisibleProps.has(k);
-        row.createSpan({ text: k, cls: "fc-props-key" });
-        row.createSpan({ text: String(keyCounts.get(k) || 0), cls: "fc-props-cnt" });
-        cb.addEventListener("change", () => {
-          if (cb.checked) ganttVisibleProps.add(k);
-          else ganttVisibleProps.delete(k);
-          plugin.vaultConfig.ganttVisibleProperties = [...ganttVisibleProps];
-          void plugin.persist?.().catch(() => {});
-          renderPropertiesPopover();
-          renderActiveDomView();
-        });
-      }
+      const foot = propsPopover.createDiv({ cls: "fc-props-foot" });
+      const showAllLbl = foot.createEl("label", { cls: "fc-props-all-toggle" });
+      const showAllCb = showAllLbl.createEl("input", { attr: { type: "checkbox", "data-fc-props-show-all": "" } });
+      showAllCb.checked = ganttPropsShowAll;
+      showAllLbl.createSpan({ text: "Показати всі властивості" });
+      showAllCb.addEventListener("change", () => {
+        ganttPropsShowAll = Boolean(showAllCb.checked);
+        renderPropertiesPopover();
+      });
     };
 
     const renderGanttView = () => {
@@ -19219,6 +20053,36 @@ module.exports = class FlightClubMarkdown extends Plugin {
       const undated = filteredNotes.filter((n) => !Number.isFinite(n.startMs));
       const catMeta = FC_GRAPH_CATEGORIZATIONS[mode] || FC_GRAPH_CATEGORIZATIONS.domains;
       const projectGroupedModes = mode === "domains" || mode === "hubs";
+      const ganttColorCfg = plugin.vaultConfig?.ganttColorCode && typeof plugin.vaultConfig.ganttColorCode === "object"
+        ? plugin.vaultConfig.ganttColorCode
+        : { property: "status-project" };
+      const activeColorProp = String(ganttColorCfg.property || "status-project").trim() || "status-project";
+      const customColorMap = ganttColorCfg.colors && typeof ganttColorCfg.colors === "object" ? { ...ganttColorCfg.colors } : {};
+      const distinctPropValues = [];
+      const seenPropValues = new Set();
+      for (const n of filteredNotes) {
+        const raw = activeColorProp === "tags"
+          ? (Array.isArray(n.tags) && n.tags.length ? n.tags[0] : n.frontmatter?.tags)
+          : n.frontmatter?.[activeColorProp];
+        const clean = fcFormatGanttColorValue(raw);
+        if (!clean) continue;
+        const low = clean.toLowerCase();
+        if (seenPropValues.has(low)) continue;
+        seenPropValues.add(low);
+        distinctPropValues.push(clean);
+      }
+      const propColorMap = new Map();
+      if (activeColorProp !== "status-project") {
+        let pIdx = 0;
+        for (const v of distinctPropValues) {
+          const low = v.toLowerCase();
+          const override = Object.entries(customColorMap).find(([k]) => k.trim().toLowerCase() === low)?.[1];
+          const hex = /^#[0-9a-fA-F]{6}$/.test(String(override || ""))
+            ? override
+            : FC_GANTT_FALLBACK_PROP_PALETTE[pIdx++ % FC_GANTT_FALLBACK_PROP_PALETTE.length];
+          propColorMap.set(low, hex);
+        }
+      }
 
       // 1. Gantt Controls Header Bar
       const gHead = ganttEl.createDiv({ cls: "fc-zgraph-gantt-head" });
@@ -19430,6 +20294,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
       const rulerTrack = rulerRow.createDiv({ cls: "fc-zgraph-gantt-ruler-track" });
 
       const yearGuides = [];
+      const monthGuides = [];
+      const weekGuides = [];
       const minYear = new Date(minMs).getUTCFullYear();
       const maxYear = new Date(maxMs - dayMs).getUTCFullYear();
       for (let y = minYear; y <= maxYear; y++) {
@@ -19447,6 +20313,36 @@ module.exports = class FlightClubMarkdown extends Plugin {
           yBand.style.width = `${segW.toFixed(3)}%`;
         }
         yBand.createSpan({ text: String(y), cls: "fc-zgraph-gantt-year-lbl" });
+      }
+
+      // Monthly vertical dividers (1px solid)
+      {
+        let mY = minYear;
+        let mM = new Date(minMs).getUTCMonth();
+        let mGuard = 0;
+        while (mGuard++ < 120) {
+          const mMs = Date.UTC(mY, mM, 1);
+          if (mMs >= maxMs) break;
+          if (mMs > minMs && mM !== 0) {
+            monthGuides.push({ leftPct: xPct(mMs) });
+          }
+          mM += 1;
+          while (mM >= 12) { mM -= 12; mY++; }
+        }
+      }
+
+      // Weekly vertical dividers (1px dashed) when zoom or density leaves >= ~12px/week
+      if ((ganttZoom === "weeks" || ganttZoom === "months" || pxPerDay >= 2.2) && Math.ceil((maxMs - minMs) / (7 * dayMs)) <= 140) {
+        const minMid = Date.UTC(new Date(minMs).getUTCFullYear(), new Date(minMs).getUTCMonth(), new Date(minMs).getUTCDate());
+        const dow = new Date(minMid).getUTCDay();
+        const toMonDays = (8 - dow) % 7;
+        let wMs = minMid + toMonDays * dayMs;
+        if (wMs <= minMs) wMs += 7 * dayMs;
+        let wGuard = 0;
+        while (wMs < maxMs && wGuard++ < 150) {
+          weekGuides.push({ leftPct: xPct(wMs) });
+          wMs += 7 * dayMs;
+        }
       }
 
       const ticksWrap = rulerTrack.createDiv({ cls: "fc-zgraph-gantt-ticks" });
@@ -19497,8 +20393,25 @@ module.exports = class FlightClubMarkdown extends Plugin {
       };
 
       const appendGuidesToTrack = (trackEl) => {
+        for (const wg of weekGuides) {
+          const wLine = trackEl.createSpan({
+            cls: "fc-zgraph-gantt-week-line",
+            attr: { "data-fc-gantt-guide": "week" },
+          });
+          if (wLine.style) wLine.style.left = `${wg.leftPct.toFixed(3)}%`;
+        }
+        for (const mg of monthGuides) {
+          const mLine = trackEl.createSpan({
+            cls: "fc-zgraph-gantt-month-line",
+            attr: { "data-fc-gantt-guide": "month" },
+          });
+          if (mLine.style) mLine.style.left = `${mg.leftPct.toFixed(3)}%`;
+        }
         for (const yg of yearGuides) {
-          const line = trackEl.createSpan({ cls: "fc-zgraph-gantt-year-line" + (yg.isCurrent ? " is-current" : "") });
+          const line = trackEl.createSpan({
+            cls: "fc-zgraph-gantt-year-line" + (yg.isCurrent ? " is-current" : ""),
+            attr: { "data-fc-gantt-guide": "year" },
+          });
           if (line.style) line.style.left = `${yg.leftPct.toFixed(3)}%`;
         }
         const tLine = trackEl.createSpan({ cls: "fc-zgraph-gantt-today-line" });
@@ -19601,19 +20514,25 @@ module.exports = class FlightClubMarkdown extends Plugin {
 
         const endMs = Number.isFinite(note.endMs) ? note.endMs : note.startMs;
         const barW = wPct(note.startMs, endMs);
+        const barTone = fcResolveGanttBarColor(note, color, ganttColorCfg, propColorMap);
         const bar = track.createDiv({
-          cls: "fc-zgraph-gantt-bar" + (selectedNodeId === note.id ? " is-selected" : ""),
+          cls: "fc-zgraph-gantt-bar"
+            + (selectedNodeId === note.id ? " is-selected" : "")
+            + (barTone.isLight ? " is-light-bar" : ""),
           attr: {
             role: "button",
             tabindex: "0",
             "data-fc-gantt-bar": note.path,
-            title: `${note.title}\n${fmtSpan(note.startMs, endMs)}\nТягніть краї для зміни project-start / project-deadline`,
+            ...(barTone.code ? { "data-fc-status-code": barTone.code } : {}),
+            ...(barTone.key ? { "data-fc-color-key": barTone.key } : {}),
+            title: `${note.title}\n${fmtSpan(note.startMs, endMs)}\nТягніть центр щоб змістити або краї для Старт / Дедлайн`,
           },
         });
         bindHoverPreview(bar, note.path);
         if (bar.style) {
           bar.style.left = `${xPct(note.startMs).toFixed(3)}%`;
           bar.style.width = `${barW.toFixed(3)}%`;
+          bar.style.setProperty?.("--fc-gantt-bar-color", barTone.color);
         }
         // Sleek ClickUp-style inner vertical grip handles — ZERO overlapping diamond hitbox collision!
         const startHandle = bar.createSpan({
@@ -19636,20 +20555,33 @@ module.exports = class FlightClubMarkdown extends Plugin {
           const originX = downEv.clientX;
           const origStart = note.startMs;
           const origEnd = Number.isFinite(note.endMs) ? note.endMs : note.startMs;
+          const origDuration = Math.max(0, origEnd - origStart);
           const trackRect = track.getBoundingClientRect?.();
           const effectiveTrackPx = (trackRect && trackRect.width > 40) ? trackRect.width : trackPx;
           const msPerPx = spanMs / Math.max(1, effectiveTrackPx);
+          const moveThreshold = edge === "move" ? 5 : 3;
           let curStart = origStart;
           let curEnd = origEnd;
+          let dragPill = null;
 
-          const dragPill = track.createSpan({ cls: "fc-gantt-drag-pill" });
-          bar.classList?.add?.("is-dragging");
+          const ensureDragUi = () => {
+            if (!dragPill) {
+              dragPill = track.createSpan({ cls: "fc-gantt-drag-pill" });
+              bar.classList?.add?.("is-dragging");
+            }
+          };
+          if (edge !== "move") ensureDragUi();
 
           const updatePreview = (clientX) => {
             const dx = clientX - originX;
-            if (!dragMoved && Math.abs(dx) >= 3) dragMoved = true;
+            if (!dragMoved && Math.abs(dx) >= moveThreshold) dragMoved = true;
+            if (edge === "move" && !dragMoved) return;
+            ensureDragUi();
             const deltaDays = Math.round((dx * msPerPx) / dayMs);
-            if (edge === "start") {
+            if (edge === "move") {
+              curStart = origStart + deltaDays * dayMs;
+              curEnd = curStart + origDuration;
+            } else if (edge === "start") {
               curStart = Math.min(origEnd, origStart + deltaDays * dayMs);
             } else {
               curEnd = Math.max(origStart, origEnd + deltaDays * dayMs);
@@ -19659,8 +20591,12 @@ module.exports = class FlightClubMarkdown extends Plugin {
               bar.style.width = `${wPct(curStart, curEnd).toFixed(3)}%`;
             }
             const activeMs = edge === "start" ? curStart : curEnd;
-            dragPill.setText(`${edge === "start" ? "Старт" : "Дедлайн"}: ${msToUk(activeMs)}`);
-            if (dragPill.style) dragPill.style.left = `${xPct(activeMs).toFixed(3)}%`;
+            dragPill?.setText?.(
+              edge === "move"
+                ? `${msToUk(curStart)} → ${msToUk(curEnd)}`
+                : `${edge === "start" ? "Старт" : "Дедлайн"}: ${msToUk(activeMs)}`,
+            );
+            if (dragPill?.style) dragPill.style.left = `${xPct(edge === "move" ? curStart : activeMs).toFixed(3)}%`;
           };
 
           const onMove = (mv) => updatePreview(mv.clientX);
@@ -19669,17 +20605,33 @@ module.exports = class FlightClubMarkdown extends Plugin {
             win?.removeEventListener?.("pointerup", onUp);
             win?.removeEventListener?.("pointercancel", onUp);
             bar.classList?.remove?.("is-dragging");
-            dragPill.remove?.();
+            dragPill?.remove?.();
             if (!dragMoved) return;
-            const patch = edge === "start"
-              ? { "project-start": msToIso(curStart) }
-              : { "project-deadline": msToIso(curEnd) };
+            if (edge === "move" && curStart === origStart && curEnd === origEnd) return;
+            const fmObj = note.frontmatter && typeof note.frontmatter === "object" ? note.frontmatter : {};
+            const hasEnd = Object.hasOwn(fmObj, "project-end");
+            const hasDeadline = Object.hasOwn(fmObj, "project-deadline");
+            const patch = {};
+            if (edge === "move") {
+              patch["project-start"] = msToIso(curStart);
+              if (hasEnd || !hasDeadline) patch["project-end"] = msToIso(curEnd);
+              if (hasDeadline || !hasEnd) patch["project-deadline"] = msToIso(curEnd);
+            } else if (edge === "start") {
+              patch["project-start"] = msToIso(curStart);
+            } else {
+              if (hasEnd || !hasDeadline) patch["project-end"] = msToIso(curEnd);
+              if (hasDeadline || !hasEnd) patch["project-deadline"] = msToIso(curEnd);
+            }
             note.startMs = curStart;
             note.endMs = curEnd;
             const saved = await plugin.updateNoteFrontmatterDates(note.path, patch);
             if (saved) {
-              const fieldName = edge === "start" ? "project-start" : "project-deadline";
-              new Notice(`Оновлено ${fieldName}: ${msToUk(edge === "start" ? curStart : curEnd)}`);
+              if (edge === "move") {
+                new Notice(`Перенесено: ${msToUk(curStart)} → ${msToUk(curEnd)}`);
+              } else {
+                const fieldName = edge === "start" ? "project-start" : (hasEnd && !hasDeadline ? "project-end" : "project-deadline");
+                new Notice(`Оновлено ${fieldName}: ${msToUk(edge === "start" ? curStart : curEnd)}`);
+              }
               rebuild({ preserveViewport: true });
             } else {
               new Notice("Не вдалося оновити дату у властивостях нотатки.");
@@ -19693,6 +20645,11 @@ module.exports = class FlightClubMarkdown extends Plugin {
 
         startHandle.addEventListener("pointerdown", (ev) => beginEdgeDrag("start", ev));
         endHandle.addEventListener("pointerdown", (ev) => beginEdgeDrag("end", ev));
+        bar.addEventListener("pointerdown", (ev) => {
+          if (ev.button != null && ev.button !== 0) return;
+          if (ev.target === startHandle || ev.target === endHandle) return;
+          beginEdgeDrag("move", ev);
+        });
         bar.addEventListener("click", (ev) => {
           if (dragMoved) { dragMoved = false; return; }
           if (ev.target === startHandle || ev.target === endHandle) return;
@@ -20077,6 +21034,129 @@ module.exports = class FlightClubMarkdown extends Plugin {
           });
           bindHoverPreview(chip, u.path);
           chip.addEventListener("click", () => void openVaultPath(u.path));
+        }
+      }
+
+      // Bottom-left compact color-code legend + editable property/color popover (#31/#36)
+      const legendItems = activeColorProp === "status-project"
+        ? FC_GANTT_DEFAULT_STATUS_COLORS.map((s) => ({
+            key: s.code,
+            label: s.label,
+            color: /^#[0-9a-fA-F]{6}$/.test(String(customColorMap[s.code] || "")) ? customColorMap[s.code] : s.color,
+          }))
+        : distinctPropValues.slice(0, 14).map((val) => ({
+            key: val,
+            label: val,
+            color: propColorMap.get(val.toLowerCase()) || "#7C93A8",
+          }));
+
+      const legendWrap = ganttEl.createDiv({
+        cls: "fc-gantt-legend-wrap",
+        attr: { "data-fc-gantt-color-legend": "" },
+      });
+      const legendBtn = legendWrap.createEl("button", {
+        cls: "fc-gantt-color-legend" + (ganttLegendOpen ? " is-open" : ""),
+        attr: {
+          type: "button",
+          "data-fc-gantt-color-legend-btn": "",
+          "aria-expanded": String(ganttLegendOpen),
+          title: "Налаштувати колор-код та властивість кольорів",
+        },
+      });
+      legendBtn.createSpan({ text: activeColorProp, cls: "fc-gantt-legend-prop-tag" });
+      for (const li of legendItems.slice(0, 6)) {
+        const chip = legendBtn.createSpan({ cls: "fc-gantt-legend-mini-item" });
+        const dot = chip.createSpan({ cls: "fc-gantt-legend-dot" });
+        if (dot.style) dot.style.background = li.color;
+        chip.createSpan({ text: activeColorProp === "status-project" ? li.key : li.label.slice(0, 10), cls: "fc-gantt-legend-code" });
+      }
+      legendBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        ganttLegendOpen = !ganttLegendOpen;
+        renderGanttView();
+      });
+
+      if (ganttLegendOpen) {
+        const pop = legendWrap.createDiv({
+          cls: "fc-gantt-legend-popover",
+          attr: { "data-fc-gantt-legend-popover": "" },
+        });
+        const popHead = pop.createDiv({ cls: "fc-gantt-legend-pop-head" });
+        popHead.createSpan({ text: "Колор-код проєктів", cls: "fc-gantt-legend-pop-title" });
+        const resetBtn = popHead.createEl("button", {
+          text: "Скинути",
+          cls: "fc-zgraph-mini-pill",
+          attr: { type: "button", "data-fc-gantt-color-reset": "" },
+        });
+        resetBtn.addEventListener("click", () => {
+          plugin.vaultConfig.ganttColorCode = { property: "status-project" };
+          void plugin.persist?.().catch(() => {});
+          renderGanttView();
+        });
+
+        const propRow = pop.createDiv({ cls: "fc-gantt-legend-prop-row" });
+        propRow.createSpan({ text: "Властивість", cls: "fc-gantt-legend-field-lbl" });
+        const propSel = propRow.createEl("select", {
+          cls: "fc-gantt-legend-select",
+          attr: { "data-fc-gantt-color-prop": "" },
+        });
+        const tplKeys = typeof plugin.resolveProjectTemplatePropertyKeys === "function"
+          ? plugin.resolveProjectTemplatePropertyKeys()
+          : [];
+        const recordKeys = new Set([activeColorProp, "status-project", "project-accountable", ...tplKeys, "priority", "project-RESP", "tags"]);
+        for (const r of model?.rawRecords || []) {
+          if (!r.frontmatter) continue;
+          for (const k of Object.keys(r.frontmatter)) recordKeys.add(k);
+        }
+        for (const k of [...recordKeys].filter(Boolean).slice(0, 45)) {
+          const opt = propSel.createEl("option", { text: k, attr: { value: k } });
+          if (k === activeColorProp) opt.selected = true;
+        }
+        propSel.addEventListener("change", () => {
+          const nextProp = String(propSel.value || "status-project").trim() || "status-project";
+          const nextCfg = {
+            property: nextProp,
+            ...(nextProp === activeColorProp && Object.keys(customColorMap).length ? { colors: customColorMap } : {}),
+          };
+          plugin.vaultConfig.ganttColorCode = nextCfg;
+          void plugin.persist?.().catch(() => {});
+          renderGanttView();
+        });
+
+        const swList = pop.createDiv({ cls: "fc-gantt-legend-items" });
+        if (!legendItems.length) {
+          swList.createDiv({ text: `Немає значень для «${activeColorProp}»`, cls: "fc-zgraph-bar-label" });
+        } else {
+          for (const li of legendItems) {
+            const itemRow = swList.createEl("label", { cls: "fc-gantt-legend-item-row" });
+            const colorIn = itemRow.createEl("input", {
+              cls: "fc-gantt-legend-color-input",
+              attr: { type: "color", value: li.color, "data-fc-gantt-color-input": li.key },
+            });
+            colorIn.value = li.color;
+            itemRow.createSpan({ text: li.label, cls: "fc-gantt-legend-item-lbl" });
+            const applyColorUpdate = (persistNow) => {
+              const hex = String(colorIn.value || "").trim();
+              if (!/^#[0-9a-fA-F]{6}$/.test(hex)) return;
+              customColorMap[li.key] = hex;
+              plugin.vaultConfig.ganttColorCode = { property: activeColorProp, colors: { ...customColorMap } };
+              const bars = ganttEl.querySelectorAll?.(`[data-fc-color-key]`) || [];
+              const targetKeyLow = li.key.toLowerCase();
+              for (const b of bars) {
+                const bk = String(b.getAttribute?.("data-fc-color-key") || "").toLowerCase();
+                if (bk === targetKeyLow) {
+                  b.style?.setProperty?.("--fc-gantt-bar-color", hex);
+                  b.classList?.toggle?.("is-light-bar", fcIsLightHexColor(hex));
+                }
+              }
+              if (persistNow) {
+                void plugin.persist?.().catch(() => {});
+                renderGanttView();
+              }
+            };
+            colorIn.addEventListener("input", () => applyColorUpdate(false));
+            colorIn.addEventListener("change", () => applyColorUpdate(true));
+          }
         }
       }
 
@@ -22194,6 +23274,15 @@ module.exports = class FlightClubMarkdown extends Plugin {
     // 4. Graph & Gantt Chart Configuration
     const graphSection = wrap.createDiv({ cls: "fc-settings-section", attr: { "data-fc-settings-graph": "" } });
     graphSection.createEl("h3", { cls: "fc-settings-section-title", text: "Граф та Gantt Chart" });
+    const explorerSortSetting = graphSection.createEl("label", { cls: "fc-import-setting" });
+    const explorerSortCb = explorerSortSetting.createEl("input", { attr: { type: "checkbox", "data-fc-settings-explorer-sort": "" } });
+    explorerSortCb.checked = this.vaultConfig.explorerLetterSort !== false;
+    explorerSortSetting.createSpan({ text: "Файловий провідник: папки з літерами A–T вгорі та розділювач «Інше»" });
+    explorerSortCb.addEventListener("change", async () => {
+      this.vaultConfig.explorerLetterSort = explorerSortCb.checked;
+      await this.persist().catch(() => {});
+      this.renderFileExplorerBadges();
+    });
     const effGraphCfg = this.getEffectiveGraphConfig();
     const layoutName = GRAPH_LAYOUT_META[effGraphCfg.defaultLayout]?.label || "Гант";
     graphSection.createEl("p", {
@@ -22806,6 +23895,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
         pendingDelAll,
         bulkTrashBlockedAll.length,
         (this.recentSyncedEntries || []).map(r => r.path + ":" + r.status),
+        (this.vaultConfig?.structureAutoLog || []).map(l => `${l.id}:${Boolean(l.reverted)}`),
       ] : activeTab === "collab" ? [
         liveMode.state, liveMode.label, Boolean(this.liveModeChanging),
         Boolean(this.vaultConfig.liveHeroCollapsed), Boolean(this.vaultConfig.radarCollapsed),
@@ -23449,6 +24539,31 @@ module.exports = class FlightClubMarkdown extends Plugin {
                   else new Notice("Архівний файл не знайдено: " + item.backupPath);
                 },
               });
+            }
+          }
+          const structLog = Array.isArray(this.vaultConfig?.structureAutoLog) ? this.vaultConfig.structureAutoLog : [];
+          if (structLog.length > 0) {
+            const logDetails = cpBody.createEl("details", { cls: "fc-secondary-actions", attr: { "data-fc-structure-log": "" } });
+            logDetails.createEl("summary", { text: `Журнал змін структури (${structLog.length})` });
+            const sLogList = logDetails.createDiv({ cls: "fc-backup-list" });
+            for (const item of structLog.slice(0, 10)) {
+              const row = sLogList.createDiv({ cls: "fc-structure-log-row", attr: { "data-fc-structure-log-id": item.id } });
+              const when = item.at ? new Date(item.at).toLocaleTimeString("uk-UA", { hour: "2-digit", minute: "2-digit" }) : "";
+              const headTxt = `${when ? `${when} · ` : ""}${item.auto ? "Авто" : "Вручну"} · ${item.total || (item.summary?.length || 0)}`;
+              row.createSpan({ cls: "fc-structure-log-meta", text: headTxt });
+              if (item.summary?.length) {
+                row.createSpan({ cls: "fc-structure-log-desc", text: item.summary.slice(0, 2).join("; "), attr: { title: item.summary.join("\n") } });
+              }
+              if (!item.reverted) {
+                const rbBtn = row.createEl("button", {
+                  text: "Відкотити",
+                  cls: "fc-deck-btn fc-structure-log-rb",
+                  attr: { type: "button", "data-fc-structure-log-revert": item.id },
+                });
+                rbBtn.addEventListener("click", () => void this.rollbackStructureLogEntry(item.id));
+              } else {
+                row.createSpan({ cls: "fc-deck-badge", text: "Відкочено" });
+              }
             }
           }
           const footBtns = cpBody.createDiv({ cls: "fc-deck-grid" });
@@ -24624,9 +25739,24 @@ module.exports = class FlightClubMarkdown extends Plugin {
     }
   }
 
+  driveFilesLookup(filePath) {
+    if (!filePath || !this.driveFiles) return undefined;
+    const direct = this.driveFiles.get(filePath);
+    if (direct !== undefined) return direct;
+    const targetNfc = String(filePath).normalize("NFC");
+    const nfcHit = targetNfc !== filePath ? this.driveFiles.get(targetNfc) : undefined;
+    if (nfcHit !== undefined) return nfcHit;
+    if (typeof this.driveFiles.entries === "function") {
+      for (const [k, row] of this.driveFiles.entries()) {
+        if (String(k).normalize("NFC") === targetNfc) return row;
+      }
+    }
+    return undefined;
+  }
+
   driveBaselineFor(file) {
     if (!file || isSyncArchivePath(file.path)) return null;
-    const row = this.driveFiles?.get(file.path);
+    const row = this.driveFilesLookup(file.path);
     if (!row || row.kind === "platform") return null;
     if (this.vaultConfig?.pairedUserId && row.userId && row.userId !== this.vaultConfig.pairedUserId) return null;
     return row;
@@ -25233,6 +26363,9 @@ module.exports = class FlightClubMarkdown extends Plugin {
           updatedAt: response.json.updatedAt || null,
           updatedBy: response.json.updatedBy || null,
           plugins: response.json.plugins,
+          corePlugins: response.json.corePlugins || null,
+          coreConfigs: response.json.coreConfigs || null,
+          hotkeys: response.json.hotkeys || null,
         };
         if (this.alive) this.refreshDockViews();
         return this.teamPluginsCatalog;
@@ -25333,6 +26466,27 @@ module.exports = class FlightClubMarkdown extends Plugin {
           filterMode = fKey;
           for (const [k, b] of filterBtns) b.classList?.toggle?.("is-active", k === filterMode);
           renderList();
+        });
+      }
+
+      const envBox = root.createDiv({ cls: "fc-team-env-box", attr: { "data-fc-admax-team-env": "" } });
+      envBox.createDiv({ cls: "fc-team-env-title", text: "Синхронізація середовища Obsidian" });
+      const envDraft = {
+        corePlugins: Boolean(serverState?.corePlugins && Object.keys(serverState.corePlugins).length),
+        coreConfigs: Boolean(serverState?.coreConfigs && Object.keys(serverState.coreConfigs).length),
+        hotkeys: Boolean(serverState?.hotkeys && Object.keys(serverState.hotkeys).length),
+      };
+      for (const [envKey, envAttr, envText] of [
+        ["corePlugins", "data-fc-env-core-plugins", "Передати увімкнені Core Plugins (core-plugins.json)"],
+        ["coreConfigs", "data-fc-env-core-configs", "Передати безпечні налаштування Core Plugins (app, appearance, templates…)"],
+        ["hotkeys", "data-fc-env-hotkeys", "Передати гарячі клавіші (hotkeys.json)"],
+      ]) {
+        const rowLbl = envBox.createEl("label", { cls: "fc-team-env-row" });
+        const envCb = rowLbl.createEl("input", { attr: { type: "checkbox", [envAttr]: "" } });
+        envCb.checked = envDraft[envKey];
+        rowLbl.createSpan({ text: envText });
+        envCb.addEventListener("change", () => {
+          envDraft[envKey] = Boolean(envCb.checked);
         });
       }
 
@@ -25468,6 +26622,20 @@ module.exports = class FlightClubMarkdown extends Plugin {
               ...(entry.syncConfig && cleanConfig !== undefined ? { dataJson: cleanConfig } : {}),
             });
           }
+          let corePluginsPayload = null;
+          let coreConfigsPayload = null;
+          let hotkeysPayload = null;
+          if ((envDraft.corePlugins || envDraft.coreConfigs) && typeof FC_TEAM_PLUGINS.readCorePluginsSnapshot === "function") {
+            const snap = await FC_TEAM_PLUGINS.readCorePluginsSnapshot(this.app);
+            if (envDraft.corePlugins && snap.corePlugins) corePluginsPayload = snap.corePlugins;
+            if (envDraft.coreConfigs && snap.coreConfigs) coreConfigsPayload = snap.coreConfigs;
+            strippedTotal += snap.strippedKeysCount || 0;
+          }
+          if (envDraft.hotkeys && typeof FC_TEAM_PLUGINS.readHotkeysSnapshot === "function") {
+            const hkSnap = await FC_TEAM_PLUGINS.readHotkeysSnapshot(this.app);
+            if (hkSnap.hotkeys) hotkeysPayload = hkSnap.hotkeys;
+          }
+
           const res = await this.timedSiteRequest({
             url: SITE + "/m/obsidian-sync?obsidian=team-plugins-v1",
             method: "POST",
@@ -25475,6 +26643,9 @@ module.exports = class FlightClubMarkdown extends Plugin {
             body: JSON.stringify({
               expectedRevision: this.teamPluginsCatalog?.revision || null,
               plugins: payloadPlugins,
+              corePlugins: corePluginsPayload,
+              coreConfigs: coreConfigsPayload,
+              hotkeys: hotkeysPayload,
             }),
             throw: false,
           }, 20_000);
@@ -25486,6 +26657,9 @@ module.exports = class FlightClubMarkdown extends Plugin {
             updatedAt: res.json.updatedAt || null,
             updatedBy: res.json.updatedBy || this.vaultConfig?.pairedUser || "ADMAX",
             plugins: res.json.plugins || payloadPlugins,
+            corePlugins: res.json.corePlugins || null,
+            coreConfigs: res.json.coreConfigs || null,
+            hotkeys: res.json.hotkeys || null,
           };
           this.teamPluginsRefreshTick = (this.teamPluginsRefreshTick || 0) + 1;
           this.refreshDockViews();
@@ -25522,6 +26696,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       const root = modal.contentEl.createDiv({ cls: "fc-team-plugins-modal", attr: { "data-fc-team-plugins-installer": "" } });
       const statusEl = root.createEl("p", { cls: "fc-sync-status", text: "Завантажуємо спільний список плагінів…", attr: { role: "status" } });
       const topActions = root.createDiv({ cls: "fc-team-plugins-toolbar" });
+      const envBox = root.createDiv({ cls: "fc-team-env-box", attr: { "data-fc-team-env-installer": "" } });
       const listEl = root.createDiv({ cls: "fc-team-plugins-list" });
       const footerActions = root.createDiv({ cls: "fc-conflict-actions" });
       const refreshBtn = footerActions.createEl("button", { text: "Оновити статус", cls: "fc-deck-btn", attr: { type: "button" } });
@@ -25555,6 +26730,9 @@ module.exports = class FlightClubMarkdown extends Plugin {
         const installed = await FC_TEAM_PLUGINS.listInstalledPlugins(this.app);
         if (!this.alive || this.dialog !== modal) return;
         const catalogPlugins = this.teamPluginsCatalog?.plugins || [];
+        const catalogCorePlugins = this.teamPluginsCatalog?.corePlugins || null;
+        const catalogCoreConfigs = this.teamPluginsCatalog?.coreConfigs || null;
+        const catalogHotkeys = this.teamPluginsCatalog?.hotkeys || null;
         const isMobile = Boolean(Platform?.isMobile || Platform?.isMobileApp);
         const state = FC_TEAM_PLUGINS.computeTeamPluginStatus({
           teamPlugins: catalogPlugins,
@@ -25563,10 +26741,85 @@ module.exports = class FlightClubMarkdown extends Plugin {
         });
 
         clearBox(topActions);
+        clearBox(envBox);
         clearBox(listEl);
 
+        const sharedCommunityConfigs = state.rows
+          .filter((r) => (r.status === "installed_enabled" || r.status === "installed_disabled") && r.syncConfig && r.dataJson !== undefined);
+        const hasCorePlugins = Boolean(catalogCorePlugins && Object.keys(catalogCorePlugins).length);
+        const hasCoreConfigs = Boolean(catalogCoreConfigs && Object.keys(catalogCoreConfigs).length);
+        const hasHotkeys = Boolean(catalogHotkeys && Object.keys(catalogHotkeys).length);
+        const hasAnyEnv = hasCorePlugins || hasCoreConfigs || hasHotkeys || sharedCommunityConfigs.length > 0;
+        if (envBox.style) envBox.style.display = hasAnyEnv ? "" : "none";
+
+        if (hasAnyEnv) {
+          envBox.createDiv({ cls: "fc-team-env-title", text: "Синхронізація середовища команди" });
+          const envPick = {
+            corePlugins: hasCorePlugins,
+            coreConfigs: hasCoreConfigs,
+            hotkeys: hasHotkeys,
+            communityConfigs: sharedCommunityConfigs.length > 0,
+          };
+          const envOpts = [];
+          if (hasCorePlugins) {
+            envOpts.push(["corePlugins", "data-fc-install-env-core-plugins", `Core Plugins (${Object.keys(catalogCorePlugins).length})`]);
+          }
+          if (hasCoreConfigs) {
+            envOpts.push(["coreConfigs", "data-fc-install-env-core-configs", `Налаштування Core Plugins (${Object.keys(catalogCoreConfigs).length} файл.)`]);
+          }
+          if (hasHotkeys) {
+            envOpts.push(["hotkeys", "data-fc-install-env-hotkeys", `Гарячі клавіші (${Object.keys(catalogHotkeys).length} команд)`]);
+          }
+          if (sharedCommunityConfigs.length) {
+            envOpts.push(["communityConfigs", "data-fc-install-env-community-configs", `Налаштування Community Plugins (${sharedCommunityConfigs.length})`]);
+          }
+          for (const [k, attrName, txt] of envOpts) {
+            const lbl = envBox.createEl("label", { cls: "fc-team-env-row" });
+            const cb = lbl.createEl("input", { attr: { type: "checkbox", [attrName]: "" } });
+            cb.checked = envPick[k];
+            lbl.createSpan({ text: txt });
+            cb.addEventListener("change", () => { envPick[k] = Boolean(cb.checked); });
+          }
+          if (typeof FC_TEAM_PLUGINS.applyTeamWorkspaceSettings === "function") {
+            const applyEnvBtn = envBox.createEl("button", {
+              text: "Застосувати налаштування середовища",
+              cls: "fc-deck-btn",
+              attr: { type: "button", "data-fc-apply-team-env": "" },
+            });
+            applyEnvBtn.addEventListener("click", async () => {
+              applyEnvBtn.disabled = true;
+              try {
+                const res = await FC_TEAM_PLUGINS.applyTeamWorkspaceSettings(this.app, {
+                  corePlugins: envPick.corePlugins ? catalogCorePlugins : null,
+                  coreConfigs: envPick.coreConfigs ? catalogCoreConfigs : null,
+                  hotkeys: envPick.hotkeys ? catalogHotkeys : null,
+                  communityConfigs: envPick.communityConfigs ? sharedCommunityConfigs : null,
+                });
+                const appliedParts = [];
+                if (res.corePluginsApplied) appliedParts.push("Core Plugins");
+                if (res.coreConfigsApplied.length) appliedParts.push(`Core Configs (${res.coreConfigsApplied.length})`);
+                if (res.hotkeysApplied) appliedParts.push("Hotkeys");
+                if (res.communityApplied.length) appliedParts.push(`Community (${res.communityApplied.length})`);
+                new Notice(
+                  appliedParts.length
+                    ? `Застосовано: ${appliedParts.join(", ")}` + (res.backups.length ? " (резерви .fc-backup.json збережено)" : "")
+                    : "Нічого не обрано для застосування.",
+                );
+              } catch (err) {
+                new Notice(err instanceof Error ? err.message : "Не вдалося застосувати налаштування середовища.");
+              } finally {
+                applyEnvBtn.disabled = false;
+              }
+            });
+          }
+        }
+
         if (!state.rows.length) {
-          statusEl.setText("ADMAX ще не додав жодного плагіна до спільного списку.");
+          statusEl.setText(
+            hasAnyEnv
+              ? "ADMAX опублікував налаштування середовища команди (список Community Plugins порожній)."
+              : "ADMAX ще не додав жодного плагіна до спільного списку.",
+          );
           return;
         }
         statusEl.setText(

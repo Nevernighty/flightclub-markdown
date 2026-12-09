@@ -57,6 +57,8 @@ const BINARY_EXTS = new Set(["png", "jpg", "jpeg", "webp", "gif", "avif", "svg",
 const EXCLUDED = /\.(?:js|cjs|mjs|html?|css|exe|dll|ps1|bat|cmd|sh|lnk|desktop)$/i;
 const RESERVED_LOCAL_ROOT = /^(?:(?:(?:інше|other)\/)?(?:(?:00\s+)?(?:FlightClub Shared|FlightClub Platform|FlightClub Sync Archive)|00\s+FlightClub)(?=\/|$)|\.obsidian|\.trash|\.git|\.makemd|\.space)(?:\/|$)/iu;
 const IGNORED_LOCAL_FILE = /(?:^|\/)(?:\.DS_Store|Thumbs\.db|desktop\.ini|~\$[^/]+|[^/]+\.(?:tmp|part|crdownload|bak))$/i;
+const nfc = s => String(s || "").normalize("NFC");
+const nfcKey = s => nfc(s).toLowerCase();
 
 const MD5_SHIFTS = [
   7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
@@ -740,7 +742,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
   function importPrefix(loaded, remoteFiles, localPaths) {
     const preferred = getLocalRoot();
     if (preferred) {
-      if (!validPath(preferred) || RESERVED_LOCAL_ROOT.test(preferred)) throw syncError("REVISION_CONFLICT");
+      if (!validPath(nfc(preferred)) || RESERVED_LOCAL_ROOT.test(preferred)) throw syncError("REVISION_CONFLICT");
       return preferred;
     }
     // Modern letter-prefix Vault layout (A - ADMINISTRATIVE .. T - TECHNICAL) always lives at Obsidian Vault root "".
@@ -772,10 +774,11 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     const listing = await manifest(identity);
     const files = listing.files.filter(copyable);
     const loaded = vault.getAllLoadedFiles();
-    const localPaths = new Set(loaded.filter(file => file instanceof TFile && !RESERVED_LOCAL_ROOT.test(file.path)).map(file => file.path));
+    const localFilesList = loaded.filter(file => file instanceof TFile && !RESERVED_LOCAL_ROOT.test(file.path));
+    const localPaths = new Set(localFilesList.map(file => nfc(file.path)));
     const prefix = importPrefix(loaded, files, localPaths);
-    const start = prefix ? prefix + "/" : "";
-    const matches = files.filter(file => localPaths.has(start + file.path)).length;
+    const start = prefix ? nfc(prefix) + "/" : "";
+    const matches = files.filter(file => localPaths.has(start + nfc(file.path))).length;
     return { available: files.length, matches, partial: Boolean(listing.partial), canEdit: listing.canEdit === true,
       source: driveSource(listing, prefix) };
   }
@@ -787,15 +790,18 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     const remoteFiles = listing.files.filter(copyable);
     const loaded = vault.getAllLoadedFiles();
     const tfiles = loaded.filter(file => file instanceof TFile);
-    const localPaths = new Set(tfiles.filter(file => !RESERVED_LOCAL_ROOT.test(file.path)).map(file => file.path));
+    const diskPathByNfc = new Map(tfiles.filter(f => !RESERVED_LOCAL_ROOT.test(f.path)).map(f => [nfcKey(f.path), f.path]));
+    const localPaths = new Set(tfiles.filter(file => !RESERVED_LOCAL_ROOT.test(file.path)).map(file => nfc(file.path)));
     const prefix = importPrefix(loaded, remoteFiles, localPaths);
     const start = prefix ? prefix + "/" : "";
+    const startNfc = nfc(start);
 
     const trackedDriveById = new Map();
     for (const [path, row] of entries) {
-      if (path.startsWith(start) && row?.userId === identity.userId && row.kind !== "platform" &&
-          row.bindingRevision === listing.bindingRevision && localPaths.has(path)) {
-        trackedDriveById.set(row.fileId, { path, row });
+      const pathNfc = nfc(path);
+      if (pathNfc.startsWith(startNfc) && row?.userId === identity.userId && row.kind !== "platform" &&
+          row.bindingRevision === listing.bindingRevision && (localPaths.has(pathNfc) || diskPathByNfc.has(nfcKey(path)))) {
+        trackedDriveById.set(row.fileId, { path: diskPathByNfc.get(nfcKey(path)) || path, row });
       }
     }
 
@@ -805,18 +811,19 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
       if (seenDrive.has(file.id)) continue;
       seenDrive.add(file.id);
       const tracked = trackedDriveById.get(file.id);
-      const directPath = start + file.path;
-      const localPath = tracked?.path ?? (localPaths.has(directPath) ? directPath : null);
+      const directPath = startNfc + nfc(file.path);
+      const diskMatchPath = diskPathByNfc.get(nfcKey(directPath)) || null;
+      const localPath = tracked?.path ?? (localPaths.has(directPath) ? (diskMatchPath || directPath) : diskMatchPath);
       if (!localPath) {
         driveMissing++;
         continue;
       }
       matches++;
-      const known = tracked?.row ?? lookup(localPath);
+      const known = tracked?.row ?? lookup(localPath) ?? lookup(directPath);
       if (!known || known.userId !== identity.userId) driveUntracked++;
       else if (known.bindingRevision !== listing.bindingRevision || (file.revision?.version && known.version !== file.revision.version)) driveOutdated++;
-      else if (known.sourcePath && known.sourcePath !== file.path) driveRenamed++;
-      else if (localPath !== directPath) localStructureMoves++;
+      else if (known.sourcePath && nfc(known.sourcePath) !== nfc(file.path)) driveRenamed++;
+      else if (nfcKey(localPath) !== nfcKey(directPath)) localStructureMoves++;
     }
 
     let platformLegacyNames = 0, platformLegacySchema = 0, platformUnboundOrOld = 0, platformOutdatedFiles = 0, platformMissing = 0, platformLocalTotal = 0;
@@ -952,6 +959,29 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
       return [];
     });
     const disk = new Map(loaded.map(file => [file.path.normalize("NFC").toLowerCase(), file.path]));
+    const entryByNfcKey = new Map();
+    for (const [ep, row] of entries) {
+      const ek = nfcKey(ep);
+      if (!entryByNfcKey.has(ek)) entryByNfcKey.set(ek, row);
+    }
+    const findLocalEntry = p => {
+      if (!p) return null;
+      const direct = vault.getAbstractFileByPath(p);
+      if (direct) return direct;
+      const mapped = disk.get(nfcKey(p));
+      return mapped ? vault.getAbstractFileByPath(mapped) : null;
+    };
+    const lookupNfc = p => {
+      if (!p) return lookup(p);
+      const direct = lookup(p);
+      if (direct !== undefined) return direct;
+      const mapped = disk.get(nfcKey(p));
+      if (mapped) {
+        const viaDisk = lookup(mapped);
+        if (viaDisk !== undefined) return viaDisk;
+      }
+      return entryByNfcKey.get(nfcKey(p));
+    };
     const trackedPaths = new Map();
     for (const [path,row] of entries) {
       if (!path.startsWith(start) || row?.userId !== identity.userId || row.kind === "platform" || !existingPaths.has(path)) continue;
@@ -1939,15 +1969,17 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
       if (!distinct.has(key)) distinct.set(key, file);
     }
     const remoteFiles = [...distinct.values()];
-    const remoteFolders = listing.files.filter(f => f && f.kind === "folder" && ID.test(f.id) && !f.blocked && !f.ignored && !f.pathAmbiguous && validPath(f.path));
+    const remoteFolders = listing.files.filter(f => f && f.kind === "folder" && ID.test(f.id) && !f.blocked && !f.ignored && !f.pathAmbiguous && validPath(nfc(f.path)));
     const existingFilesList = loaded.filter(file => file instanceof TFile);
     const existingPaths = new Set(existingFilesList.filter(file => !RESERVED_LOCAL_ROOT.test(file.path)).map(file => file.path));
     const prefix = importPrefix(loaded, remoteFiles, existingPaths);
 
     const joinPrefix = rel => prefix ? prefix + "/" + rel : rel;
     const stripPrefix = fullPath => {
-      if (!prefix) return fullPath;
-      return fullPath.startsWith(prefix + "/") ? fullPath.slice(prefix.length + 1) : null;
+      const nfcFull = nfc(fullPath);
+      if (!prefix) return nfcFull;
+      const nfcPrefix = nfc(prefix);
+      return nfcFull.startsWith(nfcPrefix + "/") ? nfcFull.slice(nfcPrefix.length + 1) : null;
     };
     const isReservedSystemPath = fullPath => RESERVED_LOCAL_ROOT.test(fullPath);
 
@@ -2003,8 +2035,33 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     const remoteById = new Map(files.map(file => [file.id, file]));
     const remoteByLocalKey = new Map(files.map(file => [joinPrefix(file.path).normalize("NFC").toLowerCase(), file]));
     const allSeenRemoteIds = new Set(listing.files.map(file => file?.id).filter(Boolean));
+    // Note: findLocalEntry & lookupNfc are placed below disk/entryByNfcKey inside sync().
+    // Keep tracked NFD entries normalized when comparing paths.
 
     const disk = new Map(loaded.map(file => [file.path.normalize("NFC").toLowerCase(), file.path]));
+    const entryByNfcKey = new Map();
+    for (const [ep, row] of entries) {
+      const ek = nfcKey(ep);
+      if (!entryByNfcKey.has(ek)) entryByNfcKey.set(ek, row);
+    }
+    const findLocalEntry = p => {
+      if (!p) return null;
+      const direct = vault.getAbstractFileByPath(p);
+      if (direct) return direct;
+      const mapped = disk.get(nfcKey(p));
+      return mapped ? vault.getAbstractFileByPath(mapped) : null;
+    };
+    const lookupNfc = p => {
+      if (!p) return lookup(p);
+      const direct = lookup(p);
+      if (direct !== undefined) return direct;
+      const mapped = disk.get(nfcKey(p));
+      if (mapped) {
+        const viaDisk = lookup(mapped);
+        if (viaDisk !== undefined) return viaDisk;
+      }
+      return entryByNfcKey.get(nfcKey(p));
+    };
     const dirs = new Map();
     function ensureFolder(folderPath) {
       if (!folderPath) return Promise.resolve();
@@ -2055,7 +2112,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     }
     async function writeLocalBytes(localPath, bytesBuffer, textFile) {
       markInternalPath(localPath);
-      const existing = vault.getAbstractFileByPath(localPath);
+      const existing = findLocalEntry(localPath);
       if (existing instanceof TFile) {
         if (textFile && typeof vault.process === "function") {
           const incoming = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytesBuffer);
@@ -2068,7 +2125,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
           await vault.createBinary(localPath, bytesBuffer);
           disk.set(localPath.normalize("NFC").toLowerCase(), localPath);
         }
-        return vault.getAbstractFileByPath(localPath) || existing;
+        return findLocalEntry(localPath) || existing;
       }
       await ensureFolder(localPath.split("/").slice(0, -1).join("/"));
       const created = await vault.createBinary(localPath, bytesBuffer);
@@ -2210,26 +2267,26 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
       if (!move?.fileId || !move?.newPath) continue;
       const remote = remoteById.get(move.fileId);
       const relTarget = stripPrefix(move.newPath);
-      const targetFile = vault.getAbstractFileByPath(move.newPath);
+      const targetFile = findLocalEntry(move.newPath);
       if (!remote) {
         // Keep queued move when listing is partial so a truncated scan never drops user renames.
         if (!listing.partial) removeMoveOp(move);
         continue;
       }
-      if (!relTarget || !validPath(relTarget) || !(targetFile instanceof TFile) || isReservedSystemPath(move.newPath)) {
+      if (!relTarget || !validPath(nfc(relTarget)) || !(targetFile instanceof TFile) || isReservedSystemPath(move.newPath)) {
         removeMoveOp(move);
         continue;
       }
       const desiredOldPath = joinPrefix(remote.path);
-      if (desiredOldPath === move.newPath) {
+      if (nfcKey(desiredOldPath) === nfcKey(move.newPath) && desiredOldPath === move.newPath) {
         removeMoveOp(move);
         continue;
       }
       effectiveMoveById.set(remote.id, {
         fileId: remote.id,
         oldPath: desiredOldPath,
-        newPath: move.newPath,
-        relTarget,
+        newPath: targetFile.path || move.newPath,
+        relTarget: nfc(relTarget),
         rawMove: move,
       });
     }
@@ -2238,21 +2295,21 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
         if (effectiveMoveById.has(file.id)) continue;
         const desiredPath = joinPrefix(file.path);
         // If a canonical file already exists at desiredPath on disk, do NOT synthesize a conflicting move from a stale tracker.
-        if (vault.getAbstractFileByPath(desiredPath) instanceof TFile) continue;
-        const trackedList = (trackedById.get(file.id) || []).filter(([p]) => vault.getAbstractFileByPath(p) instanceof TFile);
+        if (findLocalEntry(desiredPath) instanceof TFile) continue;
+        const trackedList = (trackedById.get(file.id) || []).filter(([p]) => findLocalEntry(p) instanceof TFile);
         if (trackedList.length !== 1) continue;
         const [localCurrentPath, localBase] = trackedList[0];
-        if (!localCurrentPath || localCurrentPath === desiredPath) continue;
+        if (!localCurrentPath || nfcKey(localCurrentPath) === nfcKey(desiredPath)) continue;
         // If localBase.sourcePath === file.path (or no sourcePath), Drive did NOT move the file — the user moved it locally!
-        const driveDidNotMove = !localBase?.sourcePath || localBase.sourcePath === file.path;
+        const driveDidNotMove = !localBase?.sourcePath || nfc(localBase.sourcePath) === nfc(file.path);
         if (!driveDidNotMove) continue;
         const relTarget = stripPrefix(localCurrentPath);
-        if (!relTarget || !validPath(relTarget) || isReservedSystemPath(localCurrentPath)) continue;
+        if (!relTarget || !validPath(nfc(relTarget)) || isReservedSystemPath(localCurrentPath)) continue;
         effectiveMoveById.set(file.id, {
           fileId: file.id,
           oldPath: desiredPath,
           newPath: localCurrentPath,
-          relTarget,
+          relTarget: nfc(relTarget),
           rawMove: null,
         });
       }
@@ -2263,7 +2320,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     const missingRemoteFiles = files.filter(file => {
       if (effectiveMoveById.has(file.id) || pendingDeleteIds.has(file.id)) return false;
       const desiredPath = joinPrefix(file.path);
-      return !(vault.getAbstractFileByPath(desiredPath) instanceof TFile);
+      return !(findLocalEntry(desiredPath) instanceof TFile);
     });
     if (missingRemoteFiles.length > 0) {
       const missingById = new Map(missingRemoteFiles.map(f => [f.id, f]));
@@ -2362,14 +2419,14 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
       if (opKind === "rename_folder" && op.oldPath && op.newPath) {
         const relOld = stripPrefix(op.oldPath);
         const relNew = stripPrefix(op.newPath);
-        const targetFolder = vault.getAbstractFileByPath(op.newPath);
+        const targetFolder = findLocalEntry(op.newPath);
         if (relOld && !relNew && targetFolder instanceof TFolder && !isReservedSystemPath(op.newPath)) {
           // v1.17.6: a folder dragged out of the sync root is not a Drive move. Drive stays as it is and the
           // files are not downloaded back into the root (that produced the duplicated folders).
           counts.deferred++;
           emit("deferred", null, op.newPath, { reason: "moved_outside_sync_root", fromPath: op.oldPath, folder: true });
         }
-        if (!relNew || !validPath(relNew) || !(targetFolder instanceof TFolder) || isReservedSystemPath(op.newPath) || relOld === relNew) {
+        if (!relNew || !validPath(nfc(relNew)) || !(targetFolder instanceof TFolder) || isReservedSystemPath(op.newPath) || relOld === relNew) {
           removeFolderOp(op);
           continue;
         }
@@ -2377,12 +2434,12 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
           || (relOld && remoteFolderByRelKey.get(relOld.normalize("NFC").toLowerCase()))
           || (folderMap.get(op.oldPath)?.folderId && remoteFolderById.get(folderMap.get(op.oldPath).folderId))
           || (folderMap.get(op.newPath)?.folderId && remoteFolderById.get(folderMap.get(op.newPath).folderId));
-        validFolderOps.push({ ...op, rawOp: op, kind: "rename_folder", relOld, relNew, folderId: remoteFolder?.id || op.folderId || null, remoteFolder });
+        validFolderOps.push({ ...op, rawOp: op, kind: "rename_folder", relOld: relOld ? nfc(relOld) : relOld, relNew: nfc(relNew), folderId: remoteFolder?.id || op.folderId || null, remoteFolder });
       } else if (opKind === "create_folder" && op.path) {
         const relNew = stripPrefix(op.path);
-        const targetFolder = vault.getAbstractFileByPath(op.path);
+        const targetFolder = findLocalEntry(op.path);
         const FORBIDDEN_FOLDER_RE = /^(?:(?:(?:інше|other)\/)?(?:00\s+)?(?:FlightClub Platform|FlightClub Shared|FlightClub Sync Archive)|Майно|Люди|Події|Приховані)(?:\/|$)/iu;
-        if (!relNew || !validPath(relNew) || !(targetFolder instanceof TFolder) || isReservedSystemPath(op.path) || FORBIDDEN_FOLDER_RE.test(relNew)) {
+        if (!relNew || !validPath(nfc(relNew)) || !(targetFolder instanceof TFolder) || isReservedSystemPath(op.path) || FORBIDDEN_FOLDER_RE.test(relNew)) {
           removeFolderOp(op);
           continue;
         }
@@ -2390,10 +2447,10 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
           removeFolderOp(op);
           continue;
         }
-        validFolderOps.push({ ...op, rawOp: op, kind: "create_folder", relNew });
+        validFolderOps.push({ ...op, rawOp: op, kind: "create_folder", relNew: nfc(relNew) });
       } else if (opKind === "delete_folder" && op.path) {
         const relOld = stripPrefix(op.path);
-        const stillExists = vault.getAbstractFileByPath(op.path) instanceof TFolder;
+        const stillExists = findLocalEntry(op.path) instanceof TFolder;
         if (stillExists || !relOld) {
           removeFolderOp(op);
           continue;
@@ -2405,7 +2462,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
           removeFolderOp(op);
           continue;
         }
-        validFolderOps.push({ ...op, rawOp: op, kind: "delete_folder", relOld, folderId: remoteFolder.id, remoteFolder });
+        validFolderOps.push({ ...op, rawOp: op, kind: "delete_folder", relOld: nfc(relOld), folderId: remoteFolder.id, remoteFolder });
       } else {
         removeFolderOp(op);
       }
@@ -2607,7 +2664,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
       for (const move of effectiveMoveById.values()) {
         if (!shouldContinue()) break;
         const remote = remoteById.get(move.fileId);
-        const targetFile = vault.getAbstractFileByPath(move.newPath);
+        const targetFile = findLocalEntry(move.newPath);
         if (!remote || !(targetFile instanceof TFile)) {
           if (move.rawMove) removeMoveOp(move.rawMove);
           continue;
@@ -2617,9 +2674,9 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
           if (move.rawMove) removeMoveOp(move.rawMove);
           continue;
         }
-        const baseline = lookup(move.newPath) || lookup(move.oldPath) || (trackedById.get(remote.id)?.[0]?.[1]) || null;
+        const baseline = lookupNfc(move.newPath) || lookupNfc(move.oldPath) || (trackedById.get(remote.id)?.[0]?.[1]) || null;
         // Abort only if Drive itself moved the file to a different path since baseline was recorded!
-        if (baseline?.sourcePath && baseline.sourcePath !== remote.path) {
+        if (baseline?.sourcePath && nfc(baseline.sourcePath) !== nfc(remote.path)) {
           if (move.rawMove) removeMoveOp(move.rawMove);
           continue;
         }
@@ -2721,7 +2778,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     for (const file of files) {
       if (!shouldContinue() || handledMoveIds.has(file.id) || deferredStructureIds.has(file.id)) continue;
       const desiredPath = joinPrefix(file.path);
-      const trackedList = (trackedById.get(file.id) || []).filter(([p]) => vault.getAbstractFileByPath(p) instanceof TFile);
+      const trackedList = (trackedById.get(file.id) || []).filter(([p]) => findLocalEntry(p) instanceof TFile);
       if (trackedList.length > 1) {
         counts.conflicts++;
         emit("conflict", file, desiredPath, { reason: "duplicate_binding" });
@@ -2730,22 +2787,22 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
       let [oldPath, oldBase] = trackedList[0] || [];
       if (!oldPath && structureMode === "revert") {
         const revCand = revertCandidatesById.get(file.id);
-        if (revCand?.newPath && vault.getAbstractFileByPath(revCand.newPath) instanceof TFile) {
+        if (revCand?.newPath && findLocalEntry(revCand.newPath) instanceof TFile) {
           oldPath = revCand.newPath;
-          oldBase = lookup(oldPath) || lookup(desiredPath) || null;
+          oldBase = lookupNfc(oldPath) || lookupNfc(desiredPath) || null;
         }
       }
-      if (!oldPath || oldPath === desiredPath) continue;
+      if (!oldPath || nfc(oldPath) === nfc(desiredPath)) continue;
       // CRITICAL: Only treat as a Drive-side move if Drive's path actually changed from oldBase.sourcePath
       // (or if user explicitly requested structureMode === "revert")!
-      if (structureMode !== "revert" && (!oldBase?.sourcePath || oldBase.sourcePath === file.path)) {
+      if (structureMode !== "revert" && (!oldBase?.sourcePath || nfc(oldBase.sourcePath) === nfc(file.path))) {
         deferredStructureIds.add(file.id);
         deferredStructureLocalPaths.add(oldPath);
         counts.deferred++;
         emit("deferred_structure", file, oldPath, { reason: "local_structure_pending" });
         continue;
       }
-      const oldFile = vault.getAbstractFileByPath(oldPath);
+      const oldFile = findLocalEntry(oldPath);
       if (!(oldFile instanceof TFile)) continue;
       if (isEditorDirty(oldFile)) {
         counts.deferred++;
@@ -2768,7 +2825,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
         try {
           const localBytes = await vault.readBinary(oldFile);
           const localHash = await hashBytes(localBytes);
-          const displaced = vault.getAbstractFileByPath(desiredPath);
+          const displaced = findLocalEntry(desiredPath);
           if (displaced instanceof TFile) {
             const dispBytes = await vault.readBinary(displaced);
             const dispHash = await hashBytes(dispBytes);
@@ -2921,14 +2978,15 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
         continue;
       }
       const localPath = joinPrefix(file.path);
-      if (!validPath(localPath)) {
+      if (!validPath(nfc(localPath))) {
         counts.conflicts++;
         emit("conflict", file, localPath, { reason: "path_collision" });
         continue;
       }
-      const knownRaw = lookup(localPath);
+      const existing = findLocalEntry(localPath);
+      const trackKeyPath = existing instanceof TFile ? existing.path : localPath;
+      const knownRaw = lookupNfc(trackKeyPath) || lookupNfc(localPath);
       const known = knownRaw?.userId === identity.userId && knownRaw.kind !== "platform" && knownRaw.fileId === file.id ? knownRaw : null;
-      const existing = vault.getAbstractFileByPath(localPath);
       if (known && existing instanceof TFile && deleteByFileId.delete(file.id)) {
         consumeDelete(file.id);
       }
@@ -2947,14 +3005,14 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
       ) {
         const remoteSha = known.remoteSha256 || known.sha256;
         if (known.bindingRevision !== listing.bindingRevision || known.canEdit !== Boolean(listing.canEdit) || known.sourcePath !== file.path || known.remoteSha256 !== remoteSha) {
-          remember(localPath, { ...known, remoteSha256: remoteSha, bindingRevision: listing.bindingRevision, canEdit: Boolean(listing.canEdit), sourcePath: file.path });
+          remember(trackKeyPath, { ...known, remoteSha256: remoteSha, bindingRevision: listing.bindingRevision, canEdit: Boolean(listing.canEdit), sourcePath: file.path });
         }
         counts.unchanged++;
         counts.fastSkipped++;
-        emit("unchanged", file, localPath, { fast: true });
+        emit("unchanged", file, trackKeyPath, { fast: true });
         continue;
       }
-      deltaFiles.push({ file, localPath });
+      deltaFiles.push({ file, localPath: trackKeyPath });
     }
 
     const trashBatchAllowed = deleteByFileId.size <= 10 || allowBulkTrash;
@@ -2966,9 +3024,9 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
         report(finished, deltaFiles.length, "drive", localPath);
         try {
           sameIdentity(identity);
-          const knownRaw = lookup(localPath);
+          const existing = findLocalEntry(localPath);
+          const knownRaw = lookupNfc(localPath);
           const known = knownRaw?.userId === identity.userId && knownRaw.kind !== "platform" && knownRaw.fileId === file.id ? knownRaw : null;
-          const existing = vault.getAbstractFileByPath(localPath);
           const delIntent = deleteByFileId.get(file.id);
 
           if (existing && !(existing instanceof TFile)) {
@@ -3549,7 +3607,13 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
           emit("deferred", null, trackedPath, { reason: "open_editor" });
           continue;
         }
-        step4Candidates.push({ trackedPath, row, existing });
+        const existingNfc = findLocalEntry(trackedPath);
+        if (existingNfc instanceof TFile && isEditorDirty(existingNfc)) {
+          counts.deferred++;
+          emit("deferred", null, trackedPath, { reason: "open_editor" });
+          continue;
+        }
+        step4Candidates.push({ trackedPath, row, existing: existingNfc || existing });
       }
       if (step4Candidates.length > 1 && !bindingTransition) {
         let probeIdx = 0;
@@ -3693,18 +3757,18 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
         if (isReservedSystemPath(file.path) || IGNORED_LOCAL_FILE.test(file.path)) continue;
         if (deferredStructureLocalPaths.has(file.path)) continue;
         const rel = stripPrefix(file.path);
-        if (!rel || !validPath(rel) || EXCLUDED.test(file.path) || /\.zip$/i.test(file.path) || /(?:^|\/)FlightClub Canvas — .*\.canvas$/i.test(file.path)) continue;
+        if (!rel || !validPath(nfc(rel)) || EXCLUDED.test(file.path) || /\.zip$/i.test(file.path) || /(?:^|\/)FlightClub Canvas — .*\.canvas$/i.test(file.path)) continue;
         if (isLegacyPlatformFilename(file.path) || FORBIDDEN_DRIVE_DIR_RE.test(rel)) {
           counts.skipped++;
           emit("skipped", null, file.path, { reason: "platform_protected" });
           continue;
         }
         if (remoteByLocalKey.has(file.path.normalize("NFC").toLowerCase())) continue;
-        if (lookup(file.path)?.fileId && remoteById.has(lookup(file.path).fileId)) continue;
+        const trackedRow = lookupNfc(file.path);
+        if (trackedRow?.fileId && remoteById.has(trackedRow.fileId)) continue;
         // v1.17.6 (#16, root cause C): a file this account already tracks is a known Drive file, never a new one.
         // When it is missing from the listing (trashed elsewhere, partial listing, ACL lag) it must not be uploaded
         // again as a fresh copy: that resurrected files other people had just deleted.
-        const trackedRow = lookup(file.path);
         if (trackedRow?.fileId && trackedRow.userId === identity.userId && trackedRow.kind !== "platform") {
           counts.deferred++;
           emit("deferred", null, file.path, { reason: "unlisted_on_drive", fileId: trackedRow.fileId });
@@ -4038,13 +4102,14 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     }
 
     // A new open Canvas or Markdown note already has the paired root revision. The server still checks path, binding and write role.
-    const preferred = getLocalRoot();
-    const inRoot = preferred ? file.path.startsWith(preferred + "/") : !RESERVED_LOCAL_ROOT.test(file.path);
+    const preferred = nfc(getLocalRoot());
+    const nfcFilePath = nfc(file.path);
+    const inRoot = preferred ? nfcFilePath.startsWith(preferred + "/") : !RESERVED_LOCAL_ROOT.test(nfcFilePath);
     const directCreate = (format === "canvas" || format === "text") && UUID.test(createBindingRevision || "") && inRoot;
     const listing = directCreate ? { canEdit: true, bindingRevision: createBindingRevision } : await manifest(identity);
     if (!listing.canEdit) throw syncError("WRITE_DENIED");
-    const rel = preferred && file.path.startsWith(preferred + "/") ? file.path.slice(preferred.length + 1) : file.path;
-    if (!rel || !validPath(rel) || EXCLUDED.test(file.path)) throw syncError("ACCESS_DENIED");
+    const rel = preferred && nfcFilePath.startsWith(preferred + "/") ? nfcFilePath.slice(preferred.length + 1) : nfcFilePath;
+    if (!rel || !validPath(nfc(rel)) || EXCLUDED.test(file.path)) throw syncError("ACCESS_DENIED");
     const decodedText = format !== "binary" ? new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(rawBytes) : null;
     const payload = { action: "create", path: rel, bindingRevision: listing.bindingRevision, requestId: crypto.randomUUID(), format };
     if (format === "binary") payload.base64 = toBase64(rawBytes);
@@ -4200,7 +4265,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
   }
 
   // On-demand 1-file Download by fileId or remotePath (used by peer teleport & recent-commit fast pull when file is not yet local).
-  async function pullRemoteFileById({ fileId = null, remotePath = null, bindingRevision = null, getShareMeta = null, markInternalPath = () => {} } = {}) {
+  async function pullRemoteFileById({ fileId = null, remotePath = null, remoteTitle = null, bindingRevision = null, getShareMeta = null, markInternalPath = () => {} } = {}) {
     const GONE_CODES = new Set(["TRASHED", "NOT_FOUND", "FILE_NOT_FOUND", "OUTSIDE_VAULT"]);
     const identity = getIdentity();
     if (!identity) throw syncError("AUTH_REQUIRED");
@@ -4209,30 +4274,37 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     let rev = UUID.test(String(bindingRevision || "")) ? String(bindingRevision) : null;
     let knownCanEdit = true;
     let resolvedRelPath = typeof remotePath === "string" && remotePath.trim()
-      ? remotePath.trim().replace(/^\/+/, "").replace(/^FlightClub(?:_Vault[^/]*)?\//i, "")
+      ? nfc(remotePath.trim().replace(/^\/+/, "").replace(/^FlightClub(?:_Vault[^/]*)?\//i, ""))
       : null;
+    const cleanTitle = typeof remoteTitle === "string" && remoteTitle.trim() ? nfc(remoteTitle.trim()) : null;
 
     if (!targetId) {
-      if (!resolvedRelPath) return { ok: false, status: "not_on_drive" };
+      if (!resolvedRelPath && !cleanTitle) return { ok: false, status: "not_on_drive" };
       const listing = await manifest(identity);
       rev = listing.bindingRevision || rev;
       knownCanEdit = Boolean(listing.canEdit);
-      const norm = p => String(p || "").replace(/^\/+/, "").replace(/^FlightClub(?:_Vault[^/]*)?\//i, "").normalize("NFKC").toLowerCase();
-      const wantNorm = norm(resolvedRelPath);
+      const norm = p => String(p || "").normalize("NFC").replace(/^\/+/, "").replace(/^FlightClub(?:_Vault[^/]*)?\//i, "").normalize("NFKC").toLowerCase();
+      const stripExt = p => String(p || "").replace(/\.(?:md|markdown|canvas|base)$/i, "");
+      const wantNorm = norm(resolvedRelPath || "");
       const wantStripped = wantNorm.includes("/") ? wantNorm.split("/").slice(1).join("/") : wantNorm;
-      const wantBase = wantNorm.split("/").pop() || "";
+      const wantBase = wantNorm ? (wantNorm.split("/").pop() || "") : "";
+      const wantStem = stripExt(wantBase) || stripExt(norm(cleanTitle || ""));
       let matched = null;
       const baseHits = [];
+      const stemHits = [];
       for (const f of listing.files || []) {
         if (!copyable(f)) continue;
         const fp = norm(f.path);
-        if (fp === wantNorm || fp === wantStripped || fp.endsWith("/" + wantNorm)) {
+        if (wantNorm && (fp === wantNorm || fp === wantStripped || fp.endsWith("/" + wantNorm))) {
           matched = f;
           break;
         }
-        if (wantBase && fp.split("/").pop() === wantBase) baseHits.push(f);
+        const fBase = fp.split("/").pop() || "";
+        if (wantBase && fBase === wantBase) baseHits.push(f);
+        if (wantStem && stripExt(fBase) === wantStem) stemHits.push(f);
       }
       if (!matched && baseHits.length === 1) matched = baseHits[0];
+      if (!matched && stemHits.length === 1) matched = stemHits[0];
       if (!matched || !ID.test(String(matched.id || ""))) return { ok: false, status: "not_on_drive" };
       targetId = String(matched.id);
       resolvedRelPath = matched.path;
@@ -4269,9 +4341,9 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     const remoteBuf = fromBase64(remote.base64);
     if (await hashBytes(remoteBuf) !== remote.sha256) throw syncError("CONTENT_MISMATCH");
 
-    const rawRel = String(remote.file.path || resolvedRelPath || remote.file.name || "").replace(/^\/+/, "");
+    const rawRel = nfc(String(remote.file.path || resolvedRelPath || remote.file.name || "").replace(/^\/+/, ""));
     if (!rawRel || !validPath(rawRel)) throw syncError("ACCESS_DENIED");
-    const preferred = getLocalRoot();
+    const preferred = nfc(getLocalRoot());
     const localPath = preferred ? `${preferred}/${rawRel}` : rawRel;
     if (RESERVED_LOCAL_ROOT.test(localPath) || EXCLUDED.test(localPath)) throw syncError("ACCESS_DENIED");
 

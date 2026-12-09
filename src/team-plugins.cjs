@@ -4,7 +4,7 @@ const SELF_PLUGIN_ID = "flightclub-markdown";
 const PLUGIN_ID_RE = /^[a-z0-9][a-z0-9._-]{0,80}$/i;
 const REPO_RE = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/;
 const COMMUNITY_PLUGINS_URL = "https://raw.githubusercontent.com/obsidianmd/obsidian-releases/master/community-plugins.json";
-const SECRET_KEY_RE = /(?:token|secret|password|passwd|api[_-]?key|private[_-]?key|cookie|auth|credential|session|bearer|refresh)/i;
+const SECRET_KEY_RE = /(?:token|secret|password|passwd|(?:api|private|access|signing)[_-]?key|cookie|auth|credential|session|bearer|refresh)/i;
 
 function validPluginId(id) {
   return typeof id === "string" && PLUGIN_ID_RE.test(id.trim()) && id.trim().toLowerCase() !== SELF_PLUGIN_ID;
@@ -302,9 +302,212 @@ function openCommunityPluginPage(pluginId, opener = null) {
   return false;
 }
 
+const SAFE_CORE_CONFIG_FILES = [
+  "app.json",
+  "appearance.json",
+  "backlink.json",
+  "bookmarks.json",
+  "canvas.json",
+  "command-palette.json",
+  "daily-notes.json",
+  "graph.json",
+  "page-preview.json",
+  "switcher.json",
+  "templates.json",
+  "zk-prefixer.json",
+];
+
+const SAFE_CORE_CONFIG_SET = new Set(SAFE_CORE_CONFIG_FILES);
+
+function sanitizeHotkeysMap(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const out = {};
+  let count = 0;
+  for (const [cmdId, bindings] of Object.entries(raw)) {
+    if (count >= 400) break;
+    const cleanCmd = String(cmdId || "").replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 120);
+    if (!cleanCmd || !Array.isArray(bindings)) continue;
+    const cleanBindings = [];
+    for (const b of bindings.slice(0, 8)) {
+      if (!b || typeof b !== "object" || Array.isArray(b)) continue;
+      const key = typeof b.key === "string" ? b.key.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 32) : "";
+      if (!key) continue;
+      const modifiers = Array.isArray(b.modifiers)
+        ? b.modifiers.filter((m) => typeof m === "string" && m.trim()).map((m) => m.trim().slice(0, 16)).slice(0, 4)
+        : [];
+      cleanBindings.push({ modifiers, key });
+    }
+    out[cleanCmd] = cleanBindings;
+    count++;
+  }
+  return out;
+}
+
+async function readCorePluginsSnapshot(app) {
+  const configDir = getConfigDir(app);
+  const adapter = app?.vault?.adapter;
+  let corePlugins = null;
+  let strippedKeysCount = 0;
+  if (adapter && typeof adapter.exists === "function" && typeof adapter.read === "function") {
+    const corePath = `${configDir}/core-plugins.json`;
+    try {
+      if (await adapter.exists(corePath)) {
+        const parsed = JSON.parse(await adapter.read(corePath));
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          corePlugins = {};
+          for (const [k, v] of Object.entries(parsed).slice(0, 120)) {
+            const cleanKey = String(k || "").replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 80);
+            if (cleanKey) corePlugins[cleanKey] = Boolean(v);
+          }
+        }
+      }
+    } catch {}
+  }
+  if (!corePlugins && app?.internalPlugins?.plugins && typeof app.internalPlugins.plugins === "object") {
+    const entries = app.internalPlugins.plugins instanceof Map
+      ? [...app.internalPlugins.plugins.entries()]
+      : Object.entries(app.internalPlugins.plugins);
+    if (entries.length) {
+      corePlugins = {};
+      for (const [id, pluginObj] of entries.slice(0, 120)) {
+        const cleanKey = String(id || "").trim().slice(0, 80);
+        if (cleanKey) corePlugins[cleanKey] = Boolean(pluginObj?.enabled);
+      }
+    }
+  }
+
+  const coreConfigs = {};
+  if (adapter && typeof adapter.exists === "function" && typeof adapter.read === "function") {
+    for (const fileName of SAFE_CORE_CONFIG_FILES) {
+      const cfgPath = `${configDir}/${fileName}`;
+      try {
+        if (!(await adapter.exists(cfgPath))) continue;
+        const parsed = JSON.parse(await adapter.read(cfgPath));
+        const res = sanitizePluginConfig(parsed);
+        if (res.cleaned && typeof res.cleaned === "object" && !Array.isArray(res.cleaned)) {
+          coreConfigs[fileName] = res.cleaned;
+          strippedKeysCount += res.strippedKeysCount || 0;
+        }
+      } catch {}
+    }
+  }
+
+  return {
+    corePlugins,
+    coreConfigs: Object.keys(coreConfigs).length ? coreConfigs : null,
+    strippedKeysCount,
+  };
+}
+
+async function readHotkeysSnapshot(app) {
+  const configDir = getConfigDir(app);
+  const adapter = app?.vault?.adapter;
+  if (adapter && typeof adapter.exists === "function" && typeof adapter.read === "function") {
+    const hkPath = `${configDir}/hotkeys.json`;
+    try {
+      if (await adapter.exists(hkPath)) {
+        const parsed = JSON.parse(await adapter.read(hkPath));
+        const clean = sanitizeHotkeysMap(parsed);
+        if (clean) return { hotkeys: clean };
+      }
+    } catch {}
+  }
+  const customKeys = app?.hotkeyManager?.customKeys;
+  if (customKeys && typeof customKeys === "object") {
+    const clean = sanitizeHotkeysMap(customKeys);
+    if (clean && Object.keys(clean).length) return { hotkeys: clean };
+  }
+  return { hotkeys: null };
+}
+
+async function backupAndWriteJson(adapter, filePath, payload) {
+  let backupPath = null;
+  if (typeof adapter.exists === "function" && typeof adapter.read === "function" && await adapter.exists(filePath)) {
+    try {
+      const prev = await adapter.read(filePath);
+      backupPath = `${filePath}.fc-backup.json`;
+      await adapter.write(backupPath, prev);
+    } catch {
+      backupPath = null;
+    }
+  }
+  await adapter.write(filePath, JSON.stringify(payload, null, 2) + "\n");
+  return backupPath;
+}
+
+async function applyTeamWorkspaceSettings(app, { corePlugins = null, coreConfigs = null, hotkeys = null, communityConfigs = null } = {}) {
+  const adapter = app?.vault?.adapter;
+  if (!adapter || typeof adapter.write !== "function") {
+    throw new Error("Файловий адаптер недоступний.");
+  }
+  const configDir = getConfigDir(app);
+  await ensureDir(adapter, configDir);
+
+  const summary = {
+    corePluginsApplied: false,
+    coreConfigsApplied: [],
+    hotkeysApplied: false,
+    communityApplied: [],
+    backups: [],
+  };
+
+  if (corePlugins && typeof corePlugins === "object" && !Array.isArray(corePlugins)) {
+    const cleanCore = {};
+    for (const [k, v] of Object.entries(corePlugins).slice(0, 120)) {
+      const cleanKey = String(k || "").replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 80);
+      if (cleanKey) cleanCore[cleanKey] = Boolean(v);
+    }
+    const backup = await backupAndWriteJson(adapter, `${configDir}/core-plugins.json`, cleanCore);
+    if (backup) summary.backups.push(backup);
+    summary.corePluginsApplied = true;
+    if (typeof app?.internalPlugins?.setEnable === "function") {
+      for (const [id, flag] of Object.entries(cleanCore)) {
+        try { await app.internalPlugins.setEnable(id, flag); } catch {}
+      }
+    }
+  }
+
+  if (coreConfigs && typeof coreConfigs === "object" && !Array.isArray(coreConfigs)) {
+    for (const [fileName, cfg] of Object.entries(coreConfigs)) {
+      if (!SAFE_CORE_CONFIG_SET.has(fileName) || !cfg || typeof cfg !== "object" || Array.isArray(cfg)) continue;
+      const res = sanitizePluginConfig(cfg);
+      if (!res.cleaned || typeof res.cleaned !== "object" || Array.isArray(res.cleaned)) continue;
+      const backup = await backupAndWriteJson(adapter, `${configDir}/${fileName}`, res.cleaned);
+      if (backup) summary.backups.push(backup);
+      summary.coreConfigsApplied.push(fileName);
+    }
+  }
+
+  if (hotkeys && typeof hotkeys === "object" && !Array.isArray(hotkeys)) {
+    const cleanHotkeys = sanitizeHotkeysMap(hotkeys);
+    if (cleanHotkeys) {
+      const backup = await backupAndWriteJson(adapter, `${configDir}/hotkeys.json`, cleanHotkeys);
+      if (backup) summary.backups.push(backup);
+      summary.hotkeysApplied = true;
+      if (typeof app?.hotkeyManager?.load === "function") {
+        try { await app.hotkeyManager.load(); } catch {}
+      }
+    }
+  }
+
+  if (Array.isArray(communityConfigs)) {
+    for (const item of communityConfigs) {
+      if (!item || !validPluginId(item.id) || item.dataJson === undefined || item.dataJson === null) continue;
+      try {
+        const res = await applySharedPluginConfig(app, item.id, item.dataJson);
+        summary.communityApplied.push(item.id);
+        if (res.backupPath) summary.backups.push(res.backupPath);
+      } catch {}
+    }
+  }
+
+  return summary;
+}
+
 module.exports = {
   SELF_PLUGIN_ID,
   COMMUNITY_PLUGINS_URL,
+  SAFE_CORE_CONFIG_FILES,
   validPluginId,
   sanitizePluginConfig,
   getConfigDir,
@@ -314,6 +517,9 @@ module.exports = {
   computeTeamPluginStatus,
   readLocalPluginConfig,
   applySharedPluginConfig,
+  readCorePluginsSnapshot,
+  readHotkeysSnapshot,
+  applyTeamWorkspaceSettings,
   communityPluginDeepLink,
   openCommunityPluginPage,
 };
