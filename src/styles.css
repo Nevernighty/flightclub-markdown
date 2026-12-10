@@ -5537,10 +5537,10 @@ body .fc-zgraph-gantt-project-btn.fc-zgraph-gantt-project-btn:hover {
 }
 .fc-zgraph-gantt-label-cell {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
-  gap: 6px;
-  padding: 2px 6px 2px 16px;
+  gap: 5px;
+  padding: 2px 6px 2px 8px;
 }
 body .fc-zgraph-gantt-note-btn.fc-zgraph-gantt-note-btn {
   display: flex;
@@ -7847,6 +7847,145 @@ body.is-mobile .fc-gantt-subtask-toggle {
 body.is-mobile .fc-zgraph-gantt-project-btn,
 body.is-mobile .fc-zgraph-gantt-lane-btn {
   min-height: 36px;
+}
+
+/* Gantt Pro Overhaul (v1.18.4): Mode Switch, Project Picker, Drag Reorder & Clipped Caps */
+.fc-gantt-mode-switch {
+  gap: 2px;
+}
+.fc-gantt-picker-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.fc-gantt-project-picker {
+  position: absolute;
+  left: 0;
+  top: calc(100% + 6px);
+  z-index: 45;
+  width: min(320px, 86vw);
+  max-height: 360px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: var(--background-primary);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.45);
+}
+.fc-gantt-picker-head-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.fc-gantt-picker-search {
+  width: 100%;
+  flex: 0 0 auto;
+}
+.fc-gantt-picker-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  overflow-y: auto;
+  max-height: 240px;
+}
+.fc-gantt-picker-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.fc-gantt-picker-row > input[type="checkbox"] {
+  flex: 0 0 auto;
+}
+.fc-gantt-picker-row > .fc-props-key {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+body.is-mobile .fc-zgraph-gantt-head {
+  position: relative;
+}
+body.is-mobile .fc-gantt-picker-wrap {
+  position: static;
+}
+body.is-mobile .fc-gantt-project-picker {
+  left: 6px;
+  right: auto;
+  width: min(320px, calc(100vw - 40px));
+  max-width: calc(100vw - 40px);
+}
+@media (max-width: 680px) {
+  .fc-zgraph-gantt-head {
+    position: relative;
+  }
+  .fc-gantt-picker-wrap {
+    position: static;
+  }
+  .fc-gantt-project-picker {
+    left: 6px;
+    right: auto;
+    width: min(320px, calc(100vw - 40px));
+    max-width: calc(100vw - 40px);
+  }
+}
+.fc-gantt-picker-dot {
+  flex: 0 0 auto;
+  width: 7px;
+  height: 7px;
+}
+.fc-gantt-drag-grip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 22px;
+  color: var(--text-faint);
+  opacity: 0.45;
+  cursor: grab;
+  flex-shrink: 0;
+  transition: opacity 110ms ease, color 110ms ease;
+}
+.fc-zgraph-gantt-row:hover .fc-gantt-drag-grip,
+.fc-zgraph-gantt-lane-row:hover .fc-gantt-drag-grip {
+  opacity: 0.95;
+  color: var(--text-muted);
+}
+.fc-gantt-drag-grip:active {
+  cursor: grabbing;
+}
+.fc-gantt-note-title-line {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  min-width: 0;
+}
+.fc-gantt-dir-tag {
+  flex: 0 0 auto;
+  padding: 1px 4px;
+  border-radius: 3px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.04);
+  font-family: var(--font-monospace);
+  font-size: 10px;
+  line-height: 1.1;
+  color: var(--text-muted);
+}
+.fc-zgraph-gantt-row.is-drop-before,
+.fc-zgraph-gantt-lane-row.is-drop-before {
+  box-shadow: inset 0 2px 0 0 #ED2939;
+}
+.fc-zgraph-gantt-row.is-drop-after,
+.fc-zgraph-gantt-lane-row.is-drop-after {
+  box-shadow: inset 0 -2px 0 0 #ED2939;
+}
+body .fc-zgraph-gantt-bar.fc-zgraph-gantt-bar.is-clipped-left {
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+  border-left: 2px dashed rgba(255, 255, 255, 0.72);
 }
 .fc-gantt-task-text {
   flex: 1 1 135px;

@@ -2343,10 +2343,28 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
       }
     }
 
+    // Protect files belonging to locally deleted or moved-out folders so identity matching never treats them as moves
+    // and Step 3/3B never re-downloads them before confirmed folder trash completes.
+    const pendingDeleteFolderRelPrefixes = [];
+    for (const op of pendingFolderList) {
+      if (!op || typeof op !== "object") continue;
+      const isDel = op.kind === "delete_folder" || op.op === "trash_folder";
+      const isMoveOut = (op.kind === "rename_folder" || op.op === "move_folder") && op.oldPath && op.newPath && stripPrefix(op.oldPath) && !stripPrefix(op.newPath);
+      const rawLocal = isDel ? op.path : (isMoveOut ? op.oldPath : null);
+      const rel = rawLocal ? stripPrefix(rawLocal) : null;
+      if (rel) pendingDeleteFolderRelPrefixes.push(nfc(rel).normalize("NFC").toLowerCase());
+    }
+    const matchesPendingDeleteFolder = relFilePath => {
+      if (!pendingDeleteFolderRelPrefixes.length || !relFilePath) return false;
+      const key = nfc(relFilePath).normalize("NFC").toLowerCase();
+      return pendingDeleteFolderRelPrefixes.some(p => key === p || key.startsWith(p + "/"));
+    };
+
     // Identity-based local move discovery: catches files/folders moved outside Obsidian, via Explorer/Relay,
     // after baseline loss, or during folder drags — preventing Drive from re-downloading duplicates to old paths!
     const missingRemoteFiles = files.filter(file => {
       if (effectiveMoveById.has(file.id) || pendingDeleteIds.has(file.id)) return false;
+      if (matchesPendingDeleteFolder(file.path)) return false;
       const desiredPath = joinPrefix(file.path);
       return !(findLocalEntry(desiredPath) instanceof TFile);
     });
@@ -2433,6 +2451,17 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     const revertCandidatesById = new Map(effectiveMoveById);
     const revertedFromDirs = [];
 
+    const findFolderMeta = targetPath => {
+      if (!targetPath) return null;
+      const direct = folderMap.get(targetPath);
+      if (direct) return direct;
+      const wantKey = String(targetPath).normalize("NFC").toLowerCase();
+      for (const [k, v] of folderMap.entries()) {
+        if (String(k).normalize("NFC").toLowerCase() === wantKey) return v;
+      }
+      return null;
+    };
+
     // Validate pendingFolderOps against current local & Drive state.
     const validFolderOps = [];
     for (const op of pendingFolderList) {
@@ -2449,20 +2478,46 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
         const relNew = stripPrefix(op.newPath);
         const targetFolder = findLocalEntry(op.newPath);
         if (relOld && !relNew && targetFolder instanceof TFolder && !isReservedSystemPath(op.newPath)) {
-          // v1.17.6: a folder dragged out of the sync root is not a Drive move. Drive stays as it is and the
-          // files are not downloaded back into the root (that produced the duplicated folders).
-          counts.deferred++;
-          emit("deferred", null, op.newPath, { reason: "moved_outside_sync_root", fromPath: op.oldPath, folder: true });
+          // Folder moved OUT of localVaultRoot: keep local destination outside root and treat Drive source as a
+          // confirmed folder delete so Step 3 never re-downloads duplicates back into Drive root!
+          const remoteFolder = (op.folderId && remoteFolderById.get(op.folderId))
+            || remoteFolderByRelKey.get(relOld.normalize("NFC").toLowerCase())
+            || (findFolderMeta(op.oldPath)?.folderId && remoteFolderById.get(findFolderMeta(op.oldPath).folderId));
+          if (remoteFolder) {
+            validFolderOps.push({
+              ...op,
+              rawOp: op,
+              kind: "delete_folder",
+              path: op.oldPath,
+              movedOutTo: op.newPath,
+              relOld: nfc(relOld),
+              folderId: remoteFolder.id,
+              remoteFolder,
+              onlyIfEmpty: false,
+            });
+          } else if (!listing.partial) {
+            removeFolderOp(op);
+          }
+          continue;
         }
-        if (!relNew || !validPath(nfc(relNew)) || !(targetFolder instanceof TFolder) || isReservedSystemPath(op.newPath) || relOld === relNew) {
+        if (!relOld && relNew && targetFolder instanceof TFolder && !isReservedSystemPath(op.newPath)) {
+          const FORBIDDEN_INTO_RE = /^(?:(?:(?:інше|other)\/)?(?:00\s+)?(?:FlightClub Platform|FlightClub Shared|FlightClub Sync Archive)|Майно|Люди|Події|Приховані)(?:\/|$)/iu;
+          if (!validPath(nfc(relNew)) || FORBIDDEN_INTO_RE.test(relNew) || remoteFolderByRelKey.has(relNew.normalize("NFC").toLowerCase())) {
+            removeFolderOp(op);
+            continue;
+          }
+          validFolderOps.push({ ...op, rawOp: op, kind: "create_folder", path: op.newPath, relNew: nfc(relNew) });
+          continue;
+        }
+        if (!relOld || !relNew || !validPath(nfc(relNew)) || !(targetFolder instanceof TFolder) || isReservedSystemPath(op.newPath) || relOld === relNew) {
           removeFolderOp(op);
           continue;
         }
         const remoteFolder = (op.folderId && remoteFolderById.get(op.folderId))
           || (relOld && remoteFolderByRelKey.get(relOld.normalize("NFC").toLowerCase()))
-          || (folderMap.get(op.oldPath)?.folderId && remoteFolderById.get(folderMap.get(op.oldPath).folderId))
-          || (folderMap.get(op.newPath)?.folderId && remoteFolderById.get(folderMap.get(op.newPath).folderId));
-        validFolderOps.push({ ...op, rawOp: op, kind: "rename_folder", relOld: relOld ? nfc(relOld) : relOld, relNew: nfc(relNew), folderId: remoteFolder?.id || op.folderId || null, remoteFolder });
+          || (findFolderMeta(op.oldPath)?.folderId && remoteFolderById.get(findFolderMeta(op.oldPath).folderId))
+          || (findFolderMeta(op.newPath)?.folderId && remoteFolderById.get(findFolderMeta(op.newPath).folderId));
+        validFolderOps.push({ ...op, rawOp: op, kind: "rename_folder", relOld: nfc(relOld), relNew: nfc(relNew), folderId: remoteFolder?.id || op.folderId || null, remoteFolder });
       } else if (opKind === "create_folder" && op.path) {
         const relNew = stripPrefix(op.path);
         const targetFolder = findLocalEntry(op.path);
@@ -2485,24 +2540,47 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
         }
         const remoteFolder = (op.folderId && remoteFolderById.get(op.folderId))
           || remoteFolderByRelKey.get(relOld.normalize("NFC").toLowerCase())
-          || (folderMap.get(op.path)?.folderId && remoteFolderById.get(folderMap.get(op.path).folderId));
+          || (findFolderMeta(op.path)?.folderId && remoteFolderById.get(findFolderMeta(op.path).folderId));
         if (!remoteFolder) {
-          removeFolderOp(op);
+          if (!listing.partial) removeFolderOp(op);
           continue;
         }
-        validFolderOps.push({ ...op, rawOp: op, kind: "delete_folder", relOld: nfc(relOld), folderId: remoteFolder.id, remoteFolder });
+        validFolderOps.push({
+          ...op,
+          rawOp: op,
+          kind: "delete_folder",
+          relOld: nfc(relOld),
+          folderId: remoteFolder.id,
+          remoteFolder,
+          onlyIfEmpty: op.onlyIfEmpty === true,
+        });
       } else {
         removeFolderOp(op);
       }
     }
+
+    const activeDeleteFolderPrefixes = [];
+    if (structureMode !== "revert") {
+      for (const op of validFolderOps) {
+        if (op.kind === "delete_folder" && op.relOld) {
+          activeDeleteFolderPrefixes.push(op.relOld.normalize("NFC").toLowerCase());
+        }
+      }
+    }
+    const isUnderActiveDeleteFolder = relFilePath => {
+      if (!activeDeleteFolderPrefixes.length || !relFilePath) return false;
+      const key = nfc(relFilePath).normalize("NFC").toLowerCase();
+      return activeDeleteFolderPrefixes.some(p => key === p || key.startsWith(p + "/"));
+    };
 
     if (structureMode === "revert") {
       for (const op of pendingFolderList) removeFolderOp(op);
       for (const m of pendingMoveList) removeMoveOp(m);
       effectiveMoveById.clear();
       validFolderOps.length = 0;
+      activeDeleteFolderPrefixes.length = 0;
     } else if (structureMode === "prompt" && (validFolderOps.length > 0 || effectiveMoveById.size > 0)) {
-      // Freeze locally restructured folders/files: DO NOT push automatically and DO NOT roll back to Drive!
+      // Freeze locally restructured AND deleted folders/files: DO NOT push automatically, DO NOT roll back, DO NOT re-download!
       const mappedFolderOps = validFolderOps.map(op => ({
         kind: op.kind,
         oldPath: op.oldPath || null,
@@ -2510,6 +2588,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
         relOld: op.relOld || null,
         relNew: op.relNew || null,
         folderId: op.folderId || null,
+        ...(op.movedOutTo ? { movedOutTo: op.movedOutTo } : {}),
       }));
       counts.pendingStructure = {
         hasChanges: true,
@@ -2538,6 +2617,16 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
               deferredStructureIds.add(file.id);
               const movedLocalPath = op.newPath + file.path.slice(op.relOld.length);
               deferredStructureLocalPaths.add(movedLocalPath);
+            }
+          }
+        } else if (op.kind === "delete_folder" && op.relOld) {
+          const delPref = op.relOld.normalize("NFC").toLowerCase();
+          for (const file of files) {
+            const fKey = nfc(file.path).normalize("NFC").toLowerCase();
+            if (fKey === delPref || fKey.startsWith(delPref + "/")) {
+              handledMoveIds.add(file.id);
+              deferredStructureIds.add(file.id);
+              deferredStructureLocalPaths.add(joinPrefix(file.path));
             }
           }
         }
@@ -2571,7 +2660,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
       // 1A) Push newly created folders FIRST (top-down) so move destinations (e.g. 01_00 archive) exist on Drive before moving folders/files into them!
       const createFolderOps = validFolderOps
         .filter(op => op.kind === "create_folder")
-        .sort((a, b) => a.relNew.split("/").length - b.relNew.split("/").length);
+        .sort((a, b) => (a.relNew || "").split("/").length - (b.relNew || "").split("/").length);
       for (const op of createFolderOps) {
         if (!shouldContinue()) break;
         if (remoteFolderByRelKey.has(op.relNew.normalize("NFC").toLowerCase())) {
@@ -2607,7 +2696,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
       // 1B) Push folder renames/moves atomically on Google Drive (preserves Drive folder IDs & ACLs!).
       const renameFolderOps = validFolderOps
         .filter(op => op.kind === "rename_folder")
-        .sort((a, b) => a.relOld.split("/").length - b.relOld.split("/").length);
+        .sort((a, b) => (a.relOld || "").split("/").length - (b.relOld || "").split("/").length);
       for (const op of renameFolderOps) {
         if (!shouldContinue()) break;
         const existingRemoteFolder = remoteFolderByRelKey.get(op.relNew.normalize("NFC").toLowerCase());
@@ -2615,7 +2704,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
         const targetAlreadyOnDrive = Boolean(existingRemoteFolder && existingRemoteFolder.id !== op.folderId);
         if (!op.folderId || targetAlreadyOnDrive) {
           // Folder ID was missing or an empty/existing target folder already exists on Drive:
-          // move every child file into the target folder via 1C, then safely trash old folder if empty!
+          // move every child file into the target folder via 1C, then safely trash old folder after Step 1C!
           synthesizeFolderChildMoves(op);
           if (op.folderId && targetAlreadyOnDrive) {
             extraEmptyFolderDeletes.push({
@@ -2683,8 +2772,19 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
           emit("moved_folder_remote", { id: op.folderId, path: op.relNew, kind: "folder" }, op.newPath, { fromPath: op.oldPath, sourcePath: op.relNew });
           removeFolderOp(op);
         } catch {
-          // If folder-level rename fails (e.g., Drive conflict), fall back to moving child files individually so user's rename succeeds!
+          // If folder-level rename/merge fails (e.g., FILE_ALREADY_EXISTS), move child files via 1C, then prune old empty folder!
           synthesizeFolderChildMoves(op);
+          if (op.folderId) {
+            extraEmptyFolderDeletes.push({
+              kind: "delete_folder",
+              path: op.oldPath,
+              relOld: op.relOld,
+              folderId: op.folderId,
+              onlyIfEmpty: true,
+              rawOp: null,
+            });
+          }
+          removeFolderOp(op);
         }
       }
 
@@ -2715,7 +2815,28 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
         const existingTargetRemote = remoteByLocalKey.get(move.newPath.normalize("NFC").toLowerCase());
         // Case-only file renames match their own Drive ID — never self-collide with target_already_exists.
         if (existingTargetRemote && existingTargetRemote.id !== remote.id) {
-          // Target already exists on Drive (e.g., earlier duplicate): NEVER let Step 3 re-download oldPath or Step 5 duplicate newPath!
+          // If the destination already holds an identical copy (matching MD5), trash the duplicate source automatically.
+          const dstMd5 = typeof existingTargetRemote.revision?.md5Checksum === "string" ? existingTargetRemote.revision.md5Checksum.toLowerCase() : "";
+          const srcMd5 = typeof remote.revision?.md5Checksum === "string" ? remote.revision.md5Checksum.toLowerCase() : "";
+          if (dstMd5 && srcMd5 && dstMd5 === srcMd5 && remote.revision?.version) {
+            try {
+              await call(identity, {}, {
+                action: "trash",
+                fileId: remote.id,
+                bindingRevision: listing.bindingRevision,
+                requestId: safeRandomUuid(),
+                expectedVersion: String(remote.revision.version),
+              });
+              forget(desiredOldPath);
+              handledMoveIds.add(remote.id);
+              deferredStructureIds.add(remote.id);
+              counts.trashedRemote++;
+              emit("trashed_remote", remote, desiredOldPath, { reason: "merged_duplicate_source" });
+              if (move.rawMove) removeMoveOp(move.rawMove);
+              continue;
+            } catch { /* Fall through safely to deferred conflict */ }
+          }
+          // Target already exists on Drive with differing content: NEVER let Step 3 re-download oldPath!
           handledMoveIds.add(remote.id);
           deferredStructureIds.add(remote.id);
           deferredStructureLocalPaths.add(move.newPath);
@@ -2764,40 +2885,126 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
         }
       }
 
-      // 1D) Trash emptied/deleted folders on Google Drive (bottom-up, safe onlyIfEmpty check by default).
-      const deleteFolderOps = [
-        ...validFolderOps.filter(op => op.kind === "delete_folder" && op.folderId),
-        ...extraEmptyFolderDeletes,
-      ].sort((a, b) => b.relOld.split("/").length - a.relOld.split("/").length);
-      for (const op of deleteFolderOps) {
+      // 1D-A) Atomic trash for explicitly deleted (or moved-out) folders:
+      // Empty folders trash immediately with onlyIfEmpty: true; non-empty folders trash atomically (top-down,
+      // onlyIfEmpty: false) ONLY when confirmed (allowBulkTrash || op.confirmed) and never drop queued intent on error!
+      const confirmedDeleteOps = validFolderOps
+        .filter(op => op.kind === "delete_folder" && op.folderId)
+        .sort((a, b) => (a.relOld || "").split("/").length - (b.relOld || "").split("/").length);
+      const trashedFolderPrefixes = [];
+      const freezeFolderSubtree = (relPrefix, reason = "pending_delete_confirm") => {
+        const prefKey = nfc(relPrefix).normalize("NFC").toLowerCase();
+        for (const f of files) {
+          const fk = nfc(f.path).normalize("NFC").toLowerCase();
+          if (fk === prefKey || fk.startsWith(prefKey + "/")) {
+            handledMoveIds.add(f.id);
+            deferredStructureIds.add(f.id);
+            deferredStructureLocalPaths.add(joinPrefix(f.path));
+            counts.deferred++;
+            emit("deferred", f, joinPrefix(f.path), { reason });
+          }
+        }
+      };
+      for (const op of confirmedDeleteOps) {
         if (!shouldContinue()) break;
+        const opKey = nfc(op.relOld).normalize("NFC").toLowerCase();
+        const childFiles = files.filter(f => {
+          const fk = nfc(f.path).normalize("NFC").toLowerCase();
+          return fk === opKey || fk.startsWith(opKey + "/");
+        });
+        const hasRemoteChildren = childFiles.length > 0 || remoteFolders.some(rf => {
+          if (!rf?.path || rf.id === op.folderId) return false;
+          const rk = nfc(rf.path).normalize("NFC").toLowerCase();
+          return rk.startsWith(opKey + "/");
+        });
+        if (trashedFolderPrefixes.some(p => opKey === p || opKey.startsWith(p + "/"))) {
+          forgetFolder(op.path);
+          removeFolderOp(op);
+          continue;
+        }
+        if (hasRemoteChildren && !allowBulkTrash && !op.confirmed) {
+          freezeFolderSubtree(op.relOld, "pending_delete_confirm");
+          continue;
+        }
+        if (hasRemoteChildren && childFiles.some(f => {
+          const le = findLocalEntry(joinPrefix(f.path));
+          return le instanceof TFile && isEditorDirty(le);
+        })) {
+          freezeFolderSubtree(op.relOld, "open_editor");
+          continue;
+        }
         try {
           const trashedRes = await call(identity, {}, {
             action: "trash_folder",
             fileId: op.folderId,
             bindingRevision: listing.bindingRevision,
-            requestId: crypto.randomUUID(),
-            onlyIfEmpty: op.onlyIfEmpty !== false,
+            requestId: safeRandomUuid(),
+            onlyIfEmpty: !hasRemoteChildren,
           });
           if (trashedRes.trashed) {
+            trashedFolderPrefixes.push(opKey);
             counts.foldersTrashedRemote++;
             counts.trashedRemote++;
             forgetFolder(op.path);
+            for (const f of childFiles) {
+              handledMoveIds.add(f.id);
+              deferredStructureIds.add(f.id);
+              forget(joinPrefix(f.path));
+              consumeDelete(f.id);
+              counts.trashedRemote++;
+              emit("trashed_remote", f, joinPrefix(f.path), { viaFolderTrash: op.relOld });
+            }
             emit("trashed_folder_remote", { id: op.folderId, path: op.relOld, kind: "folder" }, op.path);
+            removeFolderOp(op);
+          } else {
+            // Skipped not_empty or declined: KEEP queued and freeze children so Step 3 never resurrects them!
+            freezeFolderSubtree(op.relOld, "pending_delete_confirm");
           }
-          removeFolderOp(op);
-        } catch {
-          removeFolderOp(op);
+        } catch (err) {
+          if (err?.code === "TRASHED" || err?.code === "NOT_FOUND" || err?.code === "FILE_NOT_FOUND" || err?.code === "OUTSIDE_VAULT") {
+            trashedFolderPrefixes.push(opKey);
+            counts.foldersTrashedRemote++;
+            counts.trashedRemote++;
+            forgetFolder(op.path);
+            for (const f of childFiles) {
+              handledMoveIds.add(f.id);
+              deferredStructureIds.add(f.id);
+              forget(joinPrefix(f.path));
+              consumeDelete(f.id);
+            }
+            emit("trashed_folder_remote", { id: op.folderId, path: op.relOld, kind: "folder" }, op.path);
+            removeFolderOp(op);
+          } else {
+            // Transient error: NEVER drop queued delete_folder or resurrect its children!
+            freezeFolderSubtree(op.relOld, "pending_delete_confirm");
+          }
         }
       }
-    } else if (effectiveMoveById.size > 0) {
-      // Read-only / non-push / bindingTransition with locally moved files: defer instead of re-downloading duplicates to old paths!
+      var _extraEmptyFolderDeletes = extraEmptyFolderDeletes;
+    } else if (effectiveMoveById.size > 0 || activeDeleteFolderPrefixes.length > 0) {
+      // Read-only / non-push / bindingTransition with pending folder deletes or moves: freeze children completely!
       for (const m of effectiveMoveById.values()) {
         handledMoveIds.add(m.fileId);
         deferredStructureIds.add(m.fileId);
         deferredStructureLocalPaths.add(m.newPath);
         counts.deferred++;
         emit("deferred_structure", remoteById.get(m.fileId) || null, m.newPath, { reason: "local_structure_pending" });
+      }
+      for (const op of validFolderOps) {
+        if (op.kind === "delete_folder" && op.relOld) {
+          const delPref = op.relOld.normalize("NFC").toLowerCase();
+          for (const file of files) {
+            if (handledMoveIds.has(file.id)) continue;
+            const fk = nfc(file.path).normalize("NFC").toLowerCase();
+            if (fk === delPref || fk.startsWith(delPref + "/")) {
+              handledMoveIds.add(file.id);
+              deferredStructureIds.add(file.id);
+              deferredStructureLocalPaths.add(joinPrefix(file.path));
+              counts.deferred++;
+              emit("deferred", file, joinPrefix(file.path), { reason: "pending_delete_confirm" });
+            }
+          }
+        }
       }
     }
 
@@ -3069,6 +3276,11 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
             continue;
           }
           if (!existing) {
+            if (isUnderActiveDeleteFolder(file.path)) {
+              counts.deferred++;
+              emit("deferred", file, localPath, { reason: "pending_delete_confirm" });
+              continue;
+            }
             if (heldDeleteIds.has(file.id)) {
               counts.deferred++;
               emit("deferred", file, localPath, { reason: "pending_delete_confirm" });
@@ -3591,6 +3803,39 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     }));
     if (fatal) throw fatal;
     if (!shouldContinue()) throw syncError("SYNC_CANCELLED");
+
+    // 3B) Trash source folders left empty after Step 1B/1C child-file merges or Step 3 individual deletes.
+    if (pushLocal && listing.canEdit && structureMode === "push" && !bindingTransition && Array.isArray(_extraEmptyFolderDeletes) && _extraEmptyFolderDeletes.length > 0) {
+      const sortedExtraEmpty = [..._extraEmptyFolderDeletes].sort(
+        (a, b) => (b.relOld || "").split("/").length - (a.relOld || "").split("/").length,
+      );
+      for (const op of sortedExtraEmpty) {
+        if (!shouldContinue() || !op?.folderId) break;
+        try {
+          const trashedRes = await call(identity, {}, {
+            action: "trash_folder",
+            fileId: op.folderId,
+            bindingRevision: listing.bindingRevision,
+            requestId: safeRandomUuid(),
+            onlyIfEmpty: true,
+          });
+          if (trashedRes.trashed) {
+            counts.foldersTrashedRemote++;
+            counts.trashedRemote++;
+            forgetFolder(op.path);
+            emit("trashed_folder_remote", { id: op.folderId, path: op.relOld, kind: "folder" }, op.path);
+            if (op.rawOp) removeFolderOp(op.rawOp);
+          }
+        } catch (err) {
+          if (err?.code === "TRASHED" || err?.code === "NOT_FOUND" || err?.code === "FILE_NOT_FOUND") {
+            counts.foldersTrashedRemote++;
+            counts.trashedRemote++;
+            forgetFolder(op.path);
+            if (op.rawOp) removeFolderOp(op.rawOp);
+          }
+        }
+      }
+    }
 
     // Shared bounded Drive probe used by both Step 4 (tracked files) and Step 5 (untracked .md with embedded Drive ID).
     let probeBudget = 120;
@@ -4612,7 +4857,52 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     }
   }
 
-  return { preview, previewDesync, peekManifest, pull, sync, pushSingleFile, pullSingleFile, pullRemoteFileById, trashSingleFile, cleanupDuplicateLocalCopies, prepare, publish, pullPlatform, publishPlatform, platformHistory, inspect, resolveReview,
+  // Fast atomic 1-folder Trash (atomically moves folder + entire Drive subtree to Trash in one request).
+  async function trashSingleFolder({ folderId, localPath = "", bindingRevision = null, onlyIfEmpty = false, markInternalPath = () => {} } = {}) {
+    if (!folderId || !ID.test(String(folderId))) throw syncError("INVALID_INPUT");
+    const identity = getIdentity();
+    if (!identity) throw syncError("AUTH_REQUIRED");
+    let rev = bindingRevision && UUID.test(String(bindingRevision)) ? String(bindingRevision) : null;
+    if (!rev) {
+      const peek = await peekManifest();
+      rev = peek?.bindingRevision && UUID.test(String(peek.bindingRevision)) ? String(peek.bindingRevision) : null;
+    }
+    if (!rev) throw syncError("SYNC_UNAVAILABLE");
+
+    if (localPath) {
+      const localObj = vault.getAbstractFileByPath(localPath);
+      if (localObj instanceof TFolder) {
+        markInternalPath(localPath);
+        if (typeof vault.trash === "function") await vault.trash(localObj, false);
+        else if (typeof vault.delete === "function") await vault.delete(localObj);
+      }
+    }
+
+    try {
+      const res = await call(identity, {}, {
+        action: "trash_folder",
+        fileId: String(folderId),
+        bindingRevision: rev,
+        requestId: safeRandomUuid(),
+        onlyIfEmpty: Boolean(onlyIfEmpty),
+      });
+      return {
+        ok: true,
+        trashed: Boolean(res?.trashed),
+        skipped: res?.skipped || null,
+        folder: true,
+        fileId: String(folderId),
+        path: localPath,
+      };
+    } catch (err) {
+      if (err?.code === "TRASHED" || err?.code === "NOT_FOUND" || err?.code === "FILE_NOT_FOUND" || err?.code === "OUTSIDE_VAULT") {
+        return { ok: true, trashed: true, alreadyTrashed: true, folder: true, fileId: String(folderId), path: localPath };
+      }
+      throw err;
+    }
+  }
+
+  return { preview, previewDesync, peekManifest, pull, sync, pushSingleFile, pullSingleFile, pullRemoteFileById, trashSingleFile, trashSingleFolder, cleanupDuplicateLocalCopies, prepare, publish, pullPlatform, publishPlatform, platformHistory, inspect, resolveReview,
     clearReviews: () => reviews.clear() };
 }
 

@@ -9,7 +9,7 @@ const { MarkdownView, Menu, Modal, Notice, Platform, Plugin, TFile, TFolder, req
 /*__FC_PLUGIN_UPDATE__*/
 /*__FC_MARKDOWN_MEDIA__*/
 /*__FC_MARKDOWN_DIFF__*/
-const PLUGIN_VERSION = "1.18.3";
+const PLUGIN_VERSION = "1.18.4";
 const FC_PRESENCE_BUCKET_LABEL = {
   online: "онлайн",
   day: "на днях",
@@ -1140,6 +1140,11 @@ function fcGraphIconSvg(kind, doc, size = 14) {
     add("rect", { x: 2.2, y: 2.6, width: 3.1, height: 10.8, rx: 0.8 });
     add("rect", { x: 6.45, y: 2.6, width: 3.1, height: 7.4, rx: 0.8 });
     add("rect", { x: 10.7, y: 2.6, width: 3.1, height: 9.2, rx: 0.8 });
+  } else if (kind === "grip") {
+    for (const cy of [4.2, 8, 11.8]) {
+      add("circle", { cx: 5.5, cy, r: 0.95, fill: "currentColor", stroke: "none" });
+      add("circle", { cx: 10.5, cy, r: 0.95, fill: "currentColor", stroke: "none" });
+    }
   }
   return svgEl;
 }
@@ -3483,6 +3488,19 @@ function readVaultConfig(raw) {
         : null;
       return { property: prop, ...(colors ? { colors } : {}) };
     })(),
+    ganttFlatMode: v.ganttFlatMode === true,
+    ganttShowFullHistory: v.ganttShowFullHistory === true,
+    ganttDirectionOrder: Array.isArray(v.ganttDirectionOrder)
+      ? [...new Set(v.ganttDirectionOrder.filter((id) => typeof id === "string" && id.trim() && id.length <= 80).map((id) => id.trim()))].slice(0, 60)
+      : [],
+    ganttProjectOrder: Array.isArray(v.ganttProjectOrder)
+      ? [...new Set(v.ganttProjectOrder.filter((p) => typeof p === "string" && p.trim() && p.length <= 300).map((p) => p.trim()))].slice(0, 500)
+      : [],
+    ganttSelectedProjects: Array.isArray(v.ganttSelectedProjects)
+      ? [...new Set(v.ganttSelectedProjects.filter((p) => typeof p === "string" && p.trim() && p.length <= 300).map((p) => p.trim()))].slice(0, 500)
+      : [],
+    enforceSameFolderAttachments: v.enforceSameFolderAttachments !== false,
+    attachmentFolderNormalizedV1: v.attachmentFolderNormalizedV1 === true,
     explorerLetterSort: v.explorerLetterSort !== false,
     explorerOtherCollapsed: false,
     structureAutoLog: Array.isArray(v.structureAutoLog)
@@ -4255,7 +4273,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
     this.staffTreeSyncState = data?.staffTreeSyncState ?? null;
     this.driveFiles = new Map(Object.entries(data?.driveFiles ?? {}).filter(([path]) => !isSyncArchivePath(path)));
     this.driveFolders = new Map(Object.entries(data?.driveFolders ?? {}).filter(([path]) => !isSyncArchivePath(path)));
-    this.pendingDriveDeletes = Array.isArray(data?.pendingDriveDeletes) ? data.pendingDriveDeletes.slice(-200) : [];
+    this.pendingDriveDeletes = Array.isArray(data?.pendingDriveDeletes) ? data.pendingDriveDeletes.slice(-1000) : [];
     this.pendingDriveMoves = Array.isArray(data?.pendingDriveMoves)
       ? data.pendingDriveMoves.filter(m => m && !isSyncArchivePath(m.newPath)).slice(-200)
       : [];
@@ -4283,6 +4301,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
     this.driveResyncQueued = false;
     this._mentionCache = new Map();
     this.ensureSyncArchiveIgnored();
+    this.ensureAttachmentSameFolder();
     this.driveClient = FC_DRIVE_SYNC.createDriveClient({
       summarizeTextUpdate: summarizeUpdateText,
       app: this.app, TFile, TFolder, requestUrl:options=>this.timedSiteRequest(options), origin: SITE,
@@ -5366,6 +5385,33 @@ module.exports = class FlightClubMarkdown extends Plugin {
       if (!toAdd.length) return false;
       vault.setConfig("userIgnoreFilters", [...list, ...toAdd]);
       return true;
+    } catch {
+      return false;
+    }
+  }
+
+  ensureAttachmentSameFolder({ force = false } = {}) {
+    try {
+      const vault = this.app?.vault;
+      if (!vault || typeof vault.getConfig !== "function" || typeof vault.setConfig !== "function") return false;
+      if (!force && this.vaultConfig?.enforceSameFolderAttachments === false) return false;
+      const cur = vault.getConfig("attachmentFolderPath");
+      if (cur === "./") {
+        if (this.vaultConfig && !this.vaultConfig.attachmentFolderNormalizedV1) {
+          this.vaultConfig.attachmentFolderNormalizedV1 = true;
+          void this.persist?.().catch(() => {});
+        }
+        return false;
+      }
+      if (force || !this.vaultConfig?.attachmentFolderNormalizedV1 || !cur || cur === "/" || cur === ".") {
+        vault.setConfig("attachmentFolderPath", "./");
+        if (this.vaultConfig) {
+          this.vaultConfig.attachmentFolderNormalizedV1 = true;
+          void this.persist?.().catch(() => {});
+        }
+        return true;
+      }
+      return false;
     } catch {
       return false;
     }
@@ -12012,6 +12058,17 @@ module.exports = class FlightClubMarkdown extends Plugin {
     const isFile = !isFolder && ((typeof TFile === "function" && file instanceof TFile) || !file.children);
     const localRoot = String(this.vaultConfig?.localVaultRoot || "").trim();
 
+    const findTrackedFolderMeta = targetPath => {
+      if (!targetPath || typeof this.driveFolders?.entries !== "function") return null;
+      const direct = this.driveFolders.get(targetPath);
+      if (direct) return direct;
+      const wantKey = String(targetPath).normalize("NFC").toLowerCase();
+      for (const [k, v] of this.driveFolders.entries()) {
+        if (String(k).normalize("NFC").toLowerCase() === wantKey) return v;
+      }
+      return null;
+    };
+
     if (isFolder) {
       // Only suppress synthetic folder-create noise during Drive download; user folder deletes must always be captured.
       if (this.driveDownloading && kind === "create") return;
@@ -12019,8 +12076,59 @@ module.exports = class FlightClubMarkdown extends Plugin {
       if (localRoot && file.path === localRoot && (!oldPath || oldPath === localRoot)) return;
       this.pendingFolderOps ??= [];
       if (kind === "rename" && oldPath) {
-        if (!this.isPathInDriveRoot(oldPath) && !this.isPathInDriveRoot(file.path)) return;
-        const knownFolder = this.driveFolders?.get(oldPath) || this.driveFolders?.get(file.path);
+        const oldInRoot = this.isPathInDriveRoot(oldPath);
+        const newInRoot = this.isPathInDriveRoot(file.path);
+        if (!oldInRoot && !newInRoot) return;
+        const knownFolder = findTrackedFolderMeta(oldPath) || findTrackedFolderMeta(file.path);
+        if (oldInRoot && !newInRoot) {
+          // Folder moved OUT of localVaultRoot: delete source folder on Drive (with subtree) instead of re-downloading duplicates back!
+          this.pendingFolderOps = this.pendingFolderOps.filter(op =>
+            !(op.kind === "delete_folder" && op.path === oldPath) &&
+            !(op.kind === "create_folder" && (op.path === oldPath || op.path?.startsWith(oldPath + "/"))) &&
+            !(op.kind === "rename_folder" && op.newPath === oldPath),
+          );
+          const childDel = (this.pendingDriveDeletes || []).some(d => d.path === oldPath || d.path?.startsWith(oldPath + "/"));
+          const hasChildren = Boolean(knownFolder?.folderId || childDel ||
+            Array.from(this.driveFiles?.keys?.() || []).some(k => k === oldPath || k.startsWith(oldPath + "/")));
+          if (hasChildren) {
+            this.pendingFolderOps.push({
+              kind: "delete_folder",
+              path: oldPath,
+              movedOutTo: file.path,
+              folderId: knownFolder?.folderId || null,
+              sourcePath: knownFolder?.sourcePath || null,
+              onlyIfEmpty: false,
+              at: Date.now(),
+            });
+          }
+          this.pendingDriveMoves = (this.pendingDriveMoves || []).filter(m =>
+            m.newPath !== file.path && !m.newPath?.startsWith(file.path + "/"),
+          );
+          void this.persist?.().catch(() => {});
+          this.scheduleStructurePrompt();
+          return;
+        }
+        if (!oldInRoot && newInRoot) {
+          // Folder dragged INTO localVaultRoot from outside: treat as new folder + queue child files for upload.
+          this.pendingFolderOps = this.pendingFolderOps.filter(op => !(op.kind === "delete_folder" && op.path === file.path));
+          if (!this.driveFolders?.has(file.path) && !this.pendingFolderOps.some(op => op.kind === "create_folder" && op.path === file.path)) {
+            this.pendingFolderOps.push({ kind: "create_folder", path: file.path, at: Date.now() });
+          }
+          const collectFiles = (entry) => {
+            const kids = Array.isArray(entry?.children) ? entry.children : [];
+            for (const c of kids) {
+              if (Array.isArray(c?.children)) collectFiles(c);
+              else if (c?.path && this.isPathInDriveRoot(c.path)) {
+                this.dirtyDriveFiles ??= new Set();
+                this.dirtyDriveFiles.add(c.path);
+              }
+            }
+          };
+          collectFiles(file);
+          void this.persist?.().catch(() => {});
+          this.scheduleStructurePrompt();
+          return;
+        }
         // Coalesce chained folder renames (A -> B -> C becomes A -> C) and update nested folder ops
         let matchedChain = false;
         for (const op of this.pendingFolderOps) {
@@ -12058,7 +12166,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
           }
         }
         // Immediately migrate tracked driveFiles & driveFolders keys (preserving sourcePath!) so restarts or direct calls never lose bindings!
-        if (this.driveFolders instanceof Map) {
+        if (typeof this.driveFolders?.entries === "function") {
           for (const [k, meta] of [...this.driveFolders.entries()]) {
             if (k === oldPath || k.startsWith(oldPath + "/")) {
               const nextK = file.path + k.slice(oldPath.length);
@@ -12069,7 +12177,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
             }
           }
         }
-        if (this.driveFiles instanceof Map) {
+        if (typeof this.driveFiles?.entries === "function") {
           for (const [k, row] of [...this.driveFiles.entries()]) {
             if (k.startsWith(oldPath + "/")) {
               const nextK = file.path + k.slice(oldPath.length);
@@ -12097,20 +12205,28 @@ module.exports = class FlightClubMarkdown extends Plugin {
       }
       if (kind === "delete" && this.isPathInDriveRoot(file.path)) {
         const wasJustCreated = this.pendingFolderOps.some(op => op.kind === "create_folder" && op.path === file.path);
+        const chainedRename = this.pendingFolderOps.find(op => op.kind === "rename_folder" && op.newPath === file.path);
+        const delTargetPath = chainedRename?.oldPath || file.path;
+        const knownFolder = findTrackedFolderMeta(file.path) || (chainedRename?.oldPath ? findTrackedFolderMeta(chainedRename.oldPath) : null);
         this.pendingFolderOps = this.pendingFolderOps.filter(op =>
           !((op.kind === "create_folder" && (op.path === file.path || op.path?.startsWith(file.path + "/"))) ||
-            (op.kind === "rename_folder" && op.newPath === file.path)),
+            (op.kind === "rename_folder" && op.newPath === file.path) ||
+            (op.kind === "delete_folder" && op.path === delTargetPath)),
         );
-        const knownFolder = this.driveFolders?.get(file.path);
-        if (!wasJustCreated && knownFolder?.folderId) {
+        const hasTrackedChildren = Boolean(
+          (this.pendingDriveDeletes || []).some(d => d.path === delTargetPath || d.path?.startsWith(delTargetPath + "/")) ||
+          Array.from(this.driveFiles?.keys?.() || []).some(k => k.startsWith(delTargetPath + "/") || k.startsWith(file.path + "/")),
+        );
+        if (!wasJustCreated && (knownFolder?.folderId || chainedRename?.folderId || hasTrackedChildren)) {
           this.pendingFolderOps.push({
             kind: "delete_folder",
-            path: file.path,
-            folderId: knownFolder.folderId,
-            sourcePath: knownFolder.sourcePath || null,
-            onlyIfEmpty: true,
+            path: delTargetPath,
+            folderId: knownFolder?.folderId || chainedRename?.folderId || null,
+            sourcePath: knownFolder?.sourcePath || chainedRename?.sourcePath || null,
+            onlyIfEmpty: false,
             at: Date.now(),
           });
+          this.pendingDriveMoves = (this.pendingDriveMoves || []).filter(m => !m.newPath?.startsWith(file.path + "/"));
           this.scheduleStructurePrompt();
         }
         return;
@@ -12333,7 +12449,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       } else if (opKind === "delete_folder" && op.path) {
         if (isReservedOpPath(op.path)) continue;
         if (getEntry && getEntry(op.path)) continue;
-        folderDeletes.push(op);
+        folderDeletes.push({ ...op, kind: "delete_folder", childFileCount: 0 });
       }
     }
 
@@ -12372,12 +12488,37 @@ module.exports = class FlightClubMarkdown extends Plugin {
       }
     }
 
-    const fileDeletes = [];
+    const rawFileDeletes = [];
     for (const d of this.pendingDriveDeletes || []) {
       if (!d?.fileId || !d?.path) continue;
       if (isReservedOpPath(d.path) || !this.isPathInDriveRoot(d.path)) continue;
       if (getEntry && getEntry(d.path)) continue;
-      fileDeletes.push(d);
+      rawFileDeletes.push(d);
+    }
+    // Collapse per-file deletes under deleted folders into the parent folder delete row for clean UI & atomic trash.
+    const fileDeletes = [];
+    for (const d of rawFileDeletes) {
+      const parentDel = folderDeletes.find(op => d.path.startsWith(op.path + "/"));
+      if (parentDel) parentDel.childFileCount = (parentDel.childFileCount || 0) + 1;
+      else fileDeletes.push(d);
+    }
+    if (folderDeletes.length > 0 && typeof this.driveFiles?.entries === "function") {
+      const delSeenByFolder = new Map(folderDeletes.map(fd => [fd, new Set()]));
+      for (const d of rawFileDeletes) {
+        const parentDel = folderDeletes.find(op => d.path.startsWith(op.path + "/"));
+        if (parentDel && d?.fileId) delSeenByFolder.get(parentDel)?.add(d.fileId);
+      }
+      for (const [k, row] of this.driveFiles.entries()) {
+        if (!row || row.kind === "platform" || !row.fileId) continue;
+        const parentDel = folderDeletes.find(op => k.startsWith(op.path + "/"));
+        if (parentDel) {
+          const s = delSeenByFolder.get(parentDel);
+          if (s && !s.has(row.fileId)) {
+            s.add(row.fileId);
+            parentDel.childFileCount = (parentDel.childFileCount || 0) + 1;
+          }
+        }
+      }
     }
 
     const baseLabel = (p) => String(p || "").split("/").filter(Boolean).at(-1) || String(p || "");
@@ -12391,7 +12532,12 @@ module.exports = class FlightClubMarkdown extends Plugin {
       ...folderRenames.map(op => ({ kind: "rename_folder", badge: "Папка", text: pairLabel(op.oldPath, op.newPath), fullText: `${op.oldPath} → ${op.newPath}` })),
       ...folderCreates.map(op => ({ kind: "create_folder", badge: "Нова папка", text: baseLabel(op.path), fullText: op.path })),
       ...fileMoves.map(m => ({ kind: "move_file", badge: "Переміщено", text: pairLabel(m.oldPath, m.newPath), fullText: `${m.oldPath} → ${m.newPath}` })),
-      ...folderDeletes.map(op => ({ kind: "delete_folder", badge: "Видалено папку", text: baseLabel(op.path), fullText: op.path })),
+      ...folderDeletes.map(op => ({
+        kind: "delete_folder",
+        badge: op.movedOutTo ? "Винесено з Drive" : "Видалено папку",
+        text: op.childFileCount > 0 ? `${baseLabel(op.path)} (${op.childFileCount} файлів)` : baseLabel(op.path),
+        fullText: op.movedOutTo ? `${op.path} → ${op.movedOutTo}` : op.path,
+      })),
       ...fileDeletes.map(d => ({ kind: "delete_file", badge: "Видалено файл", text: baseLabel(d.path), fullText: d.path })),
     ];
     const items = lines.map(l => `${l.badge}: ${l.text}`);
@@ -12405,6 +12551,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       folderDeletes,
       fileMoves,
       fileDeletes,
+      allFileDeletes: rawFileDeletes,
       lines,
       items,
       fullItems,
@@ -12687,13 +12834,114 @@ module.exports = class FlightClubMarkdown extends Plugin {
     for (const d of Array.isArray(confirmedDeletes) ? confirmedDeletes : []) {
       if (d?.fileId && d?.path) deleteMap.set(d.fileId, d);
     }
-    for (const d of summary.fileDeletes || []) {
+    for (const d of summary.allFileDeletes || summary.fileDeletes || []) {
       if (d?.fileId && d?.path && !deleteMap.has(d.fileId)) deleteMap.set(d.fileId, d);
+    }
+    // Atomic server-side folder trash for confirmed deleted (or moved-out) folders — 1 request trashes whole 100+ file tree!
+    const allFolderDeletes = [...(summary.folderDeletes || [])]
+      .sort((a, b) => (a.path || "").split("/").length - (b.path || "").split("/").length);
+    const topFolderDeletes = [];
+    for (const fd of allFolderDeletes) {
+      if (topFolderDeletes.some(parent => fd.path === parent.path || fd.path?.startsWith(parent.path + "/"))) continue;
+      topFolderDeletes.push(fd);
+    }
+    const remainingFolderDeletes = [...topFolderDeletes];
+    if (topFolderDeletes.length > 0) {
+      // Mark folder ops as explicitly confirmed in case any fallback to startVaultDownload is needed.
+      for (const rawOp of this.pendingFolderOps || []) {
+        if (rawOp?.kind === "delete_folder" && allFolderDeletes.some(fd => fd.path === rawOp.path)) {
+          rawOp.confirmed = true;
+        }
+      }
+      if (typeof this.driveClient?.trashSingleFolder === "function") {
+        const trashedFolderNames = [];
+        const failedFolderNames = [];
+        let lastFolderErr = "";
+        this.publishingDrive = true;
+        this.driveDownloadStatus = `Видаляємо папки у Drive (0/${topFolderDeletes.length})…`;
+        this.refreshDockViews();
+        try {
+          for (let fi = 0; fi < topFolderDeletes.length; fi++) {
+            const fd = topFolderDeletes[fi];
+            if (!this.alive) break;
+            if (!fd.folderId) {
+              failedFolderNames.push(fd.path.split("/").at(-1) || fd.path);
+              continue;
+            }
+            if (this.liveSession?.file?.path?.startsWith(fd.path + "/")) {
+              await this.detachLiveSession?.().catch(() => {});
+            }
+            try {
+              const res = await this.driveClient.trashSingleFolder({
+                folderId: fd.folderId,
+                localPath: fd.movedOutTo ? "" : fd.path,
+                bindingRevision: this.vaultConfig?.revision || null,
+                onlyIfEmpty: false,
+                markInternalPath: mp => this.markInternalSyncWrite(mp),
+              });
+              if (res?.trashed) {
+                trashedFolderNames.push(fd.path.split("/").at(-1) || fd.path);
+                const idx = remainingFolderDeletes.indexOf(fd);
+                if (idx !== -1) remainingFolderDeletes.splice(idx, 1);
+                const delPrefix = fd.path + "/";
+                for (const k of [...(this.driveFolders?.keys?.() || [])]) {
+                  if (k === fd.path || k.startsWith(delPrefix)) this.driveFolders.delete(k);
+                }
+                const localRootStr = String(this.vaultConfig?.localVaultRoot || "").trim().replace(/^\/+|\/+$/g, "");
+                const joinPrefixPath = rel => localRootStr ? `${localRootStr}/${rel}` : rel;
+                for (const [k, row] of [...(this.driveFiles?.entries?.() || [])]) {
+                  if (k === fd.path || k.startsWith(delPrefix) ||
+                      (row?.sourcePath && joinPrefixPath(row.sourcePath).startsWith(delPrefix))) {
+                    this.driveFiles.delete(k);
+                  }
+                }
+                this.pendingFolderOps = (this.pendingFolderOps || []).filter(op =>
+                  !(op.kind === "delete_folder" && (op.path === fd.path || op.path?.startsWith(delPrefix))),
+                );
+                this.pendingDriveDeletes = (this.pendingDriveDeletes || []).filter(d =>
+                  !(d.path === fd.path || d.path?.startsWith(delPrefix)),
+                );
+                for (const [fid, d] of [...deleteMap.entries()]) {
+                  if (d.path === fd.path || d.path?.startsWith(delPrefix)) deleteMap.delete(fid);
+                }
+                for (const dp of [...(this.dirtyDriveFiles || [])]) {
+                  if (dp === fd.path || dp.startsWith(delPrefix)) this.dirtyDriveFiles.delete(dp);
+                }
+              } else {
+                failedFolderNames.push(fd.path.split("/").at(-1) || fd.path);
+              }
+            } catch (err) {
+              failedFolderNames.push(fd.path.split("/").at(-1) || fd.path);
+              lastFolderErr = err?.message || "Не вдалося видалити папку в Google Drive.";
+            } finally {
+              if (topFolderDeletes.length > 1) {
+                this.driveDownloadStatus = `Видаляємо папки у Drive (${fi + 1}/${topFolderDeletes.length})…`;
+              }
+            }
+          }
+          if (trashedFolderNames.length) {
+            this._lastSyncedManifestSig = "";
+            await this.persist().catch(() => {});
+          }
+        } finally {
+          this.publishingDrive = false;
+          this.updateStatusBar();
+          this.refreshDockViews();
+          this.renderFileExplorerBadges?.();
+          this.notifyGraphViewsVaultChanged?.();
+        }
+        if (trashedFolderNames.length && !failedFolderNames.length) {
+          report(`Видалено в Google Drive (у кошик): ${trashedFolderNames.join(", ")}`);
+          if (!deleteMap.size && !summary.folderRenames.length && !summary.folderCreates.length && !summary.fileMoves.length) return;
+        } else if (failedFolderNames.length && !trashedFolderNames.length && lastFolderErr && !deleteMap.size) {
+          report(`Перевіряємо через повний сінк Drive (${failedFolderNames.join(", ")}: ${lastFolderErr})…`);
+        }
+      }
     }
     const hasNonDeleteStructureOps = Boolean(
       summary.folderRenames.length ||
       summary.folderCreates.length ||
-      summary.folderDeletes.length ||
+      remainingFolderDeletes.length ||
       summary.fileMoves.length,
     );
 
@@ -12902,7 +13150,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
     const modal = new Modal(this.app);
     this.dialog = modal;
     modal.onOpen = () => {
-      const hasOnlyDeletes = summary.fileDeletes?.length > 0 && !summary.folderRenames.length && !summary.folderCreates.length && !summary.fileMoves.length;
+      const hasOnlyDeletes = (summary.fileDeletes?.length > 0 || summary.folderDeletes?.length > 0) &&
+        !summary.folderRenames.length && !summary.folderCreates.length && !summary.fileMoves.length;
       modal.titleEl?.setText?.(hasOnlyDeletes ? "Підтвердження видалення у Google Drive" : "Зміни структури та видалення у Vault");
       const root = modal.contentEl;
       root.addClass?.("fc-structure-modal");
@@ -12933,7 +13182,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
         cls: "mod-cta fc-deck-btn",
         attr: { type: "button", "data-fc-structure-confirm-push": "" },
       });
-      const confirmedDeletesSnapshot = (summary.fileDeletes || []).map(d => ({ ...d }));
+      const confirmedDeletesSnapshot = (summary.allFileDeletes || summary.fileDeletes || []).map(d => ({ ...d }));
       pushBtn.addEventListener("click", () => {
         modal.close();
         void this.pushStructureChangesToDrive(undefined, { confirmedDeletes: confirmedDeletesSnapshot });
@@ -13060,11 +13309,32 @@ module.exports = class FlightClubMarkdown extends Plugin {
     }
     const activeDriveId = this.liveSession?.kind === "drive" ? this.liveSession.fileId : null;
     const pendingDelIds = new Set((this.pendingDriveDeletes || []).map(d => d?.fileId).filter(Boolean));
+    const pendingMoveIds = new Set((this.pendingDriveMoves || []).map(m => m?.fileId).filter(Boolean));
+    const rootTrimmed = String(this.vaultConfig?.localVaultRoot || "").trim().replace(/^\/+|\/+$/g, "");
+    const toRelPrefix = (p) => {
+      const s = String(p || "").trim().replace(/^\/+|\/+$/g, "");
+      if (!s) return "";
+      const stripped = rootTrimmed && (s === rootTrimmed || s.startsWith(rootTrimmed + "/")) ? s.slice(rootTrimmed.length).replace(/^\/+/, "") : s;
+      return stripped.normalize("NFC").toLowerCase();
+    };
+    const pendingDeletedFolderPrefixes = [];
+    for (const op of this.pendingFolderOps || []) {
+      const raw = op?.kind === "delete_folder" || op?.op === "trash_folder"
+        ? op.path
+        : op?.kind === "rename_folder" ? op.oldPath : null;
+      const pref = toRelPrefix(raw);
+      if (pref) pendingDeletedFolderPrefixes.push(pref);
+    }
+    const matchesPendingDeletedFolder = (rawPath) => {
+      if (!pendingDeletedFolderPrefixes.length || !rawPath) return false;
+      const rel = toRelPrefix(rawPath);
+      return Boolean(rel && pendingDeletedFolderPrefixes.some(p => rel === p || rel.startsWith(p + "/")));
+    };
     const toPull = [];
     let needsStructureSync = false;
     for (const c of commits) {
       if (!c || !c.fileId || c.isSelf) continue;
-      if (c.format === "move" || c.format === "move_folder") {
+      if (c.format === "move" || c.format === "move_folder" || c.format === "trash_folder" || c.format === "trash") {
         const moveKey = `move:${c.fileId}:${c.version || c.path || c.updatedAt || ""}`;
         const prevMoveAt = this._recentRemoteCommitPulls.get(moveKey) || 0;
         if (Date.now() - prevMoveAt >= 60_000) {
@@ -13074,8 +13344,9 @@ module.exports = class FlightClubMarkdown extends Plugin {
         continue;
       }
       if (activeDriveId && c.fileId === activeDriveId) continue;
-      if (pendingDelIds.has(c.fileId)) continue;
+      if (pendingDelIds.has(c.fileId) || pendingMoveIds.has(c.fileId)) continue;
       const hit = byId.get(c.fileId);
+      if (matchesPendingDeletedFolder(c.path || c.remotePath || hit?.localPath || hit?.entry?.sourcePath)) continue;
       if (!hit) {
         if (typeof this.driveClient?.pullRemoteFileById !== "function") continue;
         const pullKey = `new:${c.fileId}:${c.version || c.sha256 || c.updatedAt || ""}`;
@@ -17495,37 +17766,89 @@ module.exports = class FlightClubMarkdown extends Plugin {
   }
 
   collectObsidianGraphNotes(withLinks = false) {
-    const files = typeof this.app?.vault?.getMarkdownFiles === "function"
+    const rawFiles = typeof this.app?.vault?.getMarkdownFiles === "function"
       ? this.app.vault.getMarkdownFiles()
       : [];
     const primaryRoot = (this.vaultConfig?.localVaultRoot || "").replace(/^\/+|\/+$/g, "");
-    const allPaths = new Set(files.map((f) => f?.path).filter(Boolean));
+    const rawPaths = new Set(rawFiles.map((f) => f?.path).filter(Boolean));
     const funnelIndex = withLinks ? this.buildPersonFunnelIndex?.()?.map || new Map() : new Map();
     const activeDomains = this.getEffectiveGraphConfig?.().categories || FC_DEFAULT_LETTER_DOMAINS;
 
+    // Deduplicate cross-root copies (e.g. `FlightClub/F - FUNDRAISING/X.md` vs `F - FUNDRAISING/X.md`,
+    // or copies sharing the same Drive file ID) BEFORE building records so Gantt & Graph never double-count (#73).
+    const relKeyFor = (p) => {
+      let rel = String(p || "").replace(/^\/+|\/+$/g, "");
+      if (primaryRoot && rel.startsWith(primaryRoot + "/")) rel = rel.slice(primaryRoot.length + 1);
+      else if (rel.startsWith("FlightClub Shared/")) rel = rel.slice("FlightClub Shared/".length);
+      else if (rel.startsWith("FlightClub/")) rel = rel.slice("FlightClub/".length);
+      return rel.normalize("NFC").toLowerCase();
+    };
+    const rootRankFor = (p) => {
+      if (primaryRoot && p.startsWith(primaryRoot + "/")) return 3;
+      if (!primaryRoot && !p.startsWith("FlightClub/") && !p.startsWith("FlightClub Shared/")) return 3;
+      if (p.startsWith("FlightClub/")) return 2;
+      if (!p.startsWith("FlightClub Shared/")) return 2;
+      return 1;
+    };
+    const pickBetterFile = (cur, cand) => {
+      if (!cur) return cand;
+      const curRank = rootRankFor(cur.f.path);
+      const candRank = rootRankFor(cand.f.path);
+      if (candRank !== curRank) return candRank > curRank ? cand : cur;
+      const mDiff = (cand.f.stat?.mtime || 0) - (cur.f.stat?.mtime || 0);
+      if (mDiff > 2000) return cand;
+      return cur;
+    };
+    const eligible = [];
+    for (const f of rawFiles) {
+      if (!f?.path || isSyncArchivePath(f.path)) continue;
+      if (/(?:^|\/)(?:\.trash|Templates?|Шаблони|03 google drive import)\//i.test(f.path)) continue;
+      if (/(?:^|\/)(?:Курсанти - профілі|КАЛОВІ МАСИ З ГУГЛ ДРАЙВА|03 google drive import)\//i.test(f.path)) continue;
+      if (/(?:^|\/)(?:00\s+)?FlightClub Platform\/Приховані\//i.test(f.path)) continue;
+      if (f.path.startsWith("FlightClub Shared/")) {
+        const rel = f.path.slice("FlightClub Shared/".length);
+        if (rawPaths.has(rel) || rawPaths.has(`FlightClub/${rel}`) || (primaryRoot && rawPaths.has(`${primaryRoot}/${rel}`))) continue;
+      }
+      if (f.path.startsWith("FlightClub/") && !primaryRoot) {
+        const rel = f.path.slice("FlightClub/".length);
+        if (rawPaths.has(rel)) continue;
+      }
+      const cache = this.app?.metadataCache?.getFileCache?.(f) || null;
+      const fm = cache?.frontmatter || null;
+      const driveId = (typeof FC_YAML_PROPS !== "undefined" && typeof FC_YAML_PROPS.extractDriveIdFromMeta === "function" ? FC_YAML_PROPS.extractDriveIdFromMeta(fm) : "") ||
+        (typeof fm?.drive_url === "string" && fm.drive_url.match(/\/d\/([a-zA-Z0-9_-]{12,})/)?.[1]) ||
+        (typeof fm?.site_url === "string" && fm.site_url.match(/[?&]file=([a-zA-Z0-9_-]{12,})/)?.[1]) ||
+        this.driveFilesLookup?.(f.path)?.fileId || "";
+      eligible.push({
+        f,
+        cache,
+        fm,
+        relKey: relKeyFor(f.path),
+        driveId: driveId ? String(driveId) : "",
+      });
+    }
+    const byRel = new Map();
+    for (const item of eligible) {
+      byRel.set(item.relKey, pickBetterFile(byRel.get(item.relKey), item));
+    }
+    const byDriveId = new Map();
+    const dedupedEligible = [];
+    for (const item of byRel.values()) {
+      if (item.driveId) {
+        byDriveId.set(item.driveId, pickBetterFile(byDriveId.get(item.driveId), item));
+      } else {
+        dedupedEligible.push(item);
+      }
+    }
+    for (const item of byDriveId.values()) dedupedEligible.push(item);
+
+    const allPaths = new Set(dedupedEligible.map((item) => item.f.path));
     const rawRecords = [];
     const tagCounts = new Map();
     const monthCounts = new Map();
     const personKeyToPrimaryPath = new Map();
 
-    for (const f of files) {
-      if (!f?.path || isSyncArchivePath(f.path)) continue;
-      // Exclude hidden items, trash, templates, and legacy import logs / duplicate folders
-      if (/(?:^|\/)(?:\.trash|Templates?|Шаблони|03 google drive import)\//i.test(f.path)) continue;
-      if (/(?:^|\/)(?:Курсанти - профілі|КАЛОВІ МАСИ З ГУГЛ ДРАЙВА|03 google drive import)\//i.test(f.path)) continue;
-      if (/(?:^|\/)(?:00\s+)?FlightClub Platform\/Приховані\//i.test(f.path)) continue;
-      // Deduplicate FlightClub Shared mirror copies and legacy FlightClub/ copies when root copy exists
-      if (f.path.startsWith("FlightClub Shared/")) {
-        const rel = f.path.slice("FlightClub Shared/".length);
-        if (allPaths.has(rel) || allPaths.has(`FlightClub/${rel}`) || (primaryRoot && allPaths.has(`${primaryRoot}/${rel}`))) continue;
-      }
-      if (f.path.startsWith("FlightClub/") && !primaryRoot) {
-        const rel = f.path.slice("FlightClub/".length);
-        if (allPaths.has(rel)) continue;
-      }
-
-      const cache = this.app?.metadataCache?.getFileCache?.(f) || null;
-      const fm = cache?.frontmatter || null;
+    for (const { f, cache, fm } of dedupedEligible) {
       const basename = f.basename || f.path.split("/").pop()?.replace(/\.md$/i, "") || f.path;
       // Deduplicate secondary "Ім'я - Місто.md" form duplicate when canonical "Ім'я.md" exists in the same folder
       if (basename.includes(" - ") && /01_03 Профілі курсантів\/|04 Навчання курсантів\//i.test(f.path)) {
@@ -19098,6 +19421,18 @@ module.exports = class FlightClubMarkdown extends Plugin {
       : null;
     let ganttRestoreScrollRatio = null;
     let ganttScrollTodayFn = null;
+    let ganttFlatMode = plugin.vaultConfig?.ganttFlatMode === true;
+    let ganttShowFullHistory = plugin.vaultConfig?.ganttShowFullHistory === true;
+    let ganttDirectionOrder = Array.isArray(plugin.vaultConfig?.ganttDirectionOrder) ? [...plugin.vaultConfig.ganttDirectionOrder] : [];
+    let ganttProjectOrder = Array.isArray(plugin.vaultConfig?.ganttProjectOrder) ? [...plugin.vaultConfig.ganttProjectOrder] : [];
+    let ganttSelectedProjects = Array.isArray(plugin.vaultConfig?.ganttSelectedProjects) ? [...plugin.vaultConfig.ganttSelectedProjects] : [];
+    let ganttProjectPickerOpen = false;
+    let ganttProjectPickerQuery = "";
+    let ganttLastMinMs = null;
+    let ganttLastSpanMs = null;
+    let ganttLastTrackPx = null;
+    let ganttSavedLeftMs = null;
+    let ganttSavedScrollTop = 0;
     let mobileChromeExpanded = false;
     const isCompactViewport = () => Boolean(
       Platform?.isMobile ||
@@ -20261,12 +20596,90 @@ module.exports = class FlightClubMarkdown extends Plugin {
 
     const renderGanttView = () => {
       if (!model || physicsLayout !== "gantt") return;
+      // Snapshot horizontal date position & vertical scroll BEFORE clearing DOM so bar resize/edit NEVER jumps left (#72).
+      const prevScrollWrap = ganttEl.querySelector?.(".fc-zgraph-gantt-scroll");
+      if (prevScrollWrap && ganttLastMinMs != null && ganttLastSpanMs > 0 && ganttLastTrackPx > 0) {
+        ganttSavedLeftMs = ganttLastMinMs + ((prevScrollWrap.scrollLeft || 0) / ganttLastTrackPx) * ganttLastSpanMs;
+        ganttSavedScrollTop = prevScrollWrap.scrollTop || 0;
+      }
       ganttEl.empty?.();
-      const filteredNotes = getFilteredNotes();
-      const dated = filteredNotes.filter((n) => Number.isFinite(n.startMs));
+
+      const rawFilteredNotes = getFilteredNotes();
+      const rawNoteSet = new Set((model.rawRecords || []).map((r) => r.path));
+      if (ganttSelectedProjects.length) {
+        const pruned = ganttSelectedProjects.filter((p) => rawNoteSet.has(p));
+        if (pruned.length !== ganttSelectedProjects.length) {
+          ganttSelectedProjects = pruned;
+          if (plugin.vaultConfig) {
+            plugin.vaultConfig.ganttSelectedProjects = pruned;
+            void plugin.persist?.().catch(() => {});
+          }
+        }
+      }
+      const selectedProjectSet = ganttSelectedProjects.length ? new Set(ganttSelectedProjects) : null;
+      const filteredNotes = selectedProjectSet
+        ? rawFilteredNotes.filter((n) => selectedProjectSet.has(n.path))
+        : rawFilteredNotes;
+      const allDated = filteredNotes.filter((n) => Number.isFinite(n.startMs));
       const undated = filteredNotes.filter((n) => !Number.isFinite(n.startMs));
       const catMeta = FC_GRAPH_CATEGORIZATIONS[mode] || FC_GRAPH_CATEGORIZATIONS.domains;
       const projectGroupedModes = mode === "domains" || mode === "hubs";
+      const zoneById = new Map((model.zones || []).map((z) => [z.id, z]));
+
+      // Compute timeline floor (stop scrolling indefinitely back past active window unless user toggles full history, #72).
+      const nowMs = Date.now();
+      const dayMs = 86_400_000;
+      const nowDate = new Date(nowMs);
+      const nowYear = nowDate.getUTCFullYear();
+      const explicitHistoryFilter = Boolean(monthBucket || dateFrom || dateTo || (datePreset && datePreset !== "all"));
+      const historyFloorMs = nowMs - 45 * dayMs;
+      let trueEarliestMs = Infinity;
+      let earliestRecentMs = Infinity;
+      let rawMax = nowMs + 28 * dayMs;
+      let olderHiddenCount = 0;
+      for (const n of allDated) {
+        const eMs = Number.isFinite(n.endMs) ? n.endMs : n.startMs;
+        if (n.startMs < trueEarliestMs) trueEarliestMs = n.startMs;
+        if (eMs > rawMax) rawMax = eMs;
+        let hasRecentTask = false;
+        for (const t of n.tasks || []) {
+          if (Number.isFinite(t.dueMs)) {
+            if (t.dueMs < trueEarliestMs) trueEarliestMs = t.dueMs;
+            if (t.dueMs > rawMax) rawMax = t.dueMs;
+            if (t.dueMs >= historyFloorMs) {
+              hasRecentTask = true;
+              if (t.dueMs < earliestRecentMs) earliestRecentMs = t.dueMs;
+            }
+          }
+        }
+        if (eMs >= historyFloorMs) {
+          const eff = n.startMs >= historyFloorMs ? n.startMs : historyFloorMs;
+          if (eff < earliestRecentMs) earliestRecentMs = eff;
+        } else if (!hasRecentTask && eMs < historyFloorMs - 7 * dayMs) {
+          olderHiddenCount++;
+        }
+      }
+      const clampPastHistory = !ganttShowFullHistory && !explicitHistoryFilter && Number.isFinite(earliestRecentMs);
+      let minMs;
+      if (clampPastHistory) {
+        const baseMin = Math.min(nowMs - 14 * dayMs, earliestRecentMs - 7 * dayMs);
+        const clampedMin = Math.max(historyFloorMs, baseMin);
+        const dStart = new Date(clampedMin);
+        minMs = Date.UTC(dStart.getUTCFullYear(), dStart.getUTCMonth(), dStart.getUTCDate());
+      } else {
+        const fallbackMin = Number.isFinite(trueEarliestMs) ? Math.min(nowMs - 21 * dayMs, trueEarliestMs) : nowMs - 21 * dayMs;
+        const dStart = new Date(fallbackMin);
+        minMs = Date.UTC(dStart.getUTCFullYear(), dStart.getUTCMonth(), 1);
+      }
+      const dated = clampPastHistory
+        ? allDated.filter((n) => (Number.isFinite(n.endMs) ? n.endMs : n.startMs) >= minMs)
+        : allDated;
+      if (clampPastHistory) {
+        olderHiddenCount = Math.max(0, allDated.length - dated.length);
+      } else {
+        olderHiddenCount = 0;
+      }
+
       const ganttColorCfg = plugin.vaultConfig?.ganttColorCode && typeof plugin.vaultConfig.ganttColorCode === "object"
         ? plugin.vaultConfig.ganttColorCode
         : { property: "status-project" };
@@ -20301,7 +20714,154 @@ module.exports = class FlightClubMarkdown extends Plugin {
       // 1. Gantt Controls Header Bar
       const gHead = ganttEl.createDiv({ cls: "fc-zgraph-gantt-head" });
       const gInfo = gHead.createDiv({ cls: "fc-zgraph-gantt-info" });
-      gInfo.createSpan({ text: catMeta.label, cls: "fc-zgraph-gantt-cat-badge" });
+
+      // Mode switch: Напрями vs Вільний список (#74)
+      const groupSwitch = gInfo.createDiv({
+        cls: "fc-zgraph-gantt-zoom-group fc-gantt-mode-switch",
+        attr: { role: "group", "aria-label": "Режим списку Ганта" },
+      });
+      for (const [mKey, mLbl, mTitle] of [
+        ["grouped", catMeta.label, "Групувати проєкти за напрямами"],
+        ["flat", "Вільний список", "Обрані проєкти без напрямів із вільним перетягуванням"],
+      ]) {
+        const isActiveMode = mKey === "flat" ? ganttFlatMode : !ganttFlatMode;
+        const mb = groupSwitch.createEl("button", {
+          text: mLbl,
+          cls: "fc-zgraph-gantt-ctrl-btn" + (isActiveMode ? " is-active" : ""),
+          attr: {
+            type: "button",
+            "data-fc-gantt-group-mode": mKey,
+            "aria-pressed": String(isActiveMode),
+            title: mTitle,
+          },
+        });
+        mb.addEventListener("click", () => {
+          const wantFlat = mKey === "flat";
+          if (ganttFlatMode === wantFlat) return;
+          ganttFlatMode = wantFlat;
+          if (plugin.vaultConfig) {
+            plugin.vaultConfig.ganttFlatMode = ganttFlatMode;
+            void plugin.persist?.().catch(() => {});
+          }
+          renderGanttView();
+        });
+      }
+
+      // Cross-direction arbitrary Project Picker (#74)
+      const pickerWrap = gInfo.createDiv({ cls: "fc-gantt-picker-wrap" });
+      const pickerBtn = pickerWrap.createEl("button", {
+        text: ganttSelectedProjects.length ? `Проєкти · ${ganttSelectedProjects.length}` : "Проєкти",
+        cls: "fc-zgraph-gantt-ctrl-btn fc-gantt-picker-btn" + (ganttSelectedProjects.length || ganttProjectPickerOpen ? " is-active" : ""),
+        attr: {
+          type: "button",
+          "data-fc-gantt-pick-projects": "",
+          "aria-expanded": String(ganttProjectPickerOpen),
+          title: "Обрати конкретні проєкти з різних напрямів для Ганта",
+        },
+      });
+      pickerBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        ganttProjectPickerOpen = !ganttProjectPickerOpen;
+        renderGanttView();
+      });
+
+      if (ganttProjectPickerOpen) {
+        const pickerPop = pickerWrap.createDiv({
+          cls: "fc-gantt-project-picker",
+          attr: { "data-fc-gantt-project-picker": "" },
+        });
+        pickerPop.addEventListener("click", (ev) => ev.stopPropagation());
+        const pHead = pickerPop.createDiv({ cls: "fc-props-head" });
+        pHead.createSpan({ text: "Проєкти у Ганті", cls: "fc-props-title" });
+        const pHeadBtns = pHead.createDiv({ cls: "fc-gantt-picker-head-btns" });
+        const selectAllPickerBtn = pHeadBtns.createEl("button", {
+          text: "Усі",
+          cls: "fc-zgraph-mini-pill",
+          attr: { type: "button", "data-fc-gantt-picker-all": "" },
+        });
+        const clearPickerBtn = pHeadBtns.createEl("button", {
+          text: "Скинути",
+          cls: "fc-zgraph-mini-pill",
+          attr: { type: "button", "data-fc-gantt-picker-clear": "" },
+        });
+        const pSearchIn = pickerPop.createEl("input", {
+          cls: "fc-base-rule-input fc-gantt-picker-search",
+          attr: {
+            type: "search",
+            placeholder: "Пошук проєкту чи напряму…",
+            "data-fc-gantt-picker-search": "",
+            value: ganttProjectPickerQuery,
+          },
+        });
+        pSearchIn.value = ganttProjectPickerQuery;
+        const pList = pickerPop.createDiv({ cls: "fc-gantt-picker-list" });
+        const pickerPool = (rawFilteredNotes.length ? rawFilteredNotes : (model.rawRecords || []))
+          .slice()
+          .sort((a, b) => a.title.localeCompare(b.title, "uk"));
+        const renderPickerRows = () => {
+          pList.empty?.();
+          const qLow = ganttProjectPickerQuery.trim().toLowerCase();
+          const curSet = new Set(ganttSelectedProjects);
+          const visiblePool = pickerPool.filter((n) => {
+            if (!qLow) return true;
+            const zInfo = zoneById.get(n.zoneId);
+            return n.title.toLowerCase().includes(qLow) ||
+              n.path.toLowerCase().includes(qLow) ||
+              (zInfo?.label || "").toLowerCase().includes(qLow);
+          });
+          if (!visiblePool.length) {
+            pList.createDiv({ text: "Нічого не знайдено", cls: "fc-zgraph-bar-label" });
+            return;
+          }
+          for (const n of visiblePool.slice(0, 120)) {
+            const zInfo = zoneById.get(n.zoneId);
+            const rowLbl = pList.createEl("label", { cls: "fc-props-row fc-gantt-picker-row" });
+            const cb = rowLbl.createEl("input", {
+              attr: { type: "checkbox", "data-fc-gantt-pick-item": n.path },
+            });
+            cb.checked = curSet.has(n.path);
+            const zDot = rowLbl.createSpan({ cls: "fc-zgraph-zone-dot fc-gantt-picker-dot" });
+            if (zDot.style && zInfo?.color) zDot.style.background = zInfo.color;
+            rowLbl.createSpan({ text: n.title, cls: "fc-props-key", attr: { title: n.path } });
+            if (zInfo?.code || zInfo?.label) {
+              rowLbl.createSpan({ text: zInfo.code || zInfo.label.slice(0, 6), cls: "fc-gantt-dir-tag" });
+            }
+            cb.addEventListener("change", () => {
+              const nextSet = new Set(ganttSelectedProjects);
+              if (cb.checked) nextSet.add(n.path);
+              else nextSet.delete(n.path);
+              ganttSelectedProjects = [...nextSet];
+              if (plugin.vaultConfig) {
+                plugin.vaultConfig.ganttSelectedProjects = ganttSelectedProjects;
+                void plugin.persist?.().catch(() => {});
+              }
+              renderGanttView();
+            });
+          }
+        };
+        renderPickerRows();
+        pSearchIn.addEventListener("input", () => {
+          ganttProjectPickerQuery = pSearchIn.value || "";
+          renderPickerRows();
+        });
+        selectAllPickerBtn.addEventListener("click", () => {
+          ganttSelectedProjects = pickerPool.map((n) => n.path).slice(0, 500);
+          if (plugin.vaultConfig) {
+            plugin.vaultConfig.ganttSelectedProjects = ganttSelectedProjects;
+            void plugin.persist?.().catch(() => {});
+          }
+          renderGanttView();
+        });
+        clearPickerBtn.addEventListener("click", () => {
+          ganttSelectedProjects = [];
+          if (plugin.vaultConfig) {
+            plugin.vaultConfig.ganttSelectedProjects = [];
+            void plugin.persist?.().catch(() => {});
+          }
+          renderGanttView();
+        });
+      }
+
       gInfo.createSpan({
         text: `${dated.length} на шкалі` + (undated.length ? ` · ${undated.length} без дати` : ""),
         cls: "fc-zgraph-gantt-count",
@@ -20369,18 +20929,48 @@ module.exports = class FlightClubMarkdown extends Plugin {
         attr: { type: "button", "data-fc-gantt-today": "", title: "Прокрутити шкалу до поточної дати" },
       });
 
-      const activeZonesForGantt = model.zones.filter((z) => !activeZone || z.id === activeZone);
-      const allCollapsed = activeZonesForGantt.length > 0 && activeZonesForGantt.every((z) => ganttCollapsedLanes.has(z.id));
-      const collapseAllBtn = gControls.createEl("button", {
-        text: allCollapsed ? "Розгорнути всі" : "Згорнути всі",
-        cls: "fc-zgraph-gantt-ctrl-btn",
-        attr: { type: "button", "data-fc-gantt-collapse-all": "" },
+      if (olderHiddenCount > 0 || ganttShowFullHistory) {
+        const historyBtn = gControls.createEl("button", {
+          text: ganttShowFullHistory ? "Актуальне вікно" : `◀ Раніше (${olderHiddenCount})`,
+          cls: "fc-zgraph-gantt-ctrl-btn" + (ganttShowFullHistory ? " is-active" : ""),
+          attr: {
+            type: "button",
+            "data-fc-gantt-history-toggle": "",
+            "aria-pressed": String(ganttShowFullHistory),
+            title: ganttShowFullHistory ? "Обмежити лівий край останніми 45 днями" : "Показати архівні проєкти раніше межі",
+          },
+        });
+        historyBtn.addEventListener("click", () => {
+          ganttShowFullHistory = !ganttShowFullHistory;
+          if (plugin.vaultConfig) {
+            plugin.vaultConfig.ganttShowFullHistory = ganttShowFullHistory;
+            void plugin.persist?.().catch(() => {});
+          }
+          renderGanttView();
+        });
+      }
+
+      const rawZonesForGantt = model.zones.filter((z) => !activeZone || z.id === activeZone);
+      const dirOrderMap = new Map(ganttDirectionOrder.map((id, i) => [id, i]));
+      const activeZonesForGantt = rawZonesForGantt.slice().sort((a, b) => {
+        const ia = dirOrderMap.has(a.id) ? dirOrderMap.get(a.id) : 1_000_000;
+        const ib = dirOrderMap.has(b.id) ? dirOrderMap.get(b.id) : 1_000_000;
+        if (ia !== ib) return ia - ib;
+        return 0;
       });
-      collapseAllBtn.addEventListener("click", () => {
-        if (allCollapsed) ganttCollapsedLanes.clear();
-        else activeZonesForGantt.forEach((z) => ganttCollapsedLanes.add(z.id));
-        renderGanttView();
-      });
+      if (!ganttFlatMode) {
+        const allCollapsed = activeZonesForGantt.length > 0 && activeZonesForGantt.every((z) => ganttCollapsedLanes.has(z.id));
+        const collapseAllBtn = gControls.createEl("button", {
+          text: allCollapsed ? "Розгорнути всі" : "Згорнути всі",
+          cls: "fc-zgraph-gantt-ctrl-btn",
+          attr: { type: "button", "data-fc-gantt-collapse-all": "" },
+        });
+        collapseAllBtn.addEventListener("click", () => {
+          if (allCollapsed) ganttCollapsedLanes.clear();
+          else activeZonesForGantt.forEach((z) => ganttCollapsedLanes.add(z.id));
+          renderGanttView();
+        });
+      }
 
       if (undated.length) {
         const undatedBtn = gControls.createEl("button", {
@@ -20394,26 +20984,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
         });
       }
 
-      // 2. Time Range & Track Metrics
-      const nowMs = Date.now();
-      const dayMs = 86_400_000;
-      const nowDate = new Date(nowMs);
-      const nowYear = nowDate.getUTCFullYear();
-      let rawMin = nowMs - 21 * dayMs;
-      let rawMax = nowMs + 28 * dayMs;
-      for (const n of dated) {
-        if (n.startMs < rawMin) rawMin = n.startMs;
-        const eMs = Number.isFinite(n.endMs) ? n.endMs : n.startMs;
-        if (eMs > rawMax) rawMax = eMs;
-        for (const t of n.tasks || []) {
-          if (Number.isFinite(t.dueMs)) {
-            if (t.dueMs < rawMin) rawMin = t.dueMs;
-            if (t.dueMs > rawMax) rawMax = t.dueMs;
-          }
-        }
-      }
-      const dStart = new Date(rawMin);
-      const minMs = Date.UTC(dStart.getUTCFullYear(), dStart.getUTCMonth(), 1);
+      // 2. Time Range & Track Metrics (with left boundary guard #72)
       const dEnd = new Date(rawMax);
       const maxMs = Date.UTC(dEnd.getUTCFullYear(), dEnd.getUTCMonth() + 1, 1);
       const spanMs = Math.max(28 * dayMs, maxMs - minMs);
@@ -20432,15 +21003,24 @@ module.exports = class FlightClubMarkdown extends Plugin {
       const trackPx = Math.max(260, Math.min(24000, Math.round(naturalTrackPx * ganttZoomScale)));
       const xPct = (ms) => Math.max(0, Math.min(100, ((ms - minMs) / spanMs) * 100));
       const wPct = (sMs, eMs) => {
-        const left = xPct(sMs);
-        const end = Math.max(sMs + dayMs, Number.isFinite(eMs) ? eMs : sMs + dayMs);
-        const rawW = ((end - sMs) / spanMs) * 100;
+        const effStart = Math.max(minMs, sMs);
+        const left = xPct(effStart);
+        const rawEnd = Math.max(sMs + dayMs, Number.isFinite(eMs) ? eMs : sMs + dayMs);
+        const effEnd = Math.max(effStart + dayMs, rawEnd);
+        const rawW = ((effEnd - effStart) / spanMs) * 100;
         return Math.max(0.9, Math.min(100 - left, rawW));
       };
       const todayPct = xPct(nowMs);
+      ganttLastMinMs = minMs;
+      ganttLastSpanMs = spanMs;
+      ganttLastTrackPx = trackPx;
 
       const scrollWrap = ganttEl.createDiv({ cls: "fc-zgraph-gantt-scroll" });
       currentScrollWrap = scrollWrap;
+      scrollWrap.addEventListener("scroll", () => {
+        ganttSavedLeftMs = minMs + ((scrollWrap.scrollLeft || 0) / Math.max(1, trackPx)) * spanMs;
+        ganttSavedScrollTop = scrollWrap.scrollTop || 0;
+      }, { passive: true });
       scrollWrap.addEventListener("wheel", (ev) => {
         if (!ev.ctrlKey && !ev.metaKey) return;
         ev.preventDefault();
@@ -20456,7 +21036,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       // Sticky Timeline Ruler Row + Draggable Left-Column Separator Resizer (#29)
       const rulerRow = grid.createDiv({ cls: "fc-zgraph-gantt-ruler-row" });
       const cornerEl = rulerRow.createDiv({
-        text: projectGroupedModes ? `${catMeta.label} / Проєкти` : `${catMeta.label} / Нотатки`,
+        text: ganttFlatMode ? "Проєкти (вільний порядок)" : (projectGroupedModes ? `${catMeta.label} / Проєкти` : `${catMeta.label} / Нотатки`),
         cls: "fc-zgraph-gantt-corner",
       });
       const colResizer = cornerEl.createSpan({
@@ -20645,8 +21225,23 @@ module.exports = class FlightClubMarkdown extends Plugin {
       };
 
       let draggingProjectPath = null;
+      let draggingLaneId = null;
+      const projectOrderMap = new Map(ganttProjectOrder.map((p, i) => [p, i]));
+      const sortGanttNotes = (arr) => arr.slice().sort((a, b) => {
+        const ia = projectOrderMap.has(a.path) ? projectOrderMap.get(a.path) : 1_000_000;
+        const ib = projectOrderMap.has(b.path) ? projectOrderMap.get(b.path) : 1_000_000;
+        if (ia !== ib) return ia - ib;
+        return a.startMs - b.startMs || a.title.localeCompare(b.title, "uk");
+      });
+      const renderedNoteOrder = [];
+      const clearRowDropClasses = () => {
+        for (const el of grid.querySelectorAll?.(".is-drop-target, .is-drop-before, .is-drop-after") || []) {
+          el.classList?.remove?.("is-drop-target", "is-drop-before", "is-drop-after");
+        }
+      };
 
-      const renderNoteRow = (note, color) => {
+      const renderNoteRow = (note, color, { showDirectionTag = false, directionCode = "" } = {}) => {
+        renderedNoteOrder.push(note.path);
         const noteTasks = Array.isArray(note.tasks) ? note.tasks : [];
         const openTasksCount = noteTasks.filter((t) => !t.done).length;
         const tasksExpanded = ganttExpandedTaskNotes.has(note.path);
@@ -20657,6 +21252,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
         });
         row.style?.setProperty?.("--fc-z-color", color);
         row.addEventListener("dragstart", (ev) => {
+          draggingLaneId = null;
           draggingProjectPath = note.path;
           row.classList?.add?.("is-row-dragging");
           try { ev.dataTransfer?.setData?.("text/plain", note.path); } catch {}
@@ -20664,16 +21260,60 @@ module.exports = class FlightClubMarkdown extends Plugin {
         row.addEventListener("dragend", () => {
           draggingProjectPath = null;
           row.classList?.remove?.("is-row-dragging");
-          for (const el of grid.querySelectorAll(".is-drop-target")) el.classList.remove("is-drop-target");
+          clearRowDropClasses();
+        });
+        row.addEventListener("dragover", (ev) => {
+          if (!draggingProjectPath || draggingProjectPath === note.path) return;
+          ev.preventDefault();
+          const rect = row.getBoundingClientRect?.();
+          const after = rect && rect.height > 0 ? (ev.clientY - rect.top) > rect.height * 0.5 : false;
+          row.classList?.toggle?.("is-drop-after", Boolean(after));
+          row.classList?.toggle?.("is-drop-before", !after);
+        });
+        row.addEventListener("dragleave", () => {
+          row.classList?.remove?.("is-drop-before", "is-drop-after");
+        });
+        row.addEventListener("drop", (ev) => {
+          const droppedPath = draggingProjectPath || ev.dataTransfer?.getData?.("text/plain") || "";
+          if (!droppedPath || droppedPath === note.path) return;
+          ev.preventDefault();
+          ev.stopPropagation();
+          const rect = row.getBoundingClientRect?.();
+          const after = rect && rect.height > 0 ? (ev.clientY - rect.top) > rect.height * 0.5 : false;
+          clearRowDropClasses();
+          draggingProjectPath = null;
+          const visibleSet = new Set(renderedNoteOrder);
+          const merged = [...renderedNoteOrder, ...ganttProjectOrder.filter((p) => !visibleSet.has(p))];
+          const without = merged.filter((p) => p !== droppedPath);
+          const targetIdx = without.indexOf(note.path);
+          const insertAt = targetIdx === -1 ? without.length : (after ? targetIdx + 1 : targetIdx);
+          without.splice(insertAt, 0, droppedPath);
+          ganttProjectOrder = without.slice(0, 500);
+          if (plugin.vaultConfig) {
+            plugin.vaultConfig.ganttProjectOrder = ganttProjectOrder;
+            void plugin.persist?.().catch(() => {});
+          }
+          renderGanttView();
         });
 
         const lCell = row.createDiv({ cls: "fc-zgraph-gantt-label-cell" });
+        const grip = lCell.createSpan({
+          cls: "fc-gantt-drag-grip",
+          attr: { "data-fc-gantt-row-grip": note.path, title: "Перетягнути проєкт вище/нижче" },
+        });
+        const gripSvg = fcGraphIconSvg("grip", doc, 12);
+        if (gripSvg) grip.append(gripSvg);
+
         const selectBtn = lCell.createEl("button", {
           cls: "fc-zgraph-gantt-note-btn",
           attr: { type: "button", title: `${note.title} · ${note.path}` },
         });
         bindHoverPreview(selectBtn, note.path);
-        selectBtn.createSpan({ text: note.title, cls: "fc-zgraph-gantt-note-title" });
+        const titleLine = selectBtn.createDiv({ cls: "fc-gantt-note-title-line" });
+        if (showDirectionTag && directionCode) {
+          titleLine.createSpan({ text: directionCode, cls: "fc-gantt-dir-tag" });
+        }
+        titleLine.createSpan({ text: note.title, cls: "fc-zgraph-gantt-note-title" });
 
         // Render ONLY explicitly toggled Properties under project title (NO hardcoded 23.11.2026!)
         if (ganttVisibleProps.size > 0 && note.frontmatter) {
@@ -20728,20 +21368,24 @@ module.exports = class FlightClubMarkdown extends Plugin {
 
         const endMs = Number.isFinite(note.endMs) ? note.endMs : note.startMs;
         const barW = wPct(note.startMs, endMs);
+        const clippedLeft = note.startMs < minMs;
         const barTone = fcResolveGanttBarColor(note, color, ganttColorCfg, propColorMap);
         const bar = track.createDiv({
           cls: "fc-zgraph-gantt-bar"
             + (selectedNodeId === note.id ? " is-selected" : "")
-            + (barTone.isLight ? " is-light-bar" : ""),
+            + (barTone.isLight ? " is-light-bar" : "")
+            + (clippedLeft ? " is-clipped-left" : ""),
           attr: {
             role: "button",
             tabindex: "0",
+            draggable: "false",
             "data-fc-gantt-bar": note.path,
             ...(barTone.code ? { "data-fc-status-code": barTone.code } : {}),
             ...(barTone.key ? { "data-fc-color-key": barTone.key } : {}),
             title: `${note.title}\n${fmtSpan(note.startMs, endMs)}\nТягніть центр щоб змістити або краї для Старт / Дедлайн`,
           },
         });
+        bar.addEventListener("dragstart", (ev) => ev.preventDefault());
         bindHoverPreview(bar, note.path);
         if (bar.style) {
           bar.style.left = `${xPct(note.startMs).toFixed(3)}%`;
@@ -21057,7 +21701,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
         }
       };
 
-      // 3. Direction Lanes (with Drag-and-Drop Drop Zones!)
+      // 3. Flat Mode (arbitrary selected / all projects sorted freely across directions, #74) OR Direction Lanes (#69, #73)
       const byZoneDated = new Map();
       for (const n of dated) {
         if (!byZoneDated.has(n.zoneId)) byZoneDated.set(n.zoneId, []);
@@ -21065,166 +21709,263 @@ module.exports = class FlightClubMarkdown extends Plugin {
       }
 
       let renderedDatedLanes = 0;
-      for (const z of activeZonesForGantt) {
-        const zNotes = (byZoneDated.get(z.id) || []).slice().sort((a, b) => a.startMs - b.startMs || a.title.localeCompare(b.title, "uk"));
-        if (!zNotes.length && !z.folder) continue;
-        if (!zNotes.length && activeZone) continue;
-        const hasNotes = zNotes.length > 0;
-        if (hasNotes) renderedDatedLanes++;
-        const collapsed = ganttCollapsedLanes.has(z.id);
-        let zMin = Infinity, zMax = -Infinity;
-        for (const n of zNotes) {
-          if (n.startMs < zMin) zMin = n.startMs;
-          const e = Number.isFinite(n.endMs) ? n.endMs : n.startMs;
-          if (e > zMax) zMax = e;
+      if (ganttFlatMode) {
+        const flatNotes = sortGanttNotes(
+          activeZone ? (byZoneDated.get(activeZone) || []) : dated,
+        );
+        if (flatNotes.length) {
+          renderedDatedLanes = 1;
+          for (const item of flatNotes) {
+            const zInfo = zoneById.get(item.zoneId);
+            renderNoteRow(item, zInfo?.color || "#71717a", {
+              showDirectionTag: true,
+              directionCode: zInfo?.code || (zInfo?.label ? zInfo.label.slice(0, 3) : ""),
+            });
+          }
         }
+      } else {
+        for (const z of activeZonesForGantt) {
+          const zNotes = sortGanttNotes(byZoneDated.get(z.id) || []);
+          if (!zNotes.length && !z.folder) continue;
+          if (!zNotes.length && (activeZone || selectedProjectSet)) continue;
+          const hasNotes = zNotes.length > 0;
+          if (hasNotes) renderedDatedLanes++;
+          const collapsed = ganttCollapsedLanes.has(z.id);
+          let zMin = Infinity, zMax = -Infinity;
+          for (const n of zNotes) {
+            if (n.startMs < zMin) zMin = n.startMs;
+            const e = Number.isFinite(n.endMs) ? n.endMs : n.startMs;
+            if (e > zMax) zMax = e;
+          }
 
-        const laneRow = grid.createDiv({
-          cls: "fc-zgraph-gantt-lane-row" + (collapsed ? " is-collapsed" : "") + (!hasNotes ? " is-empty-lane" : ""),
-          attr: { "data-fc-gantt-lane": z.id, ...(z.folder ? { "data-fc-lane-folder": z.folder } : {}) },
-        });
-        laneRow.style?.setProperty?.("--fc-z-color", z.color);
-        if (z.folder && mode === "domains") {
+          const laneRow = grid.createDiv({
+            cls: "fc-zgraph-gantt-lane-row" + (collapsed ? " is-collapsed" : "") + (!hasNotes ? " is-empty-lane" : ""),
+            attr: {
+              "data-fc-gantt-lane": z.id,
+              ...(!activeZone ? { draggable: "true" } : {}),
+              ...(z.folder ? { "data-fc-lane-folder": z.folder } : {}),
+            },
+          });
+          laneRow.style?.setProperty?.("--fc-z-color", z.color);
+          if (!activeZone) {
+            laneRow.addEventListener("dragstart", (ev) => {
+              draggingProjectPath = null;
+              draggingLaneId = z.id;
+              laneRow.classList?.add?.("is-row-dragging");
+              try {
+                ev.dataTransfer?.setData?.("application/x-fc-lane", z.id);
+                ev.dataTransfer?.setData?.("text/plain", `lane:${z.id}`);
+              } catch {}
+            });
+            laneRow.addEventListener("dragend", () => {
+              draggingLaneId = null;
+              laneRow.classList?.remove?.("is-row-dragging");
+              clearRowDropClasses();
+            });
+          }
           laneRow.addEventListener("dragover", (ev) => {
-            if (!draggingProjectPath) return;
-            ev.preventDefault();
-            laneRow.classList.add("is-drop-target");
+            if (draggingLaneId && draggingLaneId !== z.id) {
+              ev.preventDefault();
+              const rect = laneRow.getBoundingClientRect?.();
+              const after = rect && rect.height > 0 ? (ev.clientY - rect.top) > rect.height * 0.5 : false;
+              laneRow.classList?.toggle?.("is-drop-after", Boolean(after));
+              laneRow.classList?.toggle?.("is-drop-before", !after);
+              return;
+            }
+            if (draggingProjectPath && z.folder && mode === "domains") {
+              ev.preventDefault();
+              laneRow.classList.add("is-drop-target");
+            }
           });
-          laneRow.addEventListener("dragleave", () => laneRow.classList.remove("is-drop-target"));
+          laneRow.addEventListener("dragleave", () => {
+            laneRow.classList?.remove?.("is-drop-target", "is-drop-before", "is-drop-after");
+          });
           laneRow.addEventListener("drop", async (ev) => {
-            ev.preventDefault();
-            laneRow.classList.remove("is-drop-target");
-            const droppedPath = draggingProjectPath || ev.dataTransfer?.getData?.("text/plain") || "";
-            draggingProjectPath = null;
-            if (!droppedPath) return;
-            const res = await plugin.moveNoteToDirectionFolder(droppedPath, z.folder);
-            if (res.ok && !res.unchanged) {
-              new Notice(`Переміщено у напрям «${z.label}»`);
-              rebuild({ preserveViewport: true });
-            } else if (!res.ok) {
-              new Notice(res.error || "Не вдалося перемістити проєкт.");
-            }
-          });
-        }
-
-        const laneBtn = laneRow.createEl("button", {
-          cls: "fc-zgraph-gantt-lane-btn",
-          attr: { type: "button", "aria-expanded": String(!collapsed) },
-        });
-        laneBtn.createSpan({ text: collapsed ? "▸" : "▾", cls: "fc-zgraph-gantt-chev" });
-        laneBtn.createSpan({ cls: "fc-zgraph-zone-dot" });
-        laneBtn.createSpan({ text: z.label, cls: "fc-zgraph-gantt-lane-title" });
-        laneBtn.createSpan({ text: String(zNotes.length), cls: "fc-zgraph-gantt-lane-cnt" });
-        laneBtn.addEventListener("click", () => {
-          if (ganttCollapsedLanes.has(z.id)) ganttCollapsedLanes.delete(z.id);
-          else ganttCollapsedLanes.add(z.id);
-          renderGanttView();
-        });
-
-        const laneTrack = laneRow.createDiv({ cls: "fc-zgraph-gantt-track" });
-        appendGuidesToTrack(laneTrack);
-        if (hasNotes && Number.isFinite(zMin) && Number.isFinite(zMax)) {
-          const laneW = wPct(zMin, zMax);
-          const laneBar = laneTrack.createDiv({
-            cls: "fc-zgraph-gantt-lane-bar",
-            attr: { title: `${z.label}: ${fmtSpan(zMin, zMax)}` },
-          });
-          if (laneBar.style) {
-            laneBar.style.left = `${xPct(zMin).toFixed(3)}%`;
-            laneBar.style.width = `${laneW.toFixed(3)}%`;
-          }
-          if (laneW >= 7.5) {
-            laneBar.createSpan({ text: fmtSpan(zMin, zMax), cls: "fc-zgraph-gantt-lane-span" });
-          }
-        }
-
-        if (collapsed || !hasNotes) continue;
-
-        const rowCap = ganttExpandedLanes.has(z.id) ? zNotes.length : 40;
-        const projMap = new Map();
-        for (const n of zNotes) {
-          const pKey = n.projectKey || "__general__";
-          if (!projMap.has(pKey)) {
-            projMap.set(pKey, { key: pKey, label: n.projectLabel || "Загальний потік", items: [], minMs: Infinity, maxMs: -Infinity });
-          }
-          const grp = projMap.get(pKey);
-          grp.items.push(n);
-          if (n.startMs < grp.minMs) grp.minMs = n.startMs;
-          const e = Number.isFinite(n.endMs) ? n.endMs : n.startMs;
-          if (e > grp.maxMs) grp.maxMs = e;
-        }
-        const projectGroups = [...projMap.values()].sort((a, b) => a.minMs - b.minMs);
-        const showProjects = (projectGroupedModes && projectGroups.length >= 2)
-          || (!projectGroupedModes && projectGroups.length >= 3 && zNotes.length >= 8);
-
-        let emitted = 0;
-        if (showProjects) {
-          for (const proj of projectGroups) {
-            if (emitted >= rowCap) break;
-            const pStateKey = `${z.id}::${proj.key}`;
-            const pCollapsed = ganttCollapsedProjects.has(pStateKey);
-            const pRow = grid.createDiv({
-              cls: "fc-zgraph-gantt-project-row" + (pCollapsed ? " is-collapsed" : ""),
-              attr: { "data-fc-gantt-project": pStateKey },
-            });
-            pRow.style?.setProperty?.("--fc-z-color", z.color);
-            const pBtn = pRow.createEl("button", {
-              cls: "fc-zgraph-gantt-project-cell fc-zgraph-gantt-project-btn",
-              attr: {
-                type: "button",
-                "data-fc-gantt-project-toggle": pStateKey,
-                "aria-expanded": String(!pCollapsed),
-                "aria-label": `${proj.label} (${proj.items.length})`,
-                title: `${pCollapsed ? "Розгорнути групу" : "Згорнути групу"}: ${proj.label}`,
-              },
-            });
-            const pDoc = pBtn?.ownerDocument;
-            const pSvg = pDoc && typeof pDoc.createElementNS === "function" ? fcUiIconSvg("chevronDown", pDoc, 13) : null;
-            if (pSvg) {
-              pSvg.setAttribute("class", "fc-ui-icon fc-gantt-project-chev");
-              pBtn.append(pSvg);
-            } else {
-              pBtn.createSpan({ text: pCollapsed ? "▸" : "▾", cls: "fc-gantt-project-chev-fallback", attr: { "aria-hidden": "true" } });
-            }
-            pBtn.createSpan({ text: proj.label, cls: "fc-zgraph-gantt-project-title", attr: { title: proj.label } });
-            pBtn.createSpan({ text: String(proj.items.length), cls: "fc-zgraph-gantt-project-cnt" });
-            pBtn.addEventListener("click", () => {
-              if (ganttCollapsedProjects.has(pStateKey)) ganttCollapsedProjects.delete(pStateKey);
-              else ganttCollapsedProjects.add(pStateKey);
+            const rawLane = draggingLaneId || ev.dataTransfer?.getData?.("application/x-fc-lane") || "";
+            if (rawLane && rawLane !== z.id) {
+              ev.preventDefault();
+              ev.stopPropagation();
+              const rect = laneRow.getBoundingClientRect?.();
+              const after = rect && rect.height > 0 ? (ev.clientY - rect.top) > rect.height * 0.5 : false;
+              clearRowDropClasses();
+              draggingLaneId = null;
+              const baseOrder = activeZonesForGantt.map((zn) => zn.id);
+              const baseSet = new Set(baseOrder);
+              const merged = [...baseOrder, ...ganttDirectionOrder.filter((id) => !baseSet.has(id))];
+              const without = merged.filter((id) => id !== rawLane);
+              const targetIdx = without.indexOf(z.id);
+              const insertAt = targetIdx === -1 ? without.length : (after ? targetIdx + 1 : targetIdx);
+              without.splice(insertAt, 0, rawLane);
+              ganttDirectionOrder = without.slice(0, 60);
+              if (plugin.vaultConfig) {
+                plugin.vaultConfig.ganttDirectionOrder = ganttDirectionOrder;
+                void plugin.persist?.().catch(() => {});
+              }
               renderGanttView();
-            });
-            const pTrack = pRow.createDiv({ cls: "fc-zgraph-gantt-track" });
-            appendGuidesToTrack(pTrack);
-            const pBar = pTrack.createDiv({ cls: "fc-zgraph-gantt-project-bar", attr: { title: `${proj.label}: ${fmtSpan(proj.minMs, proj.maxMs)}` } });
-            if (pBar.style) {
-              pBar.style.left = `${xPct(proj.minMs).toFixed(3)}%`;
-              pBar.style.width = `${wPct(proj.minMs, proj.maxMs).toFixed(3)}%`;
+              return;
             }
-            if (!pCollapsed) {
-              for (const item of proj.items) {
-                if (emitted >= rowCap) break;
-                renderNoteRow(item, z.color);
-                emitted++;
+            if (z.folder && mode === "domains") {
+              ev.preventDefault();
+              laneRow.classList.remove("is-drop-target");
+              const droppedPath = draggingProjectPath || ev.dataTransfer?.getData?.("text/plain") || "";
+              draggingProjectPath = null;
+              if (!droppedPath || droppedPath.startsWith("lane:")) return;
+              const res = await plugin.moveNoteToDirectionFolder(droppedPath, z.folder);
+              if (res.ok && !res.unchanged) {
+                new Notice(`Переміщено у напрям «${z.label}»`);
+                rebuild({ preserveViewport: true });
+              } else if (!res.ok) {
+                new Notice(res.error || "Не вдалося перемістити проєкт.");
               }
             }
-          }
-        } else {
-          for (const item of zNotes.slice(0, rowCap)) {
-            renderNoteRow(item, z.color);
-          }
-        }
-
-        if (zNotes.length > rowCap) {
-          const moreRow = grid.createDiv({ cls: "fc-zgraph-gantt-more-row" });
-          const moreBtn = moreRow.createEl("button", {
-            text: `Показати ще ${zNotes.length - rowCap} у «${z.label}»`,
-            cls: "fc-zgraph-drawer-more",
-            attr: { type: "button", "data-fc-gantt-expand-lane": z.id },
           });
-          moreBtn.addEventListener("click", () => {
-            ganttExpandedLanes.add(z.id);
+
+          const laneBtn = laneRow.createEl("button", {
+            cls: "fc-zgraph-gantt-lane-btn",
+            attr: { type: "button", "aria-expanded": String(!collapsed) },
+          });
+          if (!activeZone) {
+            const laneGrip = laneBtn.createSpan({
+              cls: "fc-gantt-drag-grip is-lane",
+              attr: { "data-fc-gantt-lane-grip": z.id, title: "Перетягнути напрям вище/нижче" },
+            });
+            const lgSvg = fcGraphIconSvg("grip", doc, 12);
+            if (lgSvg) laneGrip.append(lgSvg);
+          }
+          laneBtn.createSpan({ text: collapsed ? "▸" : "▾", cls: "fc-zgraph-gantt-chev" });
+          laneBtn.createSpan({ cls: "fc-zgraph-zone-dot" });
+          laneBtn.createSpan({ text: z.label, cls: "fc-zgraph-gantt-lane-title" });
+          laneBtn.createSpan({ text: String(zNotes.length), cls: "fc-zgraph-gantt-lane-cnt" });
+          laneBtn.addEventListener("click", () => {
+            if (ganttCollapsedLanes.has(z.id)) ganttCollapsedLanes.delete(z.id);
+            else ganttCollapsedLanes.add(z.id);
             renderGanttView();
           });
+
+          const laneTrack = laneRow.createDiv({ cls: "fc-zgraph-gantt-track" });
+          appendGuidesToTrack(laneTrack);
+          if (hasNotes && Number.isFinite(zMin) && Number.isFinite(zMax)) {
+            const laneW = wPct(zMin, zMax);
+            const laneBar = laneTrack.createDiv({
+              cls: "fc-zgraph-gantt-lane-bar" + (zMin < minMs ? " is-clipped-left" : ""),
+              attr: { title: `${z.label}: ${fmtSpan(zMin, zMax)}` },
+            });
+            if (laneBar.style) {
+              laneBar.style.left = `${xPct(Math.max(minMs, zMin)).toFixed(3)}%`;
+              laneBar.style.width = `${laneW.toFixed(3)}%`;
+            }
+            if (laneW >= 7.5) {
+              laneBar.createSpan({ text: fmtSpan(zMin, zMax), cls: "fc-zgraph-gantt-lane-span" });
+            }
+          }
+
+          if (collapsed || !hasNotes) continue;
+
+          const rowCap = ganttExpandedLanes.has(z.id) ? zNotes.length : 40;
+          const laneNorm = String(z.label || z.folder || "").trim().toLowerCase();
+          const folderNorm = String(z.folder || "").trim().toLowerCase();
+          const directNotes = [];
+          const projMap = new Map();
+          for (const n of zNotes) {
+            const pKey = n.projectKey || "__general__";
+            const pLabelNorm = String(n.projectLabel || "").trim().toLowerCase();
+            // Do NOT render redundant accordion `> F - FUNDRAISING` inside lane `• F - FUNDRAISING` (#73)!
+            const isSameAsLane = pKey.startsWith("folder:") && (pLabelNorm === laneNorm || (folderNorm && pLabelNorm === folderNorm));
+            if (isSameAsLane) {
+              directNotes.push(n);
+              continue;
+            }
+            if (!projMap.has(pKey)) {
+              projMap.set(pKey, { key: pKey, label: n.projectLabel || "Загальний потік", items: [], minMs: Infinity, maxMs: -Infinity });
+            }
+            const grp = projMap.get(pKey);
+            grp.items.push(n);
+            if (n.startMs < grp.minMs) grp.minMs = n.startMs;
+            const e = Number.isFinite(n.endMs) ? n.endMs : n.startMs;
+            if (e > grp.maxMs) grp.maxMs = e;
+          }
+          const projectGroups = [...projMap.values()].sort((a, b) => a.minMs - b.minMs);
+          const showProjects = (projectGroupedModes && projectGroups.length >= 2)
+            || (!projectGroupedModes && projectGroups.length >= 3 && zNotes.length >= 8)
+            || (projectGroupedModes && projectGroups.length >= 1 && directNotes.length > 0 && projectGroups.some((g) => g.key.startsWith("proj:") || g.key.startsWith("stream:")));
+
+          let emitted = 0;
+          if (showProjects) {
+            for (const item of directNotes) {
+              if (emitted >= rowCap) break;
+              renderNoteRow(item, z.color);
+              emitted++;
+            }
+            for (const proj of projectGroups) {
+              if (emitted >= rowCap) break;
+              const pStateKey = `${z.id}::${proj.key}`;
+              const pCollapsed = ganttCollapsedProjects.has(pStateKey);
+              const pRow = grid.createDiv({
+                cls: "fc-zgraph-gantt-project-row" + (pCollapsed ? " is-collapsed" : ""),
+                attr: { "data-fc-gantt-project": pStateKey },
+              });
+              pRow.style?.setProperty?.("--fc-z-color", z.color);
+              const pBtn = pRow.createEl("button", {
+                cls: "fc-zgraph-gantt-project-cell fc-zgraph-gantt-project-btn",
+                attr: {
+                  type: "button",
+                  "data-fc-gantt-project-toggle": pStateKey,
+                  "aria-expanded": String(!pCollapsed),
+                  "aria-label": `${proj.label} (${proj.items.length})`,
+                  title: `${pCollapsed ? "Розгорнути групу" : "Згорнути групу"}: ${proj.label}`,
+                },
+              });
+              const pDoc = pBtn?.ownerDocument;
+              const pSvg = pDoc && typeof pDoc.createElementNS === "function" ? fcUiIconSvg("chevronDown", pDoc, 13) : null;
+              if (pSvg) {
+                pSvg.setAttribute("class", "fc-ui-icon fc-gantt-project-chev");
+                pBtn.append(pSvg);
+              } else {
+                pBtn.createSpan({ text: pCollapsed ? "▸" : "▾", cls: "fc-gantt-project-chev-fallback", attr: { "aria-hidden": "true" } });
+              }
+              pBtn.createSpan({ text: proj.label, cls: "fc-zgraph-gantt-project-title", attr: { title: proj.label } });
+              pBtn.createSpan({ text: String(proj.items.length), cls: "fc-zgraph-gantt-project-cnt" });
+              pBtn.addEventListener("click", () => {
+                if (ganttCollapsedProjects.has(pStateKey)) ganttCollapsedProjects.delete(pStateKey);
+                else ganttCollapsedProjects.add(pStateKey);
+                renderGanttView();
+              });
+              const pTrack = pRow.createDiv({ cls: "fc-zgraph-gantt-track" });
+              appendGuidesToTrack(pTrack);
+              const pBar = pTrack.createDiv({
+                cls: "fc-zgraph-gantt-project-bar" + (proj.minMs < minMs ? " is-clipped-left" : ""),
+                attr: { title: `${proj.label}: ${fmtSpan(proj.minMs, proj.maxMs)}` },
+              });
+              if (pBar.style) {
+                pBar.style.left = `${xPct(Math.max(minMs, proj.minMs)).toFixed(3)}%`;
+                pBar.style.width = `${wPct(proj.minMs, proj.maxMs).toFixed(3)}%`;
+              }
+              if (!pCollapsed) {
+                for (const item of proj.items) {
+                  if (emitted >= rowCap) break;
+                  renderNoteRow(item, z.color);
+                  emitted++;
+                }
+              }
+            }
+          } else {
+            for (const item of zNotes.slice(0, rowCap)) {
+              renderNoteRow(item, z.color);
+            }
+          }
+
+          if (zNotes.length > rowCap) {
+            const moreRow = grid.createDiv({ cls: "fc-zgraph-gantt-more-row" });
+            const moreBtn = moreRow.createEl("button", {
+              text: `Показати ще ${zNotes.length - rowCap} у «${z.label}»`,
+              cls: "fc-zgraph-drawer-more",
+              attr: { type: "button", "data-fc-gantt-expand-lane": z.id },
+            });
+            moreBtn.addEventListener("click", () => {
+              ganttExpandedLanes.add(z.id);
+              renderGanttView();
+            });
+          }
         }
       }
 
@@ -21378,12 +22119,28 @@ module.exports = class FlightClubMarkdown extends Plugin {
         ganttScrollTodayNext = false;
         ganttRestoreScrollRatio = null;
         scrollToToday(false);
+        ganttSavedLeftMs = minMs + ((scrollWrap.scrollLeft || 0) / Math.max(1, trackPx)) * spanMs;
       } else if (typeof ganttRestoreScrollRatio === "number" && Number.isFinite(ganttRestoreScrollRatio)) {
         const ratio = ganttRestoreScrollRatio;
         ganttRestoreScrollRatio = null;
         const totalW = effectiveLeftW + trackPx;
         const targetLeft = Math.max(0, Math.round(ratio * totalW - (scrollWrap.clientWidth || measuredStageW) * 0.5));
         scrollWrap.scrollLeft = targetLeft;
+        scrollWrap.scrollTop = ganttSavedScrollTop || 0;
+        ganttSavedLeftMs = minMs + ((scrollWrap.scrollLeft || 0) / Math.max(1, trackPx)) * spanMs;
+      } else if (typeof ganttSavedLeftMs === "number" && Number.isFinite(ganttSavedLeftMs)) {
+        const rawTarget = Math.max(0, Math.round(((ganttSavedLeftMs - minMs) / spanMs) * trackPx));
+        const applySavedScroll = () => {
+          if (scrollWrap.scrollWidth > (scrollWrap.clientWidth || 0)) {
+            const maxLeft = Math.max(0, scrollWrap.scrollWidth - (scrollWrap.clientWidth || 0));
+            scrollWrap.scrollLeft = Math.max(0, Math.min(maxLeft, rawTarget));
+          } else {
+            scrollWrap.scrollLeft = rawTarget;
+          }
+          if (ganttSavedScrollTop > 0) scrollWrap.scrollTop = ganttSavedScrollTop;
+        };
+        applySavedScroll();
+        if (rawTarget > 0) scheduleFrame(applySavedScroll);
       }
     };
 
@@ -23399,6 +24156,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       ["driveAutoSync", "Автоматичний двосторонній сінк з Google Drive"],
       ["refreshOnStartup", "Синхронізувати при запуску Obsidian"],
       ["quietSyncNotices", "Приглушити спливаючі сповіщення фонової синхронізації"],
+      ["enforceSameFolderAttachments", "Вкладення у ту саму папку, що й поточна нотатка (./)"],
       ["importPages", "Імпортувати доступні сторінки бази знань /m/"],
       ["importPhotos", "Завантажувати фото майна"],
     ]) {
@@ -23415,6 +24173,10 @@ module.exports = class FlightClubMarkdown extends Plugin {
         try {
           await this.persist();
           if (key === "driveAutoSync" && checkbox.checked) void this.runAutomaticDriveSync();
+          if (key === "enforceSameFolderAttachments" && checkbox.checked) {
+            this.ensureAttachmentSameFolder({ force: true });
+            new Notice("Налаштування Obsidian оновлено: нові вкладення зберігаються в тій самій папці (./).");
+          }
           this.refreshDockViews();
         } catch {
           this.vaultConfig[key] = previous;
@@ -28039,7 +28801,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
         staffTreeSyncState: this.staffTreeSyncState,
         driveFiles: Object.fromEntries(this.driveFiles ?? []),
         driveFolders: Object.fromEntries(this.driveFolders ?? []),
-        pendingDriveDeletes: (this.pendingDriveDeletes ?? []).slice(-200),
+        pendingDriveDeletes: (this.pendingDriveDeletes ?? []).slice(-1000),
         pendingDriveMoves: (this.pendingDriveMoves ?? []).slice(-200),
         pendingFolderOps: (this.pendingFolderOps ?? []).slice(-200),
         driveLastSummary: this.driveLastSummary ?? null,
