@@ -8,6 +8,7 @@ const {
   isReservedSystemPath,
   isIgnoredLocalFile,
   isLegacyFlightClubSubtree,
+  isLegacyRemoteFlightClubPath,
   detectDirectionHomoglyph,
   buildCaseCollisionIndex,
 } = require("./paths.cjs");
@@ -54,6 +55,12 @@ function evaluateSafetyGate(plan, { baseCount = 0, localCount = 0, remoteCount =
   const localDeletes = plan?.localDeletes?.length || 0;
   const folderDeletes = plan?.unconfirmedFolderDeletes?.length || 0;
   const uncapturedMissing = plan?.uncapturedMissing?.length || 0;
+  const homoglyphWarnings = Array.isArray(plan?.homoglyphWarnings)
+    ? plan.homoglyphWarnings.length
+    : (Array.isArray(plan?.warnings) ? plan.warnings.filter((w) => w?.code === "DIRECTION_HOMOGLYPH").length : 0);
+  const caseCollisions = Array.isArray(plan?.caseCollisions)
+    ? plan.caseCollisions.length
+    : (Array.isArray(plan?.conflicts) ? plan.conflicts.filter((c) => c?.reason === "case_collision").length : 0);
 
   const reasons = [];
   if (vaultState === "EMPTIED_VAULT") {
@@ -80,6 +87,8 @@ function evaluateSafetyGate(plan, { baseCount = 0, localCount = 0, remoteCount =
       localDeletes,
       folderDeletes,
       uncapturedMissing,
+      homoglyphWarnings,
+      caseCollisions,
       baseCount,
       localCount,
       remoteCount,
@@ -111,7 +120,7 @@ function planDriveSync({
   const localList = toArray(localFiles)
     .filter((f) => f && typeof f.path === "string" && !isReservedSystemPath(f.path) && !isIgnoredLocalFile(f.path))
     .map((f) => ({ ...f, path: canonicalizeRelPath(f.path), fold: foldPath(canonicalizeRelPath(f.path)) }));
-  const remoteList = toArray(remoteFiles)
+  const rawRemoteList = toArray(remoteFiles)
     .filter((f) => f && f.id && typeof f.path === "string" && isValidVaultPath(nfc(f.path)))
     .map((f) => ({
       ...f,
@@ -120,6 +129,7 @@ function planDriveSync({
       version: f.version != null ? String(f.version) : String(f.revision?.version || ""),
       md5: f.md5 || f.revision?.md5Checksum || null,
     }));
+  const remoteList = rawRemoteList.filter((f) => !isLegacyRemoteFlightClubPath(f.path, localRoot, rawRemoteList));
 
   const emptyPlanBase = {
     ops: [],
@@ -238,8 +248,11 @@ function planDriveSync({
   for (const col of [...localCol.collisions, ...remoteCol.collisions]) {
     conflicts.push({ action: "conflict", reason: "case_collision", key: col.key, paths: col.paths });
   }
+  const caseCollisions = conflicts.filter((c) => c.reason === "case_collision");
+  const homoglyphWarnings = warnings.filter((w) => w.code === "DIRECTION_HOMOGLYPH");
 
   // Inspect folder delete ops for unconfirmed non-empty folder deletions!
+  const confirmedDeleteFolderFolds = [];
   if (!bootstrapMode) {
     for (const fop of pendingFolderOps || []) {
       if (!fop || typeof fop !== "object") continue;
@@ -248,9 +261,11 @@ function planDriveSync({
       const folderPath = canonicalizeRelPath(fop.path || "");
       const folderFold = foldPath(folderPath);
       const hasRemoteChildren = remoteList.some((r) => r.fold === folderFold || r.fold.startsWith(folderFold + "/"));
-      const isConfirmed = Boolean(fop.confirmed || (fop.folderId && confirmedFolderDeleteIds.has(fop.folderId)));
+      const isConfirmed = Boolean(fop.confirmed || policy.allowBulkTrash || (fop.folderId && confirmedFolderDeleteIds.has(fop.folderId)));
       if ((hasRemoteChildren || fop.onlyIfEmpty === false) && !isConfirmed) {
         unconfirmedFolderDeletes.push({ action: "folder_delete_blocked", folderId: fop.folderId || null, path: folderPath, hasRemoteChildren });
+      } else if (isConfirmed && folderFold) {
+        confirmedDeleteFolderFolds.push(folderFold);
       }
     }
   }
@@ -304,7 +319,7 @@ function planDriveSync({
         const md5Hits = (localByMd5.get(String(remote.md5).toLowerCase()) || []).filter((l) => !claimedLocalFolds.has(l.fold) && !remoteByFold.has(l.fold) && !baseByFold.has(l.fold));
         if (md5Hits.length === 1) targetLocal = md5Hits[0];
       }
-      if (targetLocal && !isLegacyFlightClubSubtree(targetLocal.path, localRoot)) {
+      if (targetLocal && !isLegacyFlightClubSubtree(targetLocal.path, localRoot, rawRemoteList)) {
         if (canEdit && pushLocal) {
           const localChanged = !fastStatMatch(base, targetLocal);
           const remoteChanged = remote.version !== base.version;
@@ -364,6 +379,8 @@ function planDriveSync({
         }
       } else if (remoteChanged) {
         pulls.push({ action: "pull_update", fileId: remote.id, path: remote.path, remote, base, reason: "restored_remote_edit" });
+      } else if (confirmedDeleteFolderFolds.some((f) => remote.fold === f || remote.fold.startsWith(f + "/"))) {
+        deferred.push({ action: "deferred", fileId: remote.id, path: remote.path, reason: "confirmed_folder_delete" });
       } else {
         // Uncaptured missing local file: NEVER auto-trash; track separately so Safety Gate catches bulk anomalies!
         uncapturedMissing.push({ action: "uncaptured_missing_local", fileId: remote.id, path: remote.path, remote, base });
@@ -418,7 +435,7 @@ function planDriveSync({
   // Phase D: Brand-new local files not in base or remote.
   for (const local of localList) {
     if (collidedFolds.has(local.fold) || claimedLocalFolds.has(local.fold)) continue;
-    if (isLegacyFlightClubSubtree(local.path, localRoot)) {
+    if (isLegacyFlightClubSubtree(local.path, localRoot, rawRemoteList)) {
       deferred.push({ action: "deferred", fileId: null, path: local.path, reason: "legacy_flightclub_guarded" });
       continue;
     }
@@ -456,6 +473,8 @@ function planDriveSync({
     conflicts,
     deferred,
     warnings,
+    homoglyphWarnings,
+    caseCollisions,
     adoptCount,
     noopCount,
     stats: {

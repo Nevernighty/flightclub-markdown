@@ -61,19 +61,93 @@ function isIgnoredLocalFile(fullPath) {
 
 const DIRECTION_ROOT_RE = /^[A-ZА-ЯІЇЄ]\s*-\s*\S/u;
 
+function hasCanonicalRemoteRoot(remoteFiles) {
+  if (!Array.isArray(remoteFiles) || remoteFiles.length === 0) return false;
+  return remoteFiles.some((f) => {
+    const rp = canonicalizeRelPath(String(f?.path || ""));
+    return rp && (!LEGACY_FC_SUBTREE.test(rp) || DIRECTION_ROOT_RE.test(rp));
+  });
+}
+
 function isLegacyFlightClubSubtree(fullPath, localRoot, remoteFiles) {
   const root = canonicalizeRelPath(String(localRoot || ""));
-  if (root) return false;
   const clean = canonicalizeRelPath(String(fullPath || ""));
+  if (!clean) return false;
+  if (root) {
+    const rootFold = foldPath(root);
+    const cleanFold = foldPath(clean);
+    if (cleanFold.startsWith(rootFold + "/")) {
+      const relInsideRoot = canonicalizeRelPath(clean.slice(root.length + 1));
+      if (LEGACY_FC_SUBTREE.test(relInsideRoot)) {
+        // When localRoot is "FlightClub", ALWAYS ban nested "FlightClub/FlightClub(/...)".
+        if (rootFold === "flightclub") return true;
+        // On custom localRoot (e.g. "Workspace"), ban "Workspace/FlightClub(/...)" when Drive has canonical root files.
+        if (Array.isArray(remoteFiles) && remoteFiles.length > 0) {
+          return hasCanonicalRemoteRoot(remoteFiles);
+        }
+      }
+    }
+    return false;
+  }
   if (!LEGACY_FC_SUBTREE.test(clean)) return false;
   if (Array.isArray(remoteFiles) && remoteFiles.length > 0) {
-    const hasCanonicalRoot = remoteFiles.some((f) => {
-      const rp = canonicalizeRelPath(String(f?.path || ""));
-      return rp && (!LEGACY_FC_SUBTREE.test(rp) || DIRECTION_ROOT_RE.test(rp));
-    });
-    if (!hasCanonicalRoot) return false;
+    if (!hasCanonicalRemoteRoot(remoteFiles)) return false;
   }
   return true;
+}
+
+function isLegacyRemoteFlightClubPath(remoteRelPath, localRoot, remoteFiles) {
+  const cleanRel = canonicalizeRelPath(String(remoteRelPath || ""));
+  if (!LEGACY_FC_SUBTREE.test(cleanRel)) return false;
+  const root = canonicalizeRelPath(String(localRoot || ""));
+  // If localRoot === "FlightClub", downloading remote "FlightClub/..." would ALWAYS nest "FlightClub/FlightClub/..."!
+  if (foldPath(root) === "flightclub") return true;
+  // Whenever Drive has canonical non-FlightClub root files, remote "FlightClub/..." is legacy regardless of localRoot ("" OR custom "Workspace")!
+  if (Array.isArray(remoteFiles) && remoteFiles.length > 0) {
+    return hasCanonicalRemoteRoot(remoteFiles);
+  }
+  return !root;
+}
+
+function formatArchiveRunStamp(date = new Date()) {
+  const d = date instanceof Date ? date : new Date(date);
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}_${pad(d.getUTCHours())}-${pad(d.getUTCMinutes())}-${pad(d.getUTCSeconds())}`;
+}
+
+function flattenArchiveFileName(relPath, maxLen = 140) {
+  const clean = canonicalizeRelPath(String(relPath || "note.md"));
+  const parts = clean
+    .split("/")
+    .filter((seg) => seg && seg !== "." && seg !== "..")
+    .map((seg) => seg.replace(/[<>:"/\\|?*\x00-\x1f\x7f]/gu, "-").replace(/[. ]+$/u, "").trim())
+    .filter(Boolean);
+  const joined = (parts.length ? parts.join(" -- ") : "note.md");
+  const limit = Number.isFinite(maxLen) && maxLen >= 32 ? Math.floor(maxLen) : 140;
+  if (joined.length <= limit) return joined;
+  const lastPart = parts[parts.length - 1] || "note.md";
+  const dotIdx = lastPart.lastIndexOf(".");
+  const ext = dotIdx > 0 && lastPart.length - dotIdx <= 16 ? lastPart.slice(dotIdx) : "";
+  const stemBudget = Math.max(16, limit - ext.length);
+  const fullStem = ext && joined.endsWith(ext) ? joined.slice(0, -ext.length) : joined;
+  // Keep readable prefix + tail of filename so collisions remain rare and readable.
+  const headLen = Math.max(8, Math.floor(stemBudget * 0.45));
+  const tailLen = Math.max(8, stemBudget - headLen - 3);
+  const compact = `${fullStem.slice(0, headLen).trimEnd()}...${fullStem.slice(-tailLen).trimStart()}`.replace(/[. ]+$/u, "");
+  return `${compact}${ext}`;
+}
+
+function resolveArchiveBase(app) {
+  try {
+    const vault = app?.vault;
+    if (vault?.getAbstractFileByPath?.("інше/00 FlightClub Sync Archive") || vault?.getAbstractFileByPath?.("інше")) {
+      return "інше/00 FlightClub Sync Archive";
+    }
+    if (vault?.getAbstractFileByPath?.("FlightClub Sync Archive")) {
+      return "FlightClub Sync Archive";
+    }
+  } catch {}
+  return "FlightClub Sync Archive";
 }
 
 function resolveRelativeAttachmentPath(parentFilePath, relLink) {
@@ -144,6 +218,11 @@ module.exports = {
   isReservedSystemPath,
   isIgnoredLocalFile,
   isLegacyFlightClubSubtree,
+  isLegacyRemoteFlightClubPath,
+  hasCanonicalRemoteRoot,
+  formatArchiveRunStamp,
+  flattenArchiveFileName,
+  resolveArchiveBase,
   resolveRelativeAttachmentPath,
   detectDirectionHomoglyph,
   buildCaseCollisionIndex,

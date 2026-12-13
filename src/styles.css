@@ -766,7 +766,7 @@ body .fc-text-btn.fc-text-btn:hover {
   grid-template-columns: minmax(0, 1fr);
   gap: 4px;
   min-width: 0;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--fc-muted);
 }
 
@@ -1350,7 +1350,7 @@ body .fc-text-btn.fc-text-btn:hover {
   padding-left: 16px;
   max-height: 9rem;
   overflow-y: auto;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--fc-muted);
   overflow-wrap: anywhere;
 }
@@ -7365,6 +7365,15 @@ body .fc-sync-stall-banner .fc-row-action-btn.fc-row-action-btn {
 .fc-root-migrate-title {
   font-size: 13px;
   font-weight: 600;
+  color: var(--fc-text);
+}
+.fc-migration-summary {
+  margin: 6px 0 10px;
+  padding: 8px 0;
+  border-top: 1px solid var(--fc-line);
+  border-bottom: 1px solid var(--fc-line);
+  font-size: 12px;
+  line-height: 1.5;
   color: var(--fc-text);
 }
 body .fc-safety-gate-banner .fc-deck-btn.fc-deck-btn,

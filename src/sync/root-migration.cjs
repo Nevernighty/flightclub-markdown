@@ -1,11 +1,32 @@
 "use strict";
 
-const { canonicalizeRelPath, foldPath, isReservedSystemPath, isIgnoredLocalFile } = require("./paths.cjs");
+const {
+  canonicalizeRelPath,
+  foldPath,
+  isReservedSystemPath,
+  isIgnoredLocalFile,
+  flattenArchiveFileName,
+  formatArchiveRunStamp,
+  resolveArchiveBase,
+} = require("./paths.cjs");
 
 const DIRECTION_DIR_RE = /^[A-ZА-ЯІЇЄ]\s*-\s*\S/u;
 const TEXT_NORM_EXT_RE = /\.(?:md|markdown|canvas|base|txt|yaml|yml|json|csv)$/i;
+const MD_EXT_RE = /\.(?:md|markdown)$/i;
 
-function bytesEqual(a, b, isText) {
+function normalizeMdForCompare(rawText) {
+  const norm = String(rawText || "").replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
+  const match = /^---\n([\s\S]*?)\n---(?:\n|$)/.exec(norm);
+  if (!match) return norm.trimEnd();
+  const kept = match[1]
+    .split("\n")
+    .filter((line) => !/^\s*(?:site_url|drive_url|drive_id|share_url)\s*:/i.test(line));
+  const body = norm.slice(match[0].length);
+  if (kept.every((line) => !line.trim())) return body.replace(/^\n+/, "").trimEnd();
+  return `---\n${kept.join("\n")}\n---\n${body}`.trimEnd();
+}
+
+function bytesEqual(a, b, isText, isMd = false) {
   const u8a = a instanceof Uint8Array ? a : new Uint8Array(a || 0);
   const u8b = b instanceof Uint8Array ? b : new Uint8Array(b || 0);
   if (u8a.byteLength === u8b.byteLength) {
@@ -18,10 +39,37 @@ function bytesEqual(a, b, isText) {
   if (!isText) return false;
   try {
     const dec = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-    return dec.decode(u8a).replace(/\r\n?/g, "\n") === dec.decode(u8b).replace(/\r\n?/g, "\n");
+    const ta = dec.decode(u8a).replace(/\r\n?/g, "\n");
+    const tb = dec.decode(u8b).replace(/\r\n?/g, "\n");
+    if (ta === tb) return true;
+    if (isMd && normalizeMdForCompare(ta) === normalizeMdForCompare(tb)) return true;
+    return false;
   } catch {
     return false;
   }
+}
+
+function unwrapLegacyTarget(fullPath, legacyDir = "FlightClub") {
+  const legacyClean = canonicalizeRelPath(legacyDir || "FlightClub");
+  const legacyFoldPrefix = foldPath(legacyClean) + "/";
+  let current = canonicalizeRelPath(fullPath);
+  let depth = 0;
+  while (legacyClean && foldPath(current).startsWith(legacyFoldPrefix)) {
+    current = canonicalizeRelPath(current.slice(legacyClean.length + 1));
+    depth++;
+    if (depth > 16) break;
+  }
+  return { to: current, depth };
+}
+
+function isFileEntry(entry, TFile) {
+  if (!entry || typeof entry.path !== "string") return false;
+  return typeof TFile === "function" ? entry instanceof TFile : !Array.isArray(entry.children);
+}
+
+function isFolderEntry(entry, TFolder) {
+  if (!entry || typeof entry.path !== "string") return false;
+  return typeof TFolder === "function" ? entry instanceof TFolder : Array.isArray(entry.children);
 }
 
 function listFilesUnder(app, TFile, dirName) {
@@ -29,8 +77,7 @@ function listFilesUnder(app, TFile, dirName) {
   const prefixFold = foldPath(prefix);
   const loaded = typeof app?.vault?.getAllLoadedFiles === "function" ? app.vault.getAllLoadedFiles() : [];
   return loaded.filter((entry) => {
-    const isFile = typeof TFile === "function" ? entry instanceof TFile : (entry && !Array.isArray(entry.children) && typeof entry.path === "string");
-    if (!isFile) return false;
+    if (!isFileEntry(entry, TFile)) return false;
     const norm = canonicalizeRelPath(entry.path);
     return foldPath(norm).startsWith(prefixFold) && !isReservedSystemPath(norm) && !isIgnoredLocalFile(norm);
   });
@@ -38,7 +85,8 @@ function listFilesUnder(app, TFile, dirName) {
 
 function getAppJsonFlightClubFixes(app, legacyDir = "FlightClub") {
   const fixes = [];
-  const legacyFold = foldPath(canonicalizeRelPath(legacyDir));
+  const legacyClean = canonicalizeRelPath(legacyDir || "FlightClub");
+  const legacyFold = foldPath(legacyClean);
   const check = (key) => {
     try {
       const val = typeof app?.vault?.getConfig === "function" ? app.vault.getConfig(key) : null;
@@ -46,7 +94,7 @@ function getAppJsonFlightClubFixes(app, legacyDir = "FlightClub") {
       const clean = canonicalizeRelPath(val);
       const folded = foldPath(clean);
       if (folded === legacyFold || folded.startsWith(legacyFold + "/")) {
-        const next = folded === legacyFold ? "" : clean.slice(legacyDir.length + 1);
+        const next = folded === legacyFold ? "" : unwrapLegacyTarget(clean, legacyClean).to;
         fixes.push({ key, from: val, to: next });
       }
     } catch {}
@@ -68,29 +116,36 @@ function getAppJsonFlightClubFixes(app, legacyDir = "FlightClub") {
 
 function detectLegacyRootState({ app, TFile, localVaultRoot = "", remoteFiles = [], legacyDir = "FlightClub" } = {}) {
   const cleanRoot = canonicalizeRelPath(String(localVaultRoot || ""));
-  const legacyFiles = listFilesUnder(app, TFile, legacyDir);
-  const remoteFolds = new Set((remoteFiles || []).map((f) => foldPath(canonicalizeRelPath(f?.path || ""))).filter(Boolean));
+  const legacyClean = canonicalizeRelPath(legacyDir || "FlightClub");
+  const legacyFold = foldPath(legacyClean);
+  const legacyFiles = listFilesUnder(app, TFile, legacyClean);
+  const remoteFolds = new Set(
+    (remoteFiles || [])
+      .map((f) => canonicalizeRelPath(f?.path || ""))
+      .filter((p) => p && !foldPath(p).startsWith(legacyFold + "/") && foldPath(p) !== legacyFold)
+      .map((p) => foldPath(p)),
+  );
   const loaded = typeof app?.vault?.getAllLoadedFiles === "function" ? app.vault.getAllLoadedFiles() : [];
   const rootFileFolds = new Set();
   for (const entry of loaded) {
-    const isFile = typeof TFile === "function" ? entry instanceof TFile : (entry && !Array.isArray(entry.children) && typeof entry.path === "string");
-    if (!isFile) continue;
+    if (!isFileEntry(entry, TFile)) continue;
     const norm = canonicalizeRelPath(entry.path);
-    if (!foldPath(norm).startsWith(foldPath(legacyDir) + "/")) rootFileFolds.add(foldPath(norm));
+    if (!foldPath(norm).startsWith(legacyFold + "/")) rootFileFolds.add(foldPath(norm));
   }
 
   let overlappingRootCount = 0;
   let mirrorsCanonical = false;
   for (const file of legacyFiles) {
-    const rel = canonicalizeRelPath(file.path).slice(legacyDir.length + 1);
+    const { to: rel } = unwrapLegacyTarget(file.path, legacyClean);
+    if (!rel) continue;
     const relFold = foldPath(rel);
     if (rootFileFolds.has(relFold)) overlappingRootCount++;
     if (remoteFolds.has(relFold) || DIRECTION_DIR_RE.test(rel.split("/")[0] || "")) mirrorsCanonical = true;
   }
 
-  const appJsonFixes = getAppJsonFlightClubFixes(app, legacyDir);
+  const appJsonFixes = getAppJsonFlightClubFixes(app, legacyClean);
   const appJsonNeedsFix = appJsonFixes.length > 0;
-  const pinnedFlightClub = foldPath(cleanRoot) === foldPath(legacyDir);
+  const pinnedFlightClub = foldPath(cleanRoot) === legacyFold;
 
   let reason = null;
   if (pinnedFlightClub) reason = "pinned_flightclub";
@@ -106,59 +161,201 @@ function detectLegacyRootState({ app, TFile, localVaultRoot = "", remoteFiles = 
   };
 }
 
-async function planRootMigration({ app, TFile, remoteFiles = [], legacyDir = "FlightClub", archiveDir = "FlightClub Sync Archive/root-migration" } = {}) {
-  const legacyFiles = listFilesUnder(app, TFile, legacyDir);
+async function planRootMigration({
+  app,
+  TFile,
+  TFolder,
+  remoteFiles = [],
+  legacyDir = "FlightClub",
+  archiveBase = null,
+  archiveDir = null,
+} = {}) {
+  const legacyClean = canonicalizeRelPath(legacyDir || "FlightClub");
+  const legacyFold = foldPath(legacyClean);
+  const resolvedArchiveDir = archiveDir
+    ? canonicalizeRelPath(archiveDir)
+    : `${canonicalizeRelPath(archiveBase || resolveArchiveBase(app))}/root-migration`;
+  const stamp = formatArchiveRunStamp();
+
+  const loaded = typeof app?.vault?.getAllLoadedFiles === "function" ? app.vault.getAllLoadedFiles() : [];
+  const rootEntryByFold = new Map();
+  const rootFileFolds = new Set();
+  const usedArchiveFolds = new Set();
+  for (const entry of loaded) {
+    if (!entry || typeof entry.path !== "string") continue;
+    const norm = canonicalizeRelPath(entry.path);
+    const key = foldPath(norm);
+    usedArchiveFolds.add(key);
+    if (key === legacyFold || key.startsWith(legacyFold + "/")) continue;
+    const isFile = isFileEntry(entry, TFile);
+    const isFolder = !isFile && isFolderEntry(entry, TFolder);
+    if (!rootEntryByFold.has(key)) {
+      rootEntryByFold.set(key, { entry, path: norm, isFile, isFolder });
+    }
+    if (isFile) rootFileFolds.add(key);
+  }
+
+  const allocateArchivePath = (relTarget) => {
+    const baseFlat = flattenArchiveFileName(relTarget);
+    const dotIdx = baseFlat.lastIndexOf(".");
+    const hasExt = dotIdx > 0 && baseFlat.length - dotIdx <= 16;
+    const stem = hasExt ? baseFlat.slice(0, dotIdx) : baseFlat;
+    const ext = hasExt ? baseFlat.slice(dotIdx) : "";
+    for (let suffix = 1; ; suffix++) {
+      const fileName = suffix === 1 ? baseFlat : `${stem} - ${suffix}${ext}`;
+      const candidate = `${resolvedArchiveDir}/${stamp}/${fileName}`;
+      const key = foldPath(candidate);
+      if (!usedArchiveFolds.has(key)) {
+        usedArchiveFolds.add(key);
+        return candidate;
+      }
+    }
+  };
+
+  const legacyFiles = listFilesUnder(app, TFile, legacyClean)
+    .map((fileObj) => {
+      const from = canonicalizeRelPath(fileObj.path);
+      const { to, depth } = unwrapLegacyTarget(from, legacyClean);
+      return { fileObj, from, to, depth };
+    })
+    .sort((a, b) => a.depth - b.depth || a.from.localeCompare(b.from));
+
   const moves = [];
   const duplicateRemovals = [];
   const conflictArchives = [];
-  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const plannedMovesByFold = new Map();
+  const plannedFolderFolds = new Set();
 
   const remoteByFold = new Map();
   for (const rf of remoteFiles || []) {
     if (rf?.path) remoteByFold.set(foldPath(canonicalizeRelPath(rf.path)), rf);
   }
 
-  for (const fileObj of legacyFiles) {
-    const from = canonicalizeRelPath(fileObj.path);
-    const to = from.slice(legacyDir.length + 1);
-    if (!to || isReservedSystemPath(to)) continue;
-    const rootExisting = app?.vault?.getAbstractFileByPath?.(to);
-    const rootIsFile = rootExisting && (typeof TFile === "function" ? rootExisting instanceof TFile : !Array.isArray(rootExisting.children));
-
-    if (!rootIsFile) {
-      moves.push({ from, to });
-      continue;
+  const hasParentFileCollision = (targetRel) => {
+    const parts = targetRel.split("/").slice(0, -1);
+    for (let i = 1; i <= parts.length; i++) {
+      const parentFold = foldPath(parts.slice(0, i).join("/"));
+      if (rootFileFolds.has(parentFold) || plannedMovesByFold.has(parentFold)) return true;
     }
+    return false;
+  };
 
+  for (const { fileObj, from, to } of legacyFiles) {
+    if (!to || isReservedSystemPath(to)) continue;
+    const toFold = foldPath(to);
     const isText = TEXT_NORM_EXT_RE.test(to);
-    let legacyBytes = null;
-    let rootBytes = null;
-    try {
-      legacyBytes = await app.vault.readBinary(fileObj);
-      rootBytes = await app.vault.readBinary(rootExisting);
-    } catch {}
+    const isMd = MD_EXT_RE.test(to);
 
-    if (legacyBytes && rootBytes && bytesEqual(legacyBytes, rootBytes, isText)) {
-      duplicateRemovals.push({ path: from, rootPath: to });
-    } else {
-      // Keep root file intact by default and archive legacy copy so ZERO bytes are ever lost.
-      const remote = remoteByFold.get(foldPath(to)) || null;
-      const legacyMtime = fileObj.stat?.mtime || 0;
-      const rootMtime = rootExisting.stat?.mtime || 0;
-      const preferLegacy = Boolean(!remote && legacyMtime > rootMtime + 5_000);
+    // Guard against moving a file into a path where an ancestor segment is already a file!
+    if (hasParentFileCollision(to)) {
       conflictArchives.push({
         from,
         to,
-        keep: preferLegacy ? "legacy" : "root",
-        archivePath: `${canonicalizeRelPath(archiveDir)}/${stamp}/${to}`,
-        reason: "divergent_root_and_legacy",
+        keep: "root",
+        archivePath: allocateArchivePath(to),
+        reason: "parent_is_file_collision",
       });
+      continue;
+    }
+
+    // Case-folded check against ALL existing root files & folders (Windows/macOS collision safe!).
+    let rootHit = rootEntryByFold.get(toFold) || null;
+    if (!rootHit) {
+      const direct = app?.vault?.getAbstractFileByPath?.(to);
+      if (direct) {
+        const isFile = isFileEntry(direct, TFile);
+        const isFolder = !isFile && isFolderEntry(direct, TFolder);
+        rootHit = { entry: direct, path: canonicalizeRelPath(direct.path), isFile, isFolder };
+        rootEntryByFold.set(toFold, rootHit);
+      }
+    }
+
+    if (rootHit) {
+      // Folder-vs-file collision: cannot rename a file onto an existing folder!
+      if (rootHit.isFolder || !rootHit.isFile) {
+        conflictArchives.push({
+          from,
+          to: rootHit.path,
+          keep: "root",
+          archivePath: allocateArchivePath(to),
+          reason: "folder_vs_file_collision",
+        });
+        continue;
+      }
+
+      let legacyBytes = null;
+      let rootBytes = null;
+      try {
+        legacyBytes = await app.vault.readBinary(fileObj);
+        rootBytes = await app.vault.readBinary(rootHit.entry);
+      } catch {}
+
+      if (legacyBytes && rootBytes && bytesEqual(legacyBytes, rootBytes, isText, isMd)) {
+        duplicateRemovals.push({ path: from, rootPath: rootHit.path });
+      } else {
+        const remote = remoteByFold.get(toFold) || null;
+        const legacyMtime = fileObj.stat?.mtime || 0;
+        const rootMtime = rootHit.entry.stat?.mtime || 0;
+        const preferLegacy = Boolean(!remote && legacyMtime > rootMtime + 5_000);
+        conflictArchives.push({
+          from,
+          to: rootHit.path,
+          keep: preferLegacy ? "legacy" : "root",
+          archivePath: allocateArchivePath(to),
+          reason: "divergent_root_and_legacy",
+        });
+      }
+      continue;
+    }
+
+    // Check if this unwrapped target collides with a folder already needed by an earlier planned move!
+    if (plannedFolderFolds.has(toFold)) {
+      conflictArchives.push({
+        from,
+        to,
+        keep: "root",
+        archivePath: allocateArchivePath(to),
+        reason: "folder_vs_file_collision",
+      });
+      continue;
+    }
+
+    // Check if an earlier (shallower) legacy file already claimed the same case-folded root target (e.g. FlightClub/A.md vs FlightClub/FlightClub/A.md or Case.md vs case.md)!
+    const prevPlanned = plannedMovesByFold.get(toFold);
+    if (prevPlanned) {
+      let legacyBytes = null;
+      let prevBytes = null;
+      try {
+        legacyBytes = await app.vault.readBinary(fileObj);
+        prevBytes = await app.vault.readBinary(prevPlanned.fileObj);
+      } catch {}
+      if (legacyBytes && prevBytes && bytesEqual(legacyBytes, prevBytes, isText, isMd)) {
+        duplicateRemovals.push({ path: from, rootPath: prevPlanned.to });
+      } else {
+        conflictArchives.push({
+          from,
+          to: prevPlanned.to,
+          keep: "root",
+          archivePath: allocateArchivePath(to),
+          reason: "nested_legacy_duplicate",
+        });
+      }
+      continue;
+    }
+
+    moves.push({ from, to });
+    plannedMovesByFold.set(toFold, { from, to, fileObj });
+    const parts = to.split("/").slice(0, -1);
+    for (let i = 1; i <= parts.length; i++) {
+      plannedFolderFolds.add(foldPath(parts.slice(0, i).join("/")));
     }
   }
 
-  const appJsonFixes = getAppJsonFlightClubFixes(app, legacyDir);
+  const appJsonFixes = getAppJsonFlightClubFixes(app, legacyClean);
   return {
-    legacyDir: canonicalizeRelPath(legacyDir),
+    legacyDir: legacyClean,
+    archiveDir: resolvedArchiveDir,
+    runStamp: stamp,
     moves,
     duplicateRemovals,
     conflictArchives,
@@ -173,11 +370,12 @@ async function ensureParentFolders(app, TFolder, targetPath, markInternalPath) {
   for (let i = 1; i <= parts.length; i++) {
     const dir = parts.slice(0, i).join("/");
     const existing = app?.vault?.getAbstractFileByPath?.(dir);
-    const isFolder = existing && (typeof TFolder === "function" ? existing instanceof TFolder : Array.isArray(existing.children));
-    if (!isFolder) {
-      markInternalPath(dir);
-      try { await app.vault.createFolder(dir); } catch {}
+    if (existing) {
+      if (isFolderEntry(existing, TFolder)) continue;
+      throw new Error(`Parent path collides with existing file: ${dir}`);
     }
+    markInternalPath(dir);
+    try { await app.vault.createFolder(dir); } catch {}
   }
 }
 
@@ -195,24 +393,31 @@ async function executeRootMigration({
   let archivedConflicts = 0;
   let prunedLegacyDir = false;
   let appJsonUpdated = false;
-  const errors = [];
+  const partialErrors = [];
+  const pushError = (step, from, to, err) => {
+    const msg = err?.message || String(err);
+    partialErrors.push({ step, from: from || null, to: to || null, path: from || to || null, error: msg, message: msg });
+  };
 
   const total = (plan?.moves?.length || 0) + (plan?.duplicateRemovals?.length || 0) + (plan?.conflictArchives?.length || 0);
   let done = 0;
 
-  // 1) Move unique files from FlightClub/* -> root using fileManager.renameFile (preserves wikilinks).
+  // 1) Move unique files from FlightClub/* -> root using atomic vault.rename (ZERO wikilink byte rewrites!).
   for (const item of plan?.moves || []) {
     try {
       const src = app?.vault?.getAbstractFileByPath?.(item.from);
-      if (!src) { done++; continue; }
+      if (!src) continue;
+      const existingAtDst = app?.vault?.getAbstractFileByPath?.(item.to);
+      if (existingAtDst) {
+        throw new Error(`Destination already exists: ${item.to}`);
+      }
       await ensureParentFolders(app, TFolder, item.to, markInternalPath);
       markInternalPath(item.from);
       markInternalPath(item.to);
-      if (typeof app?.fileManager?.renameFile === "function") await app.fileManager.renameFile(src, item.to);
-      else await app.vault.rename(src, item.to);
+      await app.vault.rename(src, item.to);
       moved++;
     } catch (err) {
-      errors.push({ step: "move", path: item.from, message: err?.message || String(err) });
+      pushError("move", item.from, item.to, err);
     } finally {
       onProgress(++done, total, item.to);
     }
@@ -222,26 +427,27 @@ async function executeRootMigration({
   for (const item of plan?.duplicateRemovals || []) {
     try {
       const src = app?.vault?.getAbstractFileByPath?.(item.path);
-      if (!src) { done++; continue; }
+      if (!src) continue;
       markInternalPath(item.path);
       if (typeof app?.vault?.trash === "function") await app.vault.trash(src, false);
       else await app.vault.delete(src);
       removedDuplicates++;
     } catch (err) {
-      errors.push({ step: "duplicate_remove", path: item.path, message: err?.message || String(err) });
+      pushError("duplicate_remove", item.path, item.rootPath || null, err);
     } finally {
       onProgress(++done, total, item.path);
     }
   }
 
-  // 3) Archive divergent copies (ZERO data loss).
+  // 3) Archive divergent copies & collisions flattened into <archiveBase>/root-migration/<stamp>/ (ZERO data loss).
   for (const item of plan?.conflictArchives || []) {
     try {
       const src = app?.vault?.getAbstractFileByPath?.(item.from);
-      const dst = app?.vault?.getAbstractFileByPath?.(item.to);
-      if (!src) { done++; continue; }
+      const dst = item.to ? app?.vault?.getAbstractFileByPath?.(item.to) : null;
+      const dstIsFile = dst && isFileEntry(dst, TFile);
+      if (!src) continue;
       await ensureParentFolders(app, TFolder, item.archivePath, markInternalPath);
-      if (item.keep === "legacy" && dst) {
+      if (item.keep === "legacy" && dstIsFile) {
         const dstBytes = await app.vault.readBinary(dst);
         markInternalPath(item.archivePath);
         await app.vault.createBinary(item.archivePath, dstBytes);
@@ -261,7 +467,7 @@ async function executeRootMigration({
       }
       archivedConflicts++;
     } catch (err) {
-      errors.push({ step: "archive_conflict", path: item.from, message: err?.message || String(err) });
+      pushError("archive_conflict", item.from, item.to || item.archivePath, err);
     } finally {
       onProgress(++done, total, item.from);
     }
@@ -275,44 +481,52 @@ async function executeRootMigration({
         appJsonUpdated = true;
       }
     } catch (err) {
-      errors.push({ step: "app_json", path: fix.key, message: err?.message || String(err) });
+      pushError("app_json", fix.key, fix.to, err);
     }
   }
 
-  // 5) Prune empty folders bottom-up inside legacyDir, removing legacyDir ONLY if 100% empty!
+  // 5) Prune empty folders bottom-up inside legacyDir (even on partial error, prune every truly empty subfolder;
+  //    remove legacyDir itself ONLY if 0 files remain inside it!).
   try {
     const remainingFiles = listFilesUnder(app, TFile, legacyDir);
-    if (remainingFiles.length === 0) {
-      const loaded = typeof app?.vault?.getAllLoadedFiles === "function" ? app.vault.getAllLoadedFiles() : [];
-      const legacyFold = foldPath(legacyDir);
-      const dirs = loaded
-        .filter((e) => {
-          const isFolder = typeof TFolder === "function" ? e instanceof TFolder : Array.isArray(e?.children);
-          if (!isFolder) return false;
-          const f = foldPath(canonicalizeRelPath(e.path));
-          return f === legacyFold || f.startsWith(legacyFold + "/");
-        })
-        .sort((a, b) => b.path.split("/").length - a.path.split("/").length);
-      for (const dirObj of dirs) {
-        if (Array.isArray(dirObj.children) && dirObj.children.length > 0) continue;
+    const remainingFolds = remainingFiles.map((f) => foldPath(canonicalizeRelPath(f.path)));
+    const loaded = typeof app?.vault?.getAllLoadedFiles === "function" ? app.vault.getAllLoadedFiles() : [];
+    const legacyFold = foldPath(legacyDir);
+    const dirs = loaded
+      .filter((e) => {
+        if (!isFolderEntry(e, TFolder)) return false;
+        const f = foldPath(canonicalizeRelPath(e.path));
+        return f === legacyFold || f.startsWith(legacyFold + "/");
+      })
+      .sort((a, b) => b.path.split("/").length - a.path.split("/").length);
+    const removedDirFolds = new Set();
+    for (const dirObj of dirs) {
+      const dirFold = foldPath(canonicalizeRelPath(dirObj.path));
+      if (remainingFolds.some((rf) => rf.startsWith(dirFold + "/"))) continue;
+      if (Array.isArray(dirObj.children) && dirObj.children.some((c) => c && !removedDirFolds.has(foldPath(canonicalizeRelPath(c.path))))) continue;
+      try {
         markInternalPath(dirObj.path);
         if (typeof app?.vault?.trash === "function") await app.vault.trash(dirObj, false);
         else if (typeof app?.vault?.delete === "function") await app.vault.delete(dirObj);
-        if (foldPath(canonicalizeRelPath(dirObj.path)) === legacyFold) prunedLegacyDir = true;
+        removedDirFolds.add(dirFold);
+        if (dirFold === legacyFold) prunedLegacyDir = true;
+      } catch (dirErr) {
+        pushError("prune_legacy_dir", dirObj.path, null, dirErr);
       }
     }
   } catch (err) {
-    errors.push({ step: "prune_legacy_dir", path: legacyDir, message: err?.message || String(err) });
+    pushError("prune_legacy_dir", legacyDir, null, err);
   }
 
   return {
-    ok: errors.length === 0,
+    ok: partialErrors.length === 0,
+    partialErrors,
+    errors: partialErrors,
     moved,
     removedDuplicates,
     archivedConflicts,
     prunedLegacyDir,
     appJsonUpdated,
-    errors,
   };
 }
 
@@ -320,4 +534,5 @@ module.exports = {
   detectLegacyRootState,
   planRootMigration,
   executeRootMigration,
+  unwrapLegacyTarget,
 };

@@ -23,6 +23,7 @@ const SYNC_ERROR_MESSAGES = Object.freeze({
   ROOT_BINDING_CHANGED: "Корінь Vault оновився — перезапустіть синхронізацію.",
   REVISION_CONFLICT: "Файл змінився під час синхронізації.",
   CONTENT_MISMATCH: "Контрольна сума файла не збігається.",
+  CONTENT_LIMIT: "Файл перевищує ліміт 8 МіБ і тимчасово поміщений у карантин синхронізації.",
   INDEX_OR_ACCESS: "Список файлів Drive порожній через обмеження доступу або індексу.",
   SYNC_UNAVAILABLE: "Сервер синхронізації тимчасово недоступний.",
   WRITE_RESULT_UNKNOWN: "Не вдалося підтвердити збереження на Drive — перевіряємо стан.",
@@ -172,6 +173,7 @@ function createTransport({
   mediaTimeoutMs = 35_000,
   priorityTimeoutMs = 12_000,
   quarantineCooldownMs = 300_000,
+  contentLimitCooldownMs = 3_600_000,
   maxFailuresBeforeQuarantine = 2,
   now = () => Date.now(),
 } = {}) {
@@ -219,12 +221,12 @@ function createTransport({
     cancelToken?.throwIfCancelled?.();
     let payload;
     try { payload = response.json; } catch {
-      const err = syncError(RETRYABLE_HTTP_STATUS.has(response?.status) ? "SYNC_UNAVAILABLE" : "SYNC_UNAVAILABLE");
+      const err = syncError(response?.status === 413 ? "CONTENT_LIMIT" : "SYNC_UNAVAILABLE");
       err.httpStatus = response?.status || 0;
       throw err;
     }
     if (response.status !== 200 || payload?.ok !== true) {
-      const code = payload?.code || payload?.error?.code || (response.status === 429 ? "RATE_LIMIT" : "SYNC_UNAVAILABLE");
+      const code = payload?.code || payload?.error?.code || (response.status === 413 ? "CONTENT_LIMIT" : response.status === 429 ? "RATE_LIMIT" : "SYNC_UNAVAILABLE");
       const err = syncError(code, payload?.error?.message || payload?.message);
       err.httpStatus = response.status;
       throw err;
@@ -241,7 +243,9 @@ function createTransport({
       } catch (err) {
         const retryable = (RETRYABLE_CODES.has(err?.code) || RETRYABLE_HTTP_STATUS.has(err?.httpStatus)) &&
           err?.code !== "SYNC_CANCELLED" &&
-          err?.code !== "AUTH_REQUIRED";
+          err?.code !== "AUTH_REQUIRED" &&
+          err?.code !== "CONTENT_LIMIT" &&
+          err?.httpStatus !== 413;
         if (!retryable || attempt >= retries) throw err;
         attempt++;
         const backoff = Math.min(4_000, 350 * Math.pow(2, attempt - 1)) + Math.floor(Math.random() * 120);
@@ -341,14 +345,19 @@ function createTransport({
     if (!fileKey) return null;
     const prev = quarantine.get(fileKey);
     const failures = (prev?.failures || 0) + 1;
-    const reason = String(err?.code || err?.message || "sync_failed").slice(0, 120);
-    const isTripped = permanent || failures >= maxFailuresBeforeQuarantine;
+    const isContentLimit = err?.code === "CONTENT_LIMIT" || err?.httpStatus === 413;
+    const reason = isContentLimit ? "CONTENT_LIMIT" : String(err?.code || err?.message || "sync_failed").slice(0, 120);
+    const isTripped = permanent || isContentLimit || failures >= maxFailuresBeforeQuarantine;
+    const effectiveCooldown = Number.isFinite(cooldownMs)
+      ? cooldownMs
+      : (isContentLimit ? contentLimitCooldownMs : quarantineCooldownMs);
     const entry = {
       key: fileKey,
       reason,
+      message: isContentLimit ? SYNC_ERROR_MESSAGES.CONTENT_LIMIT : (err?.message || reason),
       failures,
       permanent: Boolean(permanent || prev?.permanent),
-      retryAfter: isTripped ? now() + (Number.isFinite(cooldownMs) ? cooldownMs : quarantineCooldownMs) : 0,
+      retryAfter: isTripped ? now() + effectiveCooldown : 0,
     };
     quarantine.set(fileKey, entry);
     return entry;
@@ -380,7 +389,7 @@ function createTransport({
     const currentNow = now();
     for (const [k, entry] of quarantine.entries()) {
       if (entry.retryAfter && currentNow < entry.retryAfter) {
-        active.push({ key: k, reason: entry.reason, failures: entry.failures, retryAfter: entry.retryAfter });
+        active.push({ key: k, reason: entry.reason, message: entry.message || null, failures: entry.failures, retryAfter: entry.retryAfter });
       }
     }
     return active;
@@ -399,6 +408,7 @@ function createTransport({
 }
 
 module.exports = {
+  SYNC_ERROR_MESSAGES,
   safeRandomUuid,
   syncError,
   createCancelToken,
