@@ -1,6 +1,7 @@
 "use strict";
 
 const { prepareSync, confirmedBaseline, validPath, limit, inlineLimit, partSize } = require("./sync-plan.cjs");
+const { safeRandomUuid } = require("./sync/transport.cjs");
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const same = (a, b) => a?.type === b?.type && a?.sha256 === b?.sha256 && a?.size === b?.size;
 
@@ -331,12 +332,12 @@ function createObsidianSync({ app, TFile, TFolder, requestUrl, origin, getToken,
       fresh.push = allowPush ? fresh.push.filter(safe) : [];
     }
     if (fresh.pull.length) await makeDir(rootPath());
-    const backup = archive + "/" + crypto.randomUUID();
+    const backup = archive + "/" + safeRandomUuid();
     const archiveFile = async (path, file) => {
       await makeDir(archive);
       await makeDir(backup);
       // Unique operation directory keeps prior copies outside the shared root.
-      await vault.rename(file, backup + "/" + crypto.randomUUID() + "-" + path.split("/").at(-1));
+      await vault.rename(file, backup + "/" + safeRandomUuid() + "-" + path.split("/").at(-1));
     };
     for (const op of fresh.pull) {
       if (!isActive() || fresh.token !== getToken() || fresh.scope !== getScope() || fresh.localRoot !== rootPath()) throw error("ACCESS_DENIED");
@@ -362,7 +363,7 @@ function createObsidianSync({ app, TFile, TFolder, requestUrl, origin, getToken,
           // Preserve the preimage without moving the existing linked note.
           await makeDir(archive);
           await makeDir(backup);
-          await vault.createBinary(backup + "/" + crypto.randomUUID() + "-" + disk.name, await vault.readBinary(disk));
+          await vault.createBinary(backup + "/" + safeRandomUuid() + "-" + disk.name, await vault.readBinary(disk));
           if (!same(await descriptor(op.path), op.before)) throw error("REVISION_CONFLICT");
           noOpenNotes(op.path);
           if(!isActive() || fresh.token!==getToken() || fresh.scope!==getScope())throw error("ACCESS_DENIED");
@@ -380,7 +381,7 @@ function createObsidianSync({ app, TFile, TFolder, requestUrl, origin, getToken,
     const flush = async () => {
       if (!batch.length) return;
       if (fresh.scope !== getScope()) throw error("ACCESS_DENIED");
-      const payload = JSON.stringify({ baseRevision: revision, operationId: crypto.randomUUID(), operations: batch });
+      const payload = JSON.stringify({ baseRevision: revision, operationId: safeRandomUuid(), operations: batch });
       const result = await call(fresh.token, "commit-v1", {}, payload);
       if (!UUID.test(result.revision)) throw error();
       revision = result.revision;

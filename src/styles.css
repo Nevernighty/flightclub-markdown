@@ -608,9 +608,9 @@ body .fc-seg-tab.fc-seg-tab.is-active {
 
 .fc-sync-route-line {
   margin: 0;
-  font-family: var(--fc-mono);
-  font-size: 11px;
-  line-height: 1.35;
+  font-family: var(--font-interface);
+  font-size: 12px;
+  line-height: 1.4;
   color: var(--fc-muted);
   white-space: normal;
   overflow-wrap: anywhere;
@@ -623,9 +623,9 @@ body .fc-seg-tab.fc-seg-tab.is-active {
   padding: 2px 7px;
   border-radius: var(--fc-r-sm);
   border: 1px solid var(--fc-line);
-  background: var(--fc-bg-surface);
+  background: transparent;
   color: var(--fc-muted);
-  font-size: 10.5px;
+  font-size: 12px;
   font-weight: 600;
   line-height: 1.3;
   white-space: normal;
@@ -633,15 +633,15 @@ body .fc-seg-tab.fc-seg-tab.is-active {
 }
 
 .fc-deck-badge-ok {
-  border-color: var(--fc-ok-line);
-  background: var(--fc-ok-soft);
+  border-color: var(--fc-line);
+  background: transparent;
   color: var(--fc-ok);
 }
 
 .fc-deck-badge-warn,
 .fc-deck-badge-dirty {
-  border-color: var(--fc-warn-line);
-  background: var(--fc-warn-soft);
+  border-color: var(--fc-line);
+  background: transparent;
   color: var(--fc-warn);
 }
 
@@ -920,6 +920,7 @@ body .fc-text-btn.fc-text-btn:hover {
 .fc-sync-stage-count {
   font-family: var(--fc-mono);
   font-variant-numeric: tabular-nums;
+  font-feature-settings: "zero" 0;
   font-size: 12px;
   color: var(--fc-muted);
   flex: 0 0 auto;
@@ -1291,7 +1292,7 @@ body .fc-text-btn.fc-text-btn:hover {
 .fc-bulk-trash-files,
 .fc-archive-banner-copy {
   margin: 0;
-  font-size: 11.5px;
+  font-size: 12px;
   line-height: 1.4;
   color: var(--fc-text);
   overflow-wrap: anywhere;
@@ -1982,7 +1983,8 @@ body .fc-presence-extra-device.fc-presence-extra-device:hover {
 }
 
 .fc-recent-visitor-time.has-doc-tip:hover .fc-visitor-time-tip,
-.fc-recent-visitor-time.has-doc-tip:focus-within .fc-visitor-time-tip {
+.fc-recent-visitor-time.has-doc-tip:focus-within .fc-visitor-time-tip,
+.fc-recent-visitor-time.has-doc-tip.is-open .fc-visitor-time-tip {
   opacity: 1;
   visibility: visible;
   pointer-events: auto;
@@ -1992,7 +1994,7 @@ body .fc-presence-extra-device.fc-presence-extra-device:hover {
 .fc-visitor-tip-time {
   font-family: var(--fc-mono);
   font-variant-numeric: tabular-nums;
-  font-size: 11px;
+  font-size: 12px;
   color: #A1A8B3;
   line-height: 1.3;
 }
@@ -2002,14 +2004,33 @@ body .fc-presence-extra-device.fc-presence-extra-device:hover {
   padding-top: 5px;
   width: 100%;
   border-top: 1px solid rgba(255, 255, 255, 0.08);
-  font-size: 10.5px;
+  font-size: 12px;
   font-weight: 600;
-  letter-spacing: 0.02em;
+  letter-spacing: 0.01em;
   color: #8A93A2;
 }
 
-.fc-visitor-tip-doc {
+.fc-visitor-tip-outside {
   font-size: 12px;
+  font-weight: 500;
+  color: #F59E0B;
+  line-height: 1.3;
+}
+
+.fc-peer-outside-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 2px;
+  border: 1px solid var(--fc-line);
+  color: var(--fc-warn);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.25;
+}
+
+.fc-visitor-tip-doc {
+  font-size: 12.5px;
   font-weight: 600;
   color: #F4F6F9;
   line-height: 1.35;
@@ -2021,14 +2042,19 @@ body button.fc-visitor-tip-doc.is-clickable {
   display: block;
   width: 100%;
   height: auto;
-  min-height: 22px;
-  padding: 2px 0;
+  min-height: 28px;
+  padding: 4px 0;
   border: 0;
   border-radius: 3px;
   background: transparent;
   box-shadow: none;
   color: #F4F6F9;
   cursor: pointer;
+}
+
+body button.fc-visitor-tip-doc.is-clickable.is-loading {
+  opacity: 0.72;
+  cursor: progress;
 }
 
 body button.fc-visitor-tip-doc.is-clickable:hover {
@@ -2065,6 +2091,13 @@ body.is-mobile .fc-presence-jump-btn.fc-presence-jump-btn {
   padding: 6px 12px;
 }
 
+body.is-mobile button.fc-visitor-tip-doc.is-clickable {
+  min-height: 44px;
+  padding: 10px 4px;
+  display: flex;
+  align-items: center;
+}
+
 body.is-mobile .fc-online-mini-link.fc-online-mini-link {
   min-height: 30px;
   padding: 3px 8px;
@@ -2075,6 +2108,12 @@ body.is-mobile .fc-online-mini-link.fc-online-mini-link {
   body .fc-presence-jump-btn.fc-presence-jump-btn {
     min-height: 44px;
     padding: 6px 12px;
+  }
+  body button.fc-visitor-tip-doc.is-clickable {
+    min-height: 44px;
+    padding: 10px 4px;
+    display: flex;
+    align-items: center;
   }
 }
 
@@ -7241,27 +7280,106 @@ body .fc-tpl-modal .fc-conflict-actions button.mod-cta:hover {
   }
 }
 
-/* ── v1.16.2: Prominent Live Edit Card, Presence Activity & Re-enable Review ── */
+/* ── v1.19.0: Flat Hairline Live Edit Strip, Stall & Root Migration Banners ── */
 .fc-sync-live-card {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 10px 12px;
-  margin-bottom: 10px;
-  border-radius: var(--fc-r-md);
-  border: 1px solid var(--fc-line);
-  border-left: 2.5px solid var(--fc-ok);
-  background: var(--fc-bg-surface);
+  padding: 10px 0;
+  margin-bottom: 6px;
+  border-radius: 0;
+  border: 0;
+  border-top: 1px solid var(--fc-line);
+  border-bottom: 1px solid var(--fc-line);
+  background: transparent;
 }
-.fc-sync-live-card.is-live {
-  border-color: var(--fc-ok-line);
-  border-left-color: var(--fc-ok);
-  background: color-mix(in srgb, var(--fc-ok) 6%, var(--fc-bg-surface));
-}
+.fc-sync-live-card.is-live,
 .fc-sync-live-card.is-paused {
-  border-color: var(--fc-warn-line);
-  border-left-color: var(--fc-warn);
-  background: color-mix(in srgb, var(--fc-warn) 7%, var(--fc-bg-surface));
+  border-color: var(--fc-line);
+  background: transparent;
+}
+.fc-sync-stall-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 0 8px 10px;
+  border: 0;
+  border-left: 2px solid #ED2939;
+  border-top: 1px solid var(--fc-line);
+  border-bottom: 1px solid var(--fc-line);
+  border-radius: 0;
+  background: transparent;
+  font-size: 12px;
+  color: #FCA5A5;
+}
+body .fc-sync-stall-banner .fc-row-action-btn.fc-row-action-btn {
+  min-height: 28px;
+  height: auto;
+  padding: 4px 10px;
+  font-size: 12px;
+}
+.fc-safety-gate-banner {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  padding: 10px 0 10px 10px;
+  margin: 6px 0;
+  border: 0;
+  border-top: 1px solid var(--fc-line);
+  border-bottom: 1px solid var(--fc-line);
+  border-left: 2px solid #ED2939;
+  border-radius: 0;
+  background: transparent;
+}
+.fc-safety-gate-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fc-text);
+}
+.fc-safety-gate-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--fc-muted);
+  overflow-wrap: anywhere;
+}
+.fc-safety-gate-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+.fc-root-migrate-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 0 10px 10px;
+  margin: 6px 0;
+  border: 0;
+  border-left: 2px solid #ED2939;
+  border-top: 1px solid var(--fc-line);
+  border-bottom: 1px solid var(--fc-line);
+  border-radius: 0;
+  background: transparent;
+}
+.fc-root-migrate-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fc-text);
+}
+body .fc-safety-gate-banner .fc-deck-btn.fc-deck-btn,
+body .fc-root-migrate-banner .fc-deck-btn.fc-deck-btn {
+  font-size: 12px;
+}
+@media (max-width: 600px), (pointer: coarse) {
+  body .fc-sync-stall-banner .fc-row-action-btn.fc-row-action-btn,
+  body .fc-safety-gate-banner .fc-deck-btn.fc-deck-btn,
+  body .fc-root-migrate-banner .fc-deck-btn.fc-deck-btn {
+    min-height: 44px;
+  }
+  .fc-safety-gate-actions {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 .fc-sync-live-head {
   display: flex;
@@ -8915,22 +9033,29 @@ body .fc-base-view-btn.fc-base-view-btn:hover {
    v1.17.4 · Discord feedback (Vadym, #project-obsidian 03–04.12)
    ========================================================================== */
 
-/* New Tab: our actions as Obsidian pill buttons on Signal Red */
+/* New Tab: lift Obsidian's 280px max-height clamp cleanly & center on desktop + mobile */
+.empty-state-container.fc-has-newtab-actions {
+  max-height: none;
+}
 .fc-newtab-actions {
   flex-direction: row;
   flex-wrap: wrap;
   justify-content: center;
   gap: 8px;
+  box-sizing: border-box;
 }
 body .fc-newtab-action.fc-newtab-action {
-  min-height: 32px;
-  padding: 5px 14px;
+  min-height: 36px;
+  padding: 6px 14px;
   border-radius: 999px;
   border: 1px solid transparent;
   background: #ED2939;
   color: #ffffff;
+  font-family: var(--font-interface);
   font-size: var(--font-ui-small, 13px);
   font-weight: 600;
+  margin: 0;
+  box-sizing: border-box;
 }
 body .fc-newtab-action.fc-newtab-action:hover,
 body .fc-newtab-action.fc-newtab-action:focus-visible {
@@ -8944,6 +9069,84 @@ body .fc-newtab-action.fc-newtab-action:focus-visible {
 }
 body .fc-newtab-action.fc-newtab-action .fc-ui-icon {
   color: #ffffff;
+}
+body.is-mobile .empty-state.fc-has-newtab-actions {
+  overflow-y: auto;
+  justify-content: flex-start;
+  padding: 20px 0 calc(92px + env(safe-area-inset-bottom, 0px));
+  box-sizing: border-box;
+}
+body.is-mobile .empty-state-container.fc-has-newtab-actions {
+  width: min(100%, 360px);
+  max-width: calc(100% - 32px);
+  max-height: none;
+  margin: auto;
+  box-sizing: border-box;
+}
+body.is-mobile .empty-state-container.fc-has-newtab-actions > .empty-state-action-list {
+  margin-top: 0;
+  width: 100%;
+  align-items: stretch;
+  box-sizing: border-box;
+}
+body.is-mobile .fc-newtab-actions {
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: center;
+  width: 100%;
+  margin: 12px 0 0;
+  padding: 12px 0 0;
+  gap: 8px;
+}
+body.is-mobile .fc-newtab-action.fc-newtab-action {
+  display: flex;
+  width: 100%;
+  min-height: 44px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  justify-content: center;
+  align-items: center;
+  text-align: center;
+}
+@media (max-width: 760px) {
+  .empty-state.fc-has-newtab-actions {
+    overflow-y: auto;
+    justify-content: flex-start;
+    padding: 20px 0 calc(92px + env(safe-area-inset-bottom, 0px));
+    box-sizing: border-box;
+  }
+  .empty-state-container.fc-has-newtab-actions {
+    width: min(100%, 360px);
+    max-width: calc(100% - 32px);
+    max-height: none;
+    margin: auto;
+    box-sizing: border-box;
+  }
+  .empty-state-container.fc-has-newtab-actions > .empty-state-action-list {
+    margin-top: 0;
+    width: 100%;
+    align-items: stretch;
+    box-sizing: border-box;
+  }
+  .fc-newtab-actions {
+    flex-direction: column;
+    align-items: stretch;
+    justify-content: center;
+    width: 100%;
+    margin: 12px 0 0;
+    padding: 12px 0 0;
+    gap: 8px;
+  }
+  body .fc-newtab-action.fc-newtab-action {
+    display: flex;
+    width: 100%;
+    min-height: 44px;
+    padding: 10px 14px;
+    border-radius: 10px;
+    justify-content: center;
+    align-items: center;
+    text-align: center;
+  }
 }
 
 /* Clipped borders under sticky headers: selection rings are drawn inside the element,
