@@ -230,7 +230,7 @@ function createVaultStateStore({
     return out;
   }
 
-  async function init({ legacyDriveFiles = null, localDiskFileCount = 0 } = {}) {
+  async function init({ legacyDriveFiles = null, localDiskFileCount = 0, previousRootId = null } = {}) {
     const diskCount = Math.max(0, Math.floor(Number(localDiskFileCount) || 0));
     let anchor = loadAnchor();
     const marker = await readInstanceMarker();
@@ -240,31 +240,70 @@ function createVaultStateStore({
 
     const legacyList = normalizeLegacyEntries(legacyDriveFiles);
 
-    // Root-ID discovery/migration guard: first run may bootstrap with rootId="default" before vaultRootId is
-    // learned; when restarted with the real vaultRootId on the SAME appId + instanceId, migrate anchor & IDB
-    // cleanly instead of falsely flagging COPIED_VAULT!
+    // Root-ID discovery vs real checkpoint switch:
+    // - "default" -> realDriveRootId: initial root discovery on the SAME vault instance -> migrate anchor & IDB cleanly.
+    // - OLD_REAL_ROOT_ID -> NEW_REAL_ROOT_ID: Drive checkpoint switch on the SAME vault instance -> reset IDB cleanly for
+    //   the new root (preserving instanceId) and return FRESH adopt mode so old fileIds never pollute or wipe the vault!
+    //   NOTE: marker.appId === appId already proves same machine (NOT a copied vault), so do NOT require prevAnchor
+    //   on real checkpoint switches (survives localStorage eviction cleanly!).
     if (!anchor && marker && marker.appId === appId && marker.rootId && marker.rootId !== safeRootId) {
-      const prevAnchor = loadAnchorForKey(`fc-sync-anchor:${marker.rootId}`);
-      if (prevAnchor && prevAnchor.instanceId === marker.instanceId && prevAnchor.appId === appId) {
-        const migratedEntries = await loadIdbEntries(`${appId}:${marker.rootId}`);
-        if (migratedEntries.size > 0) {
-          idbEntries = migratedEntries;
-          memoryEntries.clear();
-          for (const [id, entry] of migratedEntries.entries()) memoryEntries.set(id, entry);
-          const list = [...migratedEntries.values()];
-          for (let i = 0; i < list.length; i += CHUNK_SIZE) {
-            await writeIdbChunk(list.slice(i, i + CHUNK_SIZE), []);
+      if (marker.rootId === "default") {
+        const prevAnchor = loadAnchorForKey(`fc-sync-anchor:${marker.rootId}`);
+        if (prevAnchor && prevAnchor.instanceId === marker.instanceId && prevAnchor.appId === appId) {
+          const migratedEntries = await loadIdbEntries(`${appId}:${marker.rootId}`);
+          if (migratedEntries.size > 0) {
+            idbEntries = migratedEntries;
+            memoryEntries.clear();
+            for (const [id, entry] of migratedEntries.entries()) memoryEntries.set(id, entry);
+            const list = [...migratedEntries.values()];
+            for (let i = 0; i < list.length; i += CHUNK_SIZE) {
+              await writeIdbChunk(list.slice(i, i + CHUNK_SIZE), []);
+            }
           }
+          anchor = {
+            ...prevAnchor,
+            rootId: safeRootId,
+            lastCommitAt: now(),
+            schemaVersion: SCHEMA_VERSION,
+          };
+          currentInstanceId = anchor.instanceId;
+          saveAnchor(anchor);
+          await writeInstanceMarker({ ...marker, rootId: safeRootId, schemaVersion: SCHEMA_VERSION });
         }
-        anchor = {
-          ...prevAnchor,
+      } else {
+        await clearIdbEntries();
+        const prevAnchor = loadAnchorForKey(`fc-sync-anchor:${marker.rootId}`);
+        const keptInstanceId = (prevAnchor && prevAnchor.instanceId === marker.instanceId && prevAnchor.appId === appId)
+          ? prevAnchor.instanceId
+          : (marker.instanceId || safeRandomUuid());
+        const nextAnchor = {
+          instanceId: keptInstanceId,
+          appId,
           rootId: safeRootId,
+          previousRootId: marker.rootId,
+          lastFileCount: 0,
           lastCommitAt: now(),
           schemaVersion: SCHEMA_VERSION,
         };
-        currentInstanceId = anchor.instanceId;
-        saveAnchor(anchor);
-        await writeInstanceMarker({ ...marker, rootId: safeRootId, schemaVersion: SCHEMA_VERSION });
+        currentInstanceId = nextAnchor.instanceId;
+        saveAnchor(nextAnchor);
+        await writeInstanceMarker({
+          ...marker,
+          instanceId: keptInstanceId,
+          rootId: safeRootId,
+          previousRootId: marker.rootId,
+          schemaVersion: SCHEMA_VERSION,
+        });
+        return {
+          vaultState: "FRESH",
+          checkpointSwitched: true,
+          previousRootId: marker.rootId,
+          instanceId: nextAnchor.instanceId,
+          baseCount: 0,
+          localDiskFileCount: diskCount,
+          migratedFromDataJson: false,
+          warning: null,
+        };
       }
     }
 
@@ -344,21 +383,31 @@ function createVaultStateStore({
       };
     }
 
-    // Case 5: FRESH vault (first time connecting).
+    // Case 5: FRESH vault (first time connecting OR upgrading without marker during a pending checkpoint switch).
     if (!anchor && idbEntries.size === 0) {
       const freshId = safeRandomUuid();
       currentInstanceId = freshId;
+      const hasPrevRoot = typeof previousRootId === "string" && previousRootId && previousRootId !== safeRootId && previousRootId !== "default";
       saveAnchor({
         instanceId: freshId,
         appId,
         rootId: safeRootId,
-        lastFileCount: diskCount,
+        ...(hasPrevRoot ? { previousRootId } : {}),
+        lastFileCount: hasPrevRoot ? 0 : diskCount,
         lastCommitAt: now(),
         schemaVersion: SCHEMA_VERSION,
       });
-      await writeInstanceMarker({ instanceId: freshId, appId, rootId: safeRootId, createdAt: now(), schemaVersion: SCHEMA_VERSION });
+      await writeInstanceMarker({
+        instanceId: freshId,
+        appId,
+        rootId: safeRootId,
+        ...(hasPrevRoot ? { previousRootId } : {}),
+        createdAt: now(),
+        schemaVersion: SCHEMA_VERSION,
+      });
       return {
         vaultState: "FRESH",
+        ...(hasPrevRoot ? { checkpointSwitched: true, previousRootId } : {}),
         instanceId: freshId,
         baseCount: 0,
         localDiskFileCount: diskCount,
@@ -367,11 +416,12 @@ function createVaultStateStore({
       };
     }
 
-    // Case 5b: Explicitly reset/restored baseline (confirmRestoreFromDrive / resetLocalBaseline -> lastFileCount: 0, empty IDB).
+    // Case 5b: Explicitly reset/restored baseline OR freshly switched checkpoint before first sync commit.
     if (anchor && anchor.appId === appId && idbEntries.size === 0 && (Number(anchor.lastFileCount) || 0) === 0) {
       currentInstanceId = anchor.instanceId;
       return {
         vaultState: "FRESH",
+        ...(anchor.previousRootId ? { checkpointSwitched: true, previousRootId: anchor.previousRootId } : {}),
         instanceId: anchor.instanceId,
         baseCount: 0,
         localDiskFileCount: diskCount,

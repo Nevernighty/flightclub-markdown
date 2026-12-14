@@ -9,7 +9,7 @@ const { MarkdownView, Menu, Modal, Notice, Platform, Plugin, TFile, TFolder, req
 /*__FC_PLUGIN_UPDATE__*/
 /*__FC_MARKDOWN_MEDIA__*/
 /*__FC_MARKDOWN_DIFF__*/
-const PLUGIN_VERSION = "1.20.1";
+const PLUGIN_VERSION = "1.20.2";
 
 function fcSanitizeTeamSettingsPayload({ coreConfigs = null, plugins = null } = {}) {
   const hasLegacyPrefix = (rawPath) => (
@@ -3465,12 +3465,21 @@ function readLink(raw) {
 function readVaultConfig(raw) {
   const v = raw && typeof raw === "object" ? raw : {};
   const revision = typeof v.revision === "string" && UUID.test(v.revision) ? v.revision : null;
+  const vaultRootId = revision && typeof v.vaultRootId === "string" && DRIVE_ID.test(v.vaultRootId) ? v.vaultRootId : null;
+  const lastSyncedRootId = typeof v.lastSyncedRootId === "string" && DRIVE_ID.test(v.lastSyncedRootId)
+    ? v.lastSyncedRootId
+    : vaultRootId;
+  const lastSyncedBindingRevision = typeof v.lastSyncedBindingRevision === "string" && UUID.test(v.lastSyncedBindingRevision)
+    ? v.lastSyncedBindingRevision
+    : revision;
   const migratedV2 = v.configVersion === 2;
   return {
     configVersion: 2,
-    vaultRootId: revision && typeof v.vaultRootId === "string" && DRIVE_ID.test(v.vaultRootId) ? v.vaultRootId : null,
+    vaultRootId,
     vaultRootName: revision && typeof v.vaultRootName === "string" && v.vaultRootName.trim() ? v.vaultRootName.trim().slice(0, 120) : null,
     revision,
+    lastSyncedRootId,
+    lastSyncedBindingRevision,
     localVaultRoot: typeof v.localVaultRoot === "string" ? v.localVaultRoot.trim().replace(/^\/+|\/+$/g, "").slice(0, 160) : "",
     userPinnedLocalRoot: Boolean(v.userPinnedLocalRoot),
     updatedAt: typeof v.updatedAt === "string" ? v.updatedAt : null,
@@ -7363,6 +7372,23 @@ module.exports = class FlightClubMarkdown extends Plugin {
           return null;
         }
       } catch (err) {
+        if (err?.code === "REVISION_CONFLICT" && remotePath) {
+          const cleanReq = String(remotePath).normalize("NFC").replace(/^\/+/, "");
+          const rootPref = String(this.vaultConfig?.localVaultRoot || "").trim().replace(/^\/+|\/+$/g, "");
+          const aliasBases = /^(?:інше|інша|other)(?=\/|$)/iu.test(cleanReq)
+            ? ["інше", "other", "інша"].map((seg) => cleanReq.replace(/^(?:інше|інша|other)(?=\/|$)/iu, seg))
+            : [cleanReq];
+          for (const relCand of aliasBases) {
+            const fullCand = rootPref ? `${rootPref}/${relCand}` : relCand;
+            const localHit = this.app?.vault?.getAbstractFileByPath?.(fullCand);
+            if (localHit && !Array.isArray(localHit.children)) {
+              await this.openFileInMainWorkspace(localHit);
+              this.attachLiveSessionToActiveNote?.(localHit);
+              this._lastOpenDriveFileStatus = "local";
+              return localHit;
+            }
+          }
+        }
         this._lastOpenDriveFileStatus = "error";
         this._lastOpenDriveFileError = err?.message || err?.code || "помилка з'єднання";
       }
@@ -11970,6 +11996,9 @@ module.exports = class FlightClubMarkdown extends Plugin {
       if (token === this.vaultConfig.deviceToken) {
         this.drivePreview = null;
         this.driveDownloadStatus = error.message;
+        if (error?.code === "OTHER_ROOT_CONFLICT" && typeof Notice === "function") {
+          new Notice(error.message || "Виявлено кілька папок «інше» (other/інше/інша). Перевірте їх перед синхронізацією.", 9000);
+        }
       }
     } finally {
       this.previewingDrive = false;
@@ -14149,7 +14178,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
             this.scheduleStructurePrompt();
           }
         } catch (err) {
-          if (err?.code === "REVISION_CONFLICT" || err?.code === "ROOT_BINDING_CHANGED") needsFullFallback = true;
+          if (err?.code === "REVISION_CONFLICT" || err?.code === "ROOT_BINDING_CHANGED" || err?.code === "OTHER_ROOT_CONFLICT") needsFullFallback = true;
           else {
             hadError = true;
             this.driveDownloadStatus = err?.message || "Не вдалося синхронізувати файл із Drive.";
@@ -14341,10 +14370,16 @@ module.exports = class FlightClubMarkdown extends Plugin {
     if (!store || typeof store.init !== "function") {
       return this.vaultIdentityState;
     }
+    const checkpointPending = Boolean(
+      this.vaultConfig?.lastSyncedRootId &&
+      this.vaultConfig?.vaultRootId &&
+      this.vaultConfig.lastSyncedRootId !== this.vaultConfig.vaultRootId,
+    );
     const res = await store.init({
-      legacyDriveFiles: this.driveFiles,
-      legacyDriveFolders: this.driveFolders,
+      legacyDriveFiles: checkpointPending ? null : this.driveFiles,
+      legacyDriveFolders: checkpointPending ? null : this.driveFolders,
       localDiskFileCount,
+      ...(checkpointPending ? { previousRootId: this.vaultConfig.lastSyncedRootId } : {}),
     });
     this._vaultStateStoreNeedsInit = false;
     this.vaultIdentityState = res;
@@ -14357,6 +14392,10 @@ module.exports = class FlightClubMarkdown extends Plugin {
       this.pendingDriveMoves = [];
       this.pendingFolderOps = [];
       this._lastSyncedManifestSig = null;
+      if (this.vaultConfig && !checkpointPending) {
+        this.vaultConfig.lastSyncedRootId = null;
+        this.vaultConfig.lastSyncedBindingRevision = null;
+      }
       this.syncSafetyGate = null;
       this.schedulePersist(150);
     } else if (res?.vaultState === "EMPTIED_VAULT") {
@@ -14775,6 +14814,24 @@ module.exports = class FlightClubMarkdown extends Plugin {
       }
       return;
     }
+    if (prefetchedListing && typeof prefetchedListing === "object") {
+      const prefRootId = typeof prefetchedListing.rootId === "string" && DRIVE_ID.test(prefetchedListing.rootId)
+        ? prefetchedListing.rootId
+        : null;
+      const prefRev = typeof prefetchedListing.bindingRevision === "string" && UUID.test(prefetchedListing.bindingRevision)
+        ? prefetchedListing.bindingRevision
+        : null;
+      if (prefRootId && prefRootId !== this.vaultConfig.vaultRootId) {
+        this.syncVaultSourceMeta(
+          {
+            name: prefetchedListing.rootName || prefetchedListing.source?.name || null,
+            bindingRevision: prefRev,
+          },
+          prefRootId,
+          Array.isArray(prefetchedListing.files) ? prefetchedListing.files.length : null,
+        );
+      }
+    }
     const idState = await this.ensureVaultIdentityInitialized?.().catch(() => null);
     if (idState?.vaultState === "NORMAL") {
       await this.hydrateDriveFilesFromStateStore?.().catch(() => {});
@@ -14939,6 +14996,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
     if (!quiet) this.refreshDockViews();
     const forgottenDriveIds = new Set();
     let driveSyncCompletedCleanly = false;
+    let driveSyncErrored = false;
     const forgetDriveEntry = (path) => {
       const prev = this.driveFiles?.get?.(path);
       if (prev?.fileId && prev.kind !== "platform") {
@@ -15034,7 +15092,9 @@ module.exports = class FlightClubMarkdown extends Plugin {
               }
             },
             getShareMeta: (localPath, fileId) => this.shareMetaForSync(localPath, fileId),
-            lastBindingRevision: this.vaultConfig.revision || null,
+            lastBindingRevision: this.vaultConfig.lastSyncedBindingRevision || this.vaultConfig.revision || null,
+            lastSyncedRootId: this.vaultConfig.lastSyncedRootId || null,
+            lastSyncedBindingRevision: this.vaultConfig.lastSyncedBindingRevision || null,
             onEntry,
             shouldContinue: stillCurrent,
             report: (current, total, phase, activePath) => {
@@ -15089,6 +15149,20 @@ module.exports = class FlightClubMarkdown extends Plugin {
         !result?.safetyGateBlocked &&
         !this.syncSafetyGate?.blocked,
       );
+      if (driveSyncCompletedCleanly) {
+        if (result?.rootId && DRIVE_ID.test(result.rootId)) {
+          this.vaultConfig.lastSyncedRootId = result.rootId;
+        }
+        if (result?.bindingRevision && UUID.test(result.bindingRevision)) {
+          this.vaultConfig.lastSyncedBindingRevision = result.bindingRevision;
+        }
+      }
+      if ((result?.reconciledAliasArchived || 0) > 0 && typeof Notice === "function") {
+        new Notice(
+          `Збережено ${result.reconciledAliasArchived} відмінних копій із папки «other» в архів (FlightClub Sync Archive/other-alias). Синхронізація продовжена через «інше».`,
+          8500,
+        );
+      }
       const latestRemoteFiles = Array.isArray(result?.manifestFiles)
         ? result.manifestFiles
         : Array.isArray(result?.remoteFiles)
@@ -15233,11 +15307,18 @@ module.exports = class FlightClubMarkdown extends Plugin {
         await this.pullPagesFromSite({ quiet:true, shouldContinue:stillCurrent });
       }
     } catch (error) {
+      driveSyncErrored = true;
       if (error?.code === "SYNC_CANCELLED" || !stillCurrent()) {
         if (this._activeSyncRunId === runId) update("Синхронізацію призупинено.");
       } else {
-        this.syncResultNote = error instanceof Error ? error.message : "Не вдалося прочитати Drive.";
+        const isOtherConflict = error?.code === "OTHER_ROOT_CONFLICT";
+        this.syncResultNote = isOtherConflict
+          ? ((typeof error?.message === "string" && error.message) || "Виявлено кілька папок «інше» (other/інше/інша). Збережіть відкриті нотатки та повторіть синхронізацію.")
+          : (error instanceof Error ? error.message : "Не вдалося прочитати Drive.");
         update(this.syncResultNote);
+        if (isOtherConflict && typeof Notice === "function") {
+          new Notice(this.syncResultNote, 9000);
+        }
       }
     } finally {
       const isCurrentRun = this._activeSyncRunId === runId;
@@ -15262,7 +15343,13 @@ module.exports = class FlightClubMarkdown extends Plugin {
       }
       if (this.alive && token === this.vaultConfig.deviceToken) {
         this.pruneStaleDriveTrackers();
-        if (!this.syncSafetyGate?.blocked) {
+        const checkpointStillPending = Boolean(
+          this.vaultConfig?.lastSyncedRootId &&
+          this.vaultConfig?.vaultRootId &&
+          this.vaultConfig.lastSyncedRootId !== this.vaultConfig.vaultRootId &&
+          !driveSyncCompletedCleanly,
+        );
+        if (!this.syncSafetyGate?.blocked && !driveSyncErrored && !checkpointStillPending) {
           const upserts = [];
           const activeIds = new Set();
           for (const [p, row] of this.driveFiles?.entries?.() || []) {
@@ -28501,11 +28588,24 @@ module.exports = class FlightClubMarkdown extends Plugin {
       }
       if (typeof payload.localVaultRoot === "string" && !this.vaultConfig.userPinnedLocalRoot) {
         const cleanServerRoot = payload.localVaultRoot.trim().replace(/^\/+|\/+$/g, "");
-        // Canonical root is "" — never force legacy "FlightClub" onto an unpinned root-synced client.
-        if (!/^flightclub$/i.test(cleanServerRoot)) {
-          this.vaultConfig.localVaultRoot = cleanServerRoot;
-        } else if (!this.vaultConfig.localVaultRoot) {
-          this.vaultConfig.localVaultRoot = "";
+        const currentLocalRoot = String(this.vaultConfig.localVaultRoot || "").trim().replace(/^\/+|\/+$/g, "");
+        const currentRootFold = currentLocalRoot.normalize("NFC").toLowerCase();
+        const currentRootHasFiles = Boolean(
+          currentLocalRoot && (
+            Boolean(this.app?.vault?.getAbstractFileByPath?.(currentLocalRoot)) ||
+            [...(this.driveFiles?.keys?.() || [])].some((p) => String(p || "").normalize("NFC").toLowerCase().startsWith(currentRootFold + "/")) ||
+            (typeof this.app?.vault?.getFiles === "function" && this.app.vault.getFiles().some((f) => String(f?.path || "").normalize("NFC").toLowerCase().startsWith(currentRootFold + "/")))
+          ),
+        );
+        // Canonical root is "" — never force legacy "FlightClub" onto an unpinned root-synced client,
+        // and never silently overwrite an active non-empty localVaultRoot (e.g. legacy "FlightClub") that
+        // already exists on disk or holds tracked driveFiles (would duplicate the entire vault at root "").
+        if (!currentRootHasFiles) {
+          if (!/^flightclub$/i.test(cleanServerRoot)) {
+            this.vaultConfig.localVaultRoot = cleanServerRoot;
+          } else if (!currentLocalRoot) {
+            this.vaultConfig.localVaultRoot = "";
+          }
         }
       }
       if (Array.isArray(payload.vaultCheckpoints)) {

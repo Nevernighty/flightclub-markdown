@@ -36,19 +36,105 @@ const OTHER_ROOT = /^(?:інше|інша|other)(?=\/|$)/iu;
 const rawListing = Symbol("rawListing");
 const driveRoot = Symbol("driveRoot");
 const wirePath = Symbol("wirePath");
+const maskedMirror = Symbol("maskedMirror");
 
-function otherRoot(rows, prefix = "") {
-  const start = prefix ? nfc(prefix) + "/" : "";
+function defaultIsContentFile(row, rel) {
+  if (!row || typeof row !== "object") return false;
+  if (row.kind === "folder") return false;
+  if (Array.isArray(row.children)) return false;
+  if (row.kind && row.kind !== "folder") return true;
+  if (row.stat != null || row.content != null || row.bytes != null) return true;
+  return Boolean(rel && rel.includes("/") && /\.[a-z0-9]{1,12}$/i.test(rel));
+}
+
+function inspectLocalOtherRoots(rows, prefix = "", { isFile = null } = {}) {
+  const cleanPrefix = prefix ? nfc(prefix).replace(/^\/+|\/+$/g, "") : "";
+  const start = cleanPrefix ? cleanPrefix + "/" : "";
+  const contentRoots = new Set();
+  const folderRoots = new Set();
+  const aliasFilesByRoot = new Map();
+  const aliasFoldersByRoot = new Map();
+  const fileCheck = typeof isFile === "function" ? isFile : defaultIsContentFile;
+
+  for (const row of rows || []) {
+    const fullPath = nfc(row?.path);
+    if (!fullPath || !fullPath.startsWith(start)) continue;
+    const rel = fullPath.slice(start.length);
+    if (!rel) continue;
+    if (RESERVED_LOCAL_ROOT.test(rel) || RESERVED_LOCAL_ROOT.test(fullPath) || IGNORED_LOCAL_FILE.test(rel)) continue;
+    const name = OTHER_ROOT.exec(rel)?.[0];
+    if (!name) continue;
+    if (fileCheck(row, rel)) {
+      contentRoots.add(name);
+      let list = aliasFilesByRoot.get(name);
+      if (!list) { list = []; aliasFilesByRoot.set(name, list); }
+      list.push({ row, path: fullPath, rel });
+    } else {
+      folderRoots.add(name);
+      let list = aliasFoldersByRoot.get(name);
+      if (!list) { list = []; aliasFoldersByRoot.set(name, list); }
+      list.push({ row, path: fullPath, rel });
+    }
+  }
+
+  const allRoots = new Set([...contentRoots, ...folderRoots]);
+  const pickCanonical = (set) => {
+    if (set.has("інше")) return "інше";
+    for (const r of set) if (/^інше$/iu.test(r)) return r;
+    for (const r of set) return r;
+    return "";
+  };
+  const canonical = contentRoots.size > 0
+    ? pickCanonical(contentRoots)
+    : pickCanonical(folderRoots);
+  const secondaryRoots = [...allRoots].filter((r) => r !== canonical);
+  const secondaryContentRoots = [...contentRoots].filter((r) => r !== canonical);
+
+  return {
+    canonical,
+    contentRoots: [...contentRoots],
+    folderRoots: [...folderRoots],
+    allRoots: [...allRoots],
+    secondaryRoots,
+    secondaryContentRoots,
+    aliasFilesByRoot,
+    aliasFoldersByRoot,
+  };
+}
+
+function otherRoot(rows, prefix = "", opts = {}) {
+  const {
+    ignoreReserved = false,
+    ignoreEmptyFolders = false,
+    preferCanonicalOnConflict = false,
+    isFile = null,
+  } = opts || {};
+  const cleanPrefix = prefix ? nfc(prefix).replace(/^\/+|\/+$/g, "") : "";
+  const start = cleanPrefix ? cleanPrefix + "/" : "";
+
+  if (ignoreReserved || ignoreEmptyFolders || preferCanonicalOnConflict) {
+    const info = inspectLocalOtherRoots(rows, cleanPrefix, { isFile });
+    const active = (ignoreEmptyFolders && info.contentRoots.length > 0)
+      ? info.contentRoots
+      : (info.contentRoots.length > 0 ? info.contentRoots : info.folderRoots);
+    if (active.length === 0) return "";
+    if (active.length === 1) return active[0];
+    if (preferCanonicalOnConflict) return info.canonical || active[0];
+    const where = cleanPrefix ? " у вибраній папці" : "";
+    throw Object.assign(new Error("Є кілька папок «інше»" + where +
+      ". Звірте other, інше та інша перед синхронізацією."), { code: "OTHER_ROOT_CONFLICT" });
+  }
+
   let root = "";
-  for (const row of rows) {
+  for (const row of rows || []) {
     const path = nfc(row?.path);
     if (!path.startsWith(start)) continue;
     const name = OTHER_ROOT.exec(path.slice(start.length))?.[0];
     if (!name) continue;
     if (root && root !== name) {
-      const where = prefix ? " у вибраній папці" : "";
+      const where = cleanPrefix ? " у вибраній папці" : "";
       throw Object.assign(new Error("Є кілька папок «інше»" + where +
-        ". Звірте other, інше та інша перед синхронізацією."), {code:"OTHER_ROOT_CONFLICT"});
+        ". Звірте other, інше та інша перед синхронізацією."), { code: "OTHER_ROOT_CONFLICT" });
     }
     root = name;
   }
@@ -62,21 +148,31 @@ function otherPath(path, root) {
 // Older clients copied an entire other/Files subtree beside інше/Files.
 // Only mask a complete, proven replica. Keep IDs visible to deletion detection.
 function maskMirrors(raw) {
-  const rows = raw.files;
-  if (raw.partial || !rows.some(r => /^інше(?:\/|$)/u.test(r?.path))) return rows;
-  const mirrors = rows.filter(r => OTHER_ROOT.test(r?.path) && otherPath(r.path) !== r.path);
+  const rows = raw?.files;
+  if (!Array.isArray(rows) || raw.partial || !rows.some(r => /^інше(?:\/|$)/u.test(nfc(r?.path)))) return rows || [];
+  const mirrors = rows.filter(r => {
+    const p = nfc(r?.path);
+    return OTHER_ROOT.test(p) && otherPath(p) !== p;
+  });
   if (!mirrors.length) return rows;
   const canonical = new Map(), ids = new Set(), hidden = new Set();
   for (const r of rows) {
-    if (!OTHER_ROOT.test(r?.path)) continue;
-    if (!r.id || ids.has(r.id) || r.blocked || r.ignored || r.pathAmbiguous) return rows;
+    const p = nfc(r?.path);
+    if (!OTHER_ROOT.test(p)) continue;
+    if (!r.id || ids.has(r.id)) return rows;
     ids.add(r.id);
-    if (otherPath(r.path) !== r.path) continue;
-    if (canonical.has(r.path)) return rows;
-    canonical.set(r.path, r);
+    const isMirror = otherPath(p) !== p;
+    if (isMirror) {
+      if (r.blocked || r.ignored || r.pathAmbiguous) return rows;
+      continue;
+    }
+    // Unrelated blocked/ignored files in інше/ (e.g., .zip or >8 MiB) must NOT abort mirror masking!
+    if (r.blocked || r.ignored || r.pathAmbiguous) continue;
+    if (canonical.has(p)) return rows;
+    canonical.set(p, r);
   }
   for (const r of mirrors) {
-    const primary = canonical.get(otherPath(r.path));
+    const primary = canonical.get(otherPath(nfc(r.path)));
     if (!primary || primary.kind !== r.kind) return rows;
     if (r.kind !== "folder") {
       const a = primary.revision, b = r.revision;
@@ -86,29 +182,35 @@ function maskMirrors(raw) {
     }
     hidden.add(r.id);
   }
-  return rows.map(r => hidden.has(r?.id) ? {...r, ignored:true} : r);
+  return rows.map(r => hidden.has(r?.id) ? { ...r, ignored: true, [maskedMirror]: true } : r);
 }
 
-function localListing(input, loaded, prefix) {
+function localListing(input, loaded, prefix, opts = {}) {
   const raw = input[rawListing] || input;
-  const local = otherRoot(loaded, prefix);
   const rows = maskMirrors(raw);
-  const drive = otherRoot(rows === raw.files ? rows : rows.filter(r => !r?.ignored));
+  // Always validate Drive-side alias uniqueness strictly (never ignore non-mirror remote dual roots!).
+  const drive = otherRoot(rows === raw.files ? rows : rows.filter(r => !r?.[maskedMirror]));
+  const local = otherRoot(loaded, prefix, {
+    ignoreReserved: true,
+    ignoreEmptyFolders: true,
+    isFile: opts?.isFile || null,
+    preferCanonicalOnConflict: Boolean(opts?.preferCanonicalOnLocalConflict),
+  });
   const files = rows.map(row => {
     const path = otherPath(row?.path, local);
     // The sync loop updates paths in place after moves. Never mutate the cached manifest.
-    return row ? {...row, path, [wirePath]:row.path} : row;
+    return row ? { ...row, path, [wirePath]: row.path } : row;
   });
-  return {...raw, files, [rawListing]:raw, [driveRoot]:drive};
+  return { ...raw, files, [rawListing]: raw, [driveRoot]: drive };
 }
 
 function drivePayload(listing, data) {
   if (!data?.path || !OTHER_ROOT.test(data.path)) return data;
   if (listing.partial && !listing[driveRoot]) {
     throw Object.assign(new Error("Неповний список Drive. Оновіть його перед записом у «інше»."),
-      {code:"SYNC_UNAVAILABLE"});
+      { code: "SYNC_UNAVAILABLE" });
   }
-  return {...data, path:otherPath(data.path, listing[driveRoot])};
+  return { ...data, path: otherPath(data.path, listing[driveRoot]) };
 }
 
 function canonicalizeRelPath(value) {
@@ -289,7 +391,7 @@ function buildCaseCollisionIndex(paths) {
 }
 
 module.exports = {
-  OTHER_ROOT, otherRoot, otherPath, localListing, drivePayload, wirePath,
+  OTHER_ROOT, otherRoot, otherPath, localListing, drivePayload, wirePath, rawListing, maskedMirror, inspectLocalOtherRoots,
   RESERVED_LOCAL_ROOT,
   IGNORED_LOCAL_FILE,
   CYRILLIC_TO_LATIN_DIRECTION,

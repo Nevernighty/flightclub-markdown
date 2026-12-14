@@ -30,7 +30,7 @@ const syncPlanner = require("./sync/planner.cjs");
 const syncRootMigration = require("./sync/root-migration.cjs");
 const {
   foldPath,
-  OTHER_ROOT, otherRoot, otherPath, localListing, drivePayload, wirePath,
+  OTHER_ROOT, otherRoot, otherPath, localListing, drivePayload, wirePath, rawListing, maskedMirror, inspectLocalOtherRoots,
   isLegacyFlightClubSubtree,
   isLegacyRemoteFlightClubPath,
   formatArchiveRunStamp,
@@ -622,9 +622,12 @@ function platformBinding(path, frontmatter, baseline) {
 
 function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentity, remember, parseYaml, summarizeTextUpdate, getLocalRoot = () => "", leaseManager = null, transport = null, stateStore = null, planDriveSync: clientPlanDriveSync = null }) {
   const vault = app.vault;
-  const adaptListing = input => localListing(input, vault.getAllLoadedFiles(), getLocalRoot());
-  const localOtherPath = path => OTHER_ROOT.test(path)
-    ? otherPath(path, otherRoot(vault.getAllLoadedFiles(), getLocalRoot())) : path;
+  const isFileEntry = row => row instanceof TFile;
+  const adaptListing = (input, opts = {}) =>
+    localListing(input, vault.getAllLoadedFiles(), getLocalRoot(), { isFile: isFileEntry, ...opts });
+  const localOtherPath = (path, opts = {}) => OTHER_ROOT.test(path)
+    ? otherPath(path, otherRoot(vault.getAllLoadedFiles(), getLocalRoot(), { ignoreReserved: true, ignoreEmptyFolders: true, isFile: isFileEntry, ...opts }))
+    : path;
   const activeLeaseManager = leaseManager || createFileLeaseManager();
   const activeTransport = transport || createTransport({ requestUrl, origin, getIdentity });
   const archiveRootDir = () => resolveArchiveBase(app);
@@ -687,8 +690,11 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     });
   }
 
-  async function manifest(identity, { shouldContinue = () => true, cancelToken = null, priority = false, timeoutMs } = {}) {
-    return adaptListing(await activeTransport.manifest(identity, { shouldContinue, cancelToken, priority, timeoutMs }));
+  async function manifest(identity, { shouldContinue = () => true, cancelToken = null, priority = false, timeoutMs, preferCanonicalOnLocalConflict = false } = {}) {
+    return adaptListing(
+      await activeTransport.manifest(identity, { shouldContinue, cancelToken, priority, timeoutMs }),
+      { preferCanonicalOnLocalConflict },
+    );
   }
 
   function importPrefix(loaded, remoteFiles, localPaths) {
@@ -723,7 +729,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
   async function preview() {
     const identity = getIdentity();
     if (!identity) throw syncError("AUTH_REQUIRED");
-    const listing = await manifest(identity);
+    const listing = await manifest(identity, { preferCanonicalOnLocalConflict: true });
     const rawFiles = listing.files.filter(copyable);
     const loaded = vault.getAllLoadedFiles();
     const localFilesList = loaded.filter(file => file instanceof TFile && !RESERVED_LOCAL_ROOT.test(file.path));
@@ -739,7 +745,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
   async function previewDesync({ lookup = () => undefined, entries = [], includePeople = false, pages = [], links = [], importPages = true } = {}) {
     const identity = getIdentity();
     if (!identity) throw syncError("AUTH_REQUIRED");
-    const listing = await manifest(identity);
+    const listing = await manifest(identity, { preferCanonicalOnLocalConflict: true });
     const rawRemoteFiles = listing.files.filter(copyable);
     const loaded = vault.getAllLoadedFiles();
     const tfiles = loaded.filter(file => file instanceof TFile);
@@ -1764,7 +1770,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
   async function peekManifest() {
     const identity = getIdentity();
     if (!identity) throw syncError("AUTH_REQUIRED");
-    const listing = await manifest(identity);
+    const listing = await manifest(identity, { preferCanonicalOnLocalConflict: true });
     return {
       bindingRevision: listing.bindingRevision,
       partial: Boolean(listing.partial),
@@ -1785,6 +1791,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     driveFolders = null, rememberFolder = () => {}, forgetFolder = () => {},
     pendingFolderOps = [], consumeFolderOp = () => {}, structureMode = "push",
     markInternalPath = () => {}, lastBindingRevision = null,
+    lastSyncedRootId = null, lastSyncedBindingRevision = null,
     // v1.17.6: a tracked file that is missing locally and unchanged on Drive is a local delete whose event was
     // lost (suppressed during a push, or deleted while Obsidian was closed). It is handed back as a pending
     // delete for the structure prompt instead of being downloaded again.
@@ -1975,9 +1982,189 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     }
     const identity = getIdentity();
     if (!identity) throw syncError("AUTH_REQUIRED");
-    const listing = (prefetchedListing && Array.isArray(prefetchedListing.files) && UUID.test(String(prefetchedListing.bindingRevision || "")) && ID.test(String(prefetchedListing.rootId || "")))
-      ? adaptListing(prefetchedListing)
-      : await manifest(identity, { shouldContinue: () => !isCancelled(), cancelToken: runCancel });
+    const hasPrefetched = Boolean(
+      prefetchedListing &&
+      Array.isArray(prefetchedListing.files) &&
+      UUID.test(String(prefetchedListing.bindingRevision || "")) &&
+      ID.test(String(prefetchedListing.rootId || "")),
+    );
+    const rawRemoteListing = hasPrefetched
+      ? (prefetchedListing[rawListing] || prefetchedListing)
+      : await activeTransport.manifest(identity, { shouldContinue: () => !isCancelled(), cancelToken: runCancel });
+    // Validate remote Drive alias uniqueness strictly BEFORE mutating anything locally.
+    localListing(rawRemoteListing, [], "", { isFile: isFileEntry });
+
+    // P0-2: Auto-reconcile local alias folders (other/ or інша/ alongside інше/) before adaptListing(),
+    // so existing v1.20.0 teammates (who synced 02.12.26 with both інше/ and other/) upgrade seamlessly!
+    let reconciledAliasMirrors = 0;
+    let reconciledAliasMoved = 0;
+    let reconciledAliasArchived = 0;
+    const reconciledAliasBackups = [];
+    {
+      const prefClean = nfc(getLocalRoot() || "").replace(/^\/+|\/+$/g, "");
+      const localOtherInfo = inspectLocalOtherRoots(vault.getAllLoadedFiles(), prefClean, { isFile: isFileEntry });
+      if (localOtherInfo.secondaryRoots.length > 0 && localOtherInfo.canonical) {
+        const canonicalRoot = localOtherInfo.canonical;
+        const startPref = prefClean ? prefClean + "/" : "";
+        const secondaryEntries = [];
+        for (const secRoot of localOtherInfo.secondaryRoots) {
+          for (const item of (localOtherInfo.aliasFilesByRoot.get(secRoot) || [])) {
+            secondaryEntries.push({ secRoot, ...item });
+          }
+        }
+        // Refuse to touch any secondary alias file that currently has an unsaved open editor buffer.
+        for (const item of secondaryEntries) {
+          if (item.row instanceof TFile && isEditorDirty(item.row)) {
+            const where = prefClean ? " у вибраній папці" : "";
+            throw Object.assign(new Error("Є кілька папок «інше»" + where +
+              ". Збережіть відкриті нотатки та звірте other, інше та інша перед синхронізацією."), { code: "OTHER_ROOT_CONFLICT" });
+          }
+        }
+        const remoteMd5ByCanonKey = new Map();
+        for (const rf of (rawRemoteListing.files || [])) {
+          if (!rf || rf.kind === "folder" || !rf.path) continue;
+          const rPath = nfc(rf.path);
+          if (!OTHER_ROOT.test(rPath)) continue;
+          const md5Val = typeof rf.revision?.md5Checksum === "string" ? rf.revision.md5Checksum.toLowerCase() : "";
+          if (!md5Val) continue;
+          const canonRel = otherPath(rPath, canonicalRoot);
+          if (!remoteMd5ByCanonKey.has(nfcKey(canonRel))) remoteMd5ByCanonKey.set(nfcKey(canonRel), md5Val);
+        }
+        const ensureReconcileFolder = async (folderPath) => {
+          if (!folderPath) return;
+          const parts = folderPath.split("/").filter(Boolean);
+          let cur = "";
+          for (const part of parts) {
+            cur = cur ? `${cur}/${part}` : part;
+            if (vault.getAbstractFileByPath(cur) instanceof TFolder) continue;
+            sameIdentity(identity);
+            markInternalPath(cur);
+            try { await vault.createFolder(cur); } catch {}
+          }
+        };
+        const trashReconcileEntry = async (entry) => {
+          if (!entry) return;
+          markInternalPath(entry.path);
+          if (typeof vault.trash === "function") await vault.trash(entry, false);
+          else if (typeof vault.delete === "function") await vault.delete(entry);
+        };
+        const archiveDivergentAlias = async (aliasRel, bytesBuf) => {
+          const archiveBase = archiveRootDir();
+          const baseFlat = flattenArchiveFileName(aliasRel || "note.md");
+          const dotIdx = baseFlat.lastIndexOf(".");
+          const hasExt = dotIdx > 0 && baseFlat.length - dotIdx <= 16;
+          const stem = hasExt ? baseFlat.slice(0, dotIdx) : baseFlat;
+          const ext = hasExt ? baseFlat.slice(dotIdx) : "";
+          let backupPath = "";
+          for (let suffix = 1; ; suffix++) {
+            const fileName = suffix === 1 ? baseFlat : `${stem} - ${suffix}${ext}`;
+            const candidate = `${archiveBase}/other-alias/${runStamp}/${fileName}`;
+            const key = candidate.normalize("NFC").toLowerCase();
+            if (!usedArchiveKeys.has(key) && !vault.getAbstractFileByPath(candidate)) {
+              usedArchiveKeys.add(key);
+              backupPath = candidate;
+              break;
+            }
+          }
+          await ensureReconcileFolder(backupPath.split("/").slice(0, -1).join("/"));
+          sameIdentity(identity);
+          markInternalPath(backupPath);
+          await vault.createBinary(backupPath, bytesBuf);
+          return backupPath;
+        };
+        const diskByFold = new Map(vault.getAllLoadedFiles().map(f => [nfcKey(f.path), f]));
+        const removedAliasPaths = new Set();
+        for (const item of secondaryEntries) {
+          runCancel.throwIfCancelled();
+          if (!shouldContinue()) throw syncError("SYNC_CANCELLED");
+          const aliasFile = item.row;
+          if (!(aliasFile instanceof TFile)) continue;
+          const tail = item.rel.slice(item.secRoot.length);
+          const targetRel = canonicalRoot + tail;
+          const targetPath = startPref + targetRel;
+          const existingCanon = vault.getAbstractFileByPath(targetPath) || diskByFold.get(nfcKey(targetPath)) || null;
+          if (existingCanon instanceof TFile) {
+            const aliasBytes = await vault.readBinary(aliasFile);
+            const aliasSha = await hashBytes(aliasBytes);
+            const aliasMd5 = md5Hex(aliasBytes);
+            const canonBytes = await vault.readBinary(existingCanon);
+            const canonSha = await hashBytes(canonBytes);
+            const canonMd5 = md5Hex(canonBytes);
+            let equivalent = aliasSha === canonSha || aliasMd5 === canonMd5;
+            if (!equivalent && isMdPath(aliasFile.path)) {
+              try {
+                const aTxt = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(aliasBytes);
+                const cTxt = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(canonBytes);
+                if (normalizeMdForAdoptCompare(aTxt) === normalizeMdForAdoptCompare(cTxt)) equivalent = true;
+              } catch {}
+            }
+            if (!equivalent && aliasMd5 && remoteMd5ByCanonKey.get(nfcKey(targetRel)) === aliasMd5) {
+              equivalent = true;
+            }
+            if (equivalent) {
+              await trashReconcileEntry(aliasFile);
+              forget(aliasFile.path);
+              removedAliasPaths.add(aliasFile.path);
+              reconciledAliasMirrors++;
+            } else {
+              const backupPath = await archiveDivergentAlias(item.rel, aliasBytes);
+              await trashReconcileEntry(aliasFile);
+              forget(aliasFile.path);
+              removedAliasPaths.add(aliasFile.path);
+              reconciledAliasArchived++;
+              reconciledAliasBackups.push({ path: aliasFile.path, backupPath, reason: "other_alias_divergent" });
+            }
+          } else if (!existingCanon) {
+            await ensureReconcileFolder(targetPath.split("/").slice(0, -1).join("/"));
+            markInternalPath(aliasFile.path);
+            markInternalPath(targetPath);
+            if (typeof app.fileManager?.renameFile === "function") await app.fileManager.renameFile(aliasFile, targetPath);
+            else if (typeof vault.rename === "function") await vault.rename(aliasFile, targetPath);
+            else {
+              const aliasBytes = await vault.readBinary(aliasFile);
+              await vault.createBinary(targetPath, aliasBytes);
+              await trashReconcileEntry(aliasFile);
+            }
+            forget(aliasFile.path);
+            removedAliasPaths.add(aliasFile.path);
+            diskByFold.set(nfcKey(targetPath), vault.getAbstractFileByPath(targetPath) || aliasFile);
+            reconciledAliasMoved++;
+          } else {
+            // Target path collided with an existing folder: archive alias bytes losslessly and remove alias file.
+            const aliasBytes = await vault.readBinary(aliasFile);
+            const backupPath = await archiveDivergentAlias(item.rel, aliasBytes);
+            await trashReconcileEntry(aliasFile);
+            forget(aliasFile.path);
+            removedAliasPaths.add(aliasFile.path);
+            reconciledAliasArchived++;
+            reconciledAliasBackups.push({ path: aliasFile.path, backupPath, reason: "other_alias_divergent" });
+          }
+        }
+        runCancel.throwIfCancelled();
+        if (!shouldContinue()) throw syncError("SYNC_CANCELLED");
+        // Prune strictly empty secondary alias folders bottom-up (e.g. other/Files -> other/).
+        const secFolderPaths = [];
+        for (const secRoot of localOtherInfo.secondaryRoots) {
+          for (const folderItem of (localOtherInfo.aliasFoldersByRoot.get(secRoot) || [])) {
+            secFolderPaths.push(folderItem.path);
+          }
+        }
+        secFolderPaths.sort((a, b) => b.split("/").length - a.split("/").length || b.localeCompare(a));
+        for (const folderPath of secFolderPaths) {
+          const folderObj = vault.getAbstractFileByPath(folderPath);
+          if (!(folderObj instanceof TFolder)) continue;
+          const childPrefix = folderPath + "/";
+          const hasRemaining = vault.getAllLoadedFiles().some(entry =>
+            entry?.path && !removedAliasPaths.has(entry.path) && entry.path.startsWith(childPrefix),
+          );
+          if (hasRemaining) continue;
+          await trashReconcileEntry(folderObj);
+          removedAliasPaths.add(folderPath);
+        }
+      }
+    }
+
+    const listing = adaptListing(rawRemoteListing);
     const loaded = vault.getAllLoadedFiles();
 
     const distinct = new Map();
@@ -2006,6 +2193,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
       saved: 0, downloaded: 0, uploaded: 0, created: 0, movedLocal: 0, movedRemote: 0,
       foldersMovedRemote: 0, foldersCreatedRemote: 0, foldersTrashedRemote: 0,
       prunedEmptyFolders: 0, trashedRemote: 0, archivedConflicts: 0, archivedRemoteDelete: 0, migratedArchive: 0, cleanRemoteDelete: 0,
+      reconciledAliasMirrors, reconciledAliasMoved, reconciledAliasArchived,
       duplicateLocalCopies: 0, ignoredLegacyRemote: rawRemoteFiles.length - remoteFiles.length,
       hydratedFromStateStore: 0,
       unchanged: 0, fastSkipped: 0, dirty: 0, deferred: 0, conflicts: 0, skipped: 0,
@@ -2013,7 +2201,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
       canEdit: Boolean(listing.canEdit), volunteerScoped: Boolean(listing.volunteerScoped), bindingRevision: listing.bindingRevision,
       rootId: typeof listing.rootId === "string" && ID.test(listing.rootId) ? listing.rootId : null,
       source: driveSource(listing, prefix),
-      prefix, backups: [], duplicateCopies: [], warnings: [],
+      prefix, backups: [...reconciledAliasBackups], duplicateCopies: [], warnings: [],
       manifestFiles: remoteFiles.map(f => ({ id: f.id, path: f.path, kind: f.kind })),
       pendingStructure: { folderOps: [], fileMoves: [], total: 0 },
     };
@@ -2030,6 +2218,9 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
         ...extra,
       });
     };
+    for (const aliasBackup of reconciledAliasBackups) {
+      emit("archived_alias", null, aliasBackup.path, { backupPath: aliasBackup.backupPath, reason: aliasBackup.reason });
+    }
 
     const remoteFolderById = new Map();
     const remoteFolderByRelKey = new Map();
@@ -2259,17 +2450,41 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     };
 
     const priorRevs = new Set();
-    if (typeof lastBindingRevision === "string" && UUID.test(lastBindingRevision)) {
+    if (typeof lastSyncedBindingRevision === "string" && UUID.test(lastSyncedBindingRevision)) {
+      priorRevs.add(lastSyncedBindingRevision);
+    } else if (typeof lastBindingRevision === "string" && UUID.test(lastBindingRevision)) {
       priorRevs.add(lastBindingRevision);
     }
-    for (const list of trackedById.values()) {
-      for (const [, row] of list) {
-        if (typeof row?.bindingRevision === "string" && UUID.test(row.bindingRevision)) {
-          priorRevs.add(row.bindingRevision);
-        }
+    const rowRevs = new Set();
+    for (const [trackedPath, row] of effectiveEntries) {
+      if (row?.userId !== identity.userId || row.kind === "platform") continue;
+      if (isReservedSystemPath(trackedPath) || stripPrefix(trackedPath) === null || isLegacyFlightClubSubtree(trackedPath, prefix, rawRemoteFiles)) continue;
+      if (typeof row?.bindingRevision === "string" && UUID.test(row.bindingRevision)) {
+        rowRevs.add(row.bindingRevision);
+        priorRevs.add(row.bindingRevision);
       }
     }
-    const bindingTransition = priorRevs.size > 0 && typeof listing.bindingRevision === "string" && !priorRevs.has(listing.bindingRevision);
+    const rootSwitched = Boolean(
+      typeof lastSyncedRootId === "string" && ID.test(lastSyncedRootId) &&
+      typeof listing.rootId === "string" && ID.test(listing.rootId) &&
+      lastSyncedRootId !== listing.rootId,
+    );
+    const syncedRevSwitched = Boolean(
+      typeof lastSyncedBindingRevision === "string" && UUID.test(lastSyncedBindingRevision) &&
+      typeof listing.bindingRevision === "string" && UUID.test(listing.bindingRevision) &&
+      lastSyncedBindingRevision !== listing.bindingRevision,
+    );
+    const allTrackedRowsDifferentRev = Boolean(
+      rowRevs.size > 0 &&
+      typeof listing.bindingRevision === "string" && UUID.test(listing.bindingRevision) &&
+      !rowRevs.has(listing.bindingRevision),
+    );
+    const bindingTransition = Boolean(
+      rootSwitched ||
+      syncedRevSwitched ||
+      allTrackedRowsDifferentRev ||
+      (priorRevs.size > 0 && typeof listing.bindingRevision === "string" && !priorRevs.has(listing.bindingRevision)),
+    );
     if (bindingTransition) {
       counts.bindingTransition = true;
       for (const op of pendingFolderList) removeFolderOp(op);
@@ -2650,7 +2865,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     const confirmGoneOnDrive = async (fileId, rowBindingRev = null) => {
       const idStr = String(fileId || "");
       if (!ID.test(idStr)) return true;
-      if (bindingTransition && rowBindingRev && rowBindingRev !== listing.bindingRevision) return true;
+      if (bindingTransition && (rootSwitched || !rowBindingRev || rowBindingRev !== listing.bindingRevision)) return true;
       if (probeGoneCache.has(idStr)) return probeGoneCache.get(idStr);
       if (probeGonePending.has(idStr)) return probeGonePending.get(idStr);
       if (probeBudget <= 0) return false;
@@ -2687,25 +2902,30 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
         remoteStatusById.set(seenId, "present");
       }
     }
+    // P0-3: On a Drive checkpoint switch (bindingTransition), evaluate planDriveSync/SafetyGate in adopt mode
+    // (empty base, FRESH vaultState) so live-open Obsidian clients never false-block on MASS_LOCAL_DELETE!
+    const planVaultState = (bindingTransition && vaultState === "NORMAL") ? "FRESH" : vaultState;
     const planBaseEntries = [];
     const missingBaseCandidateIds = [];
-    for (const list of trackedById.values()) {
-      for (const [trackedPath, row] of list) {
-        if (preflightHeldDeleteIds.has(row.fileId)) continue;
-        const rel = stripPrefix(trackedPath);
-        if (!rel) continue;
-        planBaseEntries.push({
-          fileId: row.fileId,
-          relPath: rel,
-          localPath: trackedPath,
-          version: String(row.version || ""),
-          sha256: row.sha256 || "",
-          localSha256: row.sha256 || "",
-          localMtime: row.localMtime,
-          localSize: row.localSize,
-        });
-        if (!remoteById.has(row.fileId) && !allSeenRemoteIds.has(row.fileId) && findLocalEntry(trackedPath) instanceof TFile) {
-          missingBaseCandidateIds.push(row.fileId);
+    if (!bindingTransition) {
+      for (const list of trackedById.values()) {
+        for (const [trackedPath, row] of list) {
+          if (preflightHeldDeleteIds.has(row.fileId)) continue;
+          const rel = stripPrefix(trackedPath);
+          if (!rel) continue;
+          planBaseEntries.push({
+            fileId: row.fileId,
+            relPath: rel,
+            localPath: trackedPath,
+            version: String(row.version || ""),
+            sha256: row.sha256 || "",
+            localSha256: row.sha256 || "",
+            localMtime: row.localMtime,
+            localSize: row.localSize,
+          });
+          if (!remoteById.has(row.fileId) && !allSeenRemoteIds.has(row.fileId) && findLocalEntry(trackedPath) instanceof TFile) {
+            missingBaseCandidateIds.push(row.fileId);
+          }
         }
       }
     }
@@ -2759,7 +2979,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
       pendingDeletes: planPendingDeletes,
       pendingMoves: planPendingMoves,
       pendingFolderOps: planPendingFolderOps,
-      vaultState,
+      vaultState: planVaultState,
       policy: {
         ...(safetyGatePolicy || {}),
         canEdit: Boolean(listing.canEdit),
@@ -2775,7 +2995,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
       baseCount: syncPlan?.stats?.baseCount ?? planBaseEntries.length,
       localCount: syncPlan?.stats?.localCount ?? planLocalFiles.length,
       remoteCount: syncPlan?.stats?.remoteCount ?? files.length,
-      vaultState,
+      vaultState: planVaultState,
       policy: { ...(safetyGatePolicy || {}), allowBulkTrash, allowSafetyOverride },
     });
     counts.warnings = Array.isArray(syncPlan?.warnings) ? syncPlan.warnings : [];
@@ -4131,8 +4351,10 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     }
 
     // 4) Drive deletions: when tree listing is complete, archive & remove tracked files deleted in Drive.
-    // Reuses the hoisted probeGoneCache & probeBatchGoneOnDrive from preflight so checkIds is never duplicated!
-    if (!listing.partial && !bootstrapVault) {
+    // On a real checkpoint switch (bindingTransition), also archive truly removed old-checkpoint files under
+    // migrated-checkpoint even in bootstrap adopt mode — while NEVER touching any path present in the new manifest!
+    const runStep4 = !listing.partial && (!bootstrapVault || (bindingTransition && vaultState !== "COPIED_VAULT" && vaultState !== "IDB_EVICTED"));
+    if (runStep4) {
       const removedInStep4Dirs = [...revertedFromDirs];
       const step4Candidates = [];
       for (const [trackedPath, row] of [...effectiveEntries]) {
@@ -4141,6 +4363,16 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
         // Scope strictly to current sync prefix & never touch legacy FlightClub/ subtree in Step 4.
         if (isReservedSystemPath(trackedPath) || stripPrefix(trackedPath) === null || isLegacyFlightClubSubtree(trackedPath, prefix, rawRemoteFiles)) continue;
         if (remoteById.has(row.fileId) || allSeenRemoteIds.has(row.fileId)) continue;
+        // P0-1 defense-in-depth: NEVER delete a path that exists in the active remote manifest
+        // OR was just adopted/rebound in Step 3 under a new fileId!
+        if (remoteByLocalKey.has(nfcKey(trackedPath))) continue;
+        const currentTracked = lookupNfc(trackedPath);
+        if (currentTracked?.fileId && currentTracked.fileId !== row.fileId) continue;
+        const trackedRel = stripPrefix(trackedPath);
+        if (trackedRel && OTHER_ROOT.test(trackedRel)) {
+          const aliasLocalPath = joinPrefix(localOtherPath(trackedRel, { preferCanonicalOnConflict: true }));
+          if (remoteByLocalKey.has(nfcKey(aliasLocalPath))) continue;
+        }
         const existing = vault.getAbstractFileByPath(trackedPath);
         if (existing instanceof TFile && isEditorDirty(existing)) {
           counts.deferred++;
@@ -4184,7 +4416,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
           const localBytes = await vault.readBinary(existing);
           const localHash = await hashBytes(localBytes);
           const localClean = Boolean(!bindingTransition && row?.sha256 && (localHash === row.sha256 || (row.remoteSha256 && localHash === row.remoteSha256)));
-          const backup = await writeArchiveBackup(row.sourcePath || trackedPath, localBytes, bindingTransition ? "migrated-root" : "deleted-on-drive");
+          const backup = await writeArchiveBackup(row.sourcePath || trackedPath, localBytes, bindingTransition ? "migrated-checkpoint" : "deleted-on-drive");
           await removeLocal(existing);
           counts.archivedRemoteDelete++;
           if (bindingTransition) counts.migratedArchive++;
@@ -4579,7 +4811,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
       }
     }
 
-    for (const file of listing.files.filter(file => !copyable(file) && file?.kind !== "folder")) {
+    for (const file of listing.files.filter(file => !copyable(file) && file?.kind !== "folder" && !file?.[maskedMirror])) {
       counts.skipped++;
       emit("skipped", file, joinPrefix(file.path), { reason: "unsupported" });
     }
@@ -4600,13 +4832,13 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     const isMd = /\.(?:md|markdown)$/i.test(file.path);
     const preferred = nfc(getLocalRoot());
     const nfcFilePath = nfc(file.path);
-    const rel = preferred ? nfcFilePath.slice(preferred.length + 1) : nfcFilePath;
-    if (RESERVED_LOCAL_ROOT.test(rel)) throw syncError("ACCESS_DENIED");
-    if (localOtherPath(rel) !== rel) throw syncError("REVISION_CONFLICT");
     const inRoot = preferred ? nfcFilePath.startsWith(preferred + "/") : !RESERVED_LOCAL_ROOT.test(nfcFilePath);
     if (!inRoot || RESERVED_LOCAL_ROOT.test(nfcFilePath) || IGNORED_LOCAL_FILE.test(nfcFilePath) || isLegacyFlightClubSubtree(nfcFilePath, preferred)) {
       throw syncError("ACCESS_DENIED");
     }
+    const rel = preferred ? nfcFilePath.slice(preferred.length + 1) : nfcFilePath;
+    if (RESERVED_LOCAL_ROOT.test(rel)) throw syncError("ACCESS_DENIED");
+    if (localOtherPath(rel) !== rel) throw syncError("REVISION_CONFLICT");
     const format = formatForExtension(file.path);
     if (!format) throw syncError("SYNC_UNAVAILABLE");
 
@@ -5033,7 +5265,9 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
         }
       }
       if (!targetId) {
-        const listing = fallbackListing ? adaptListing(fallbackListing) : await manifest(identity, prioOpts);
+        const listing = fallbackListing
+          ? adaptListing(fallbackListing, { preferCanonicalOnLocalConflict: true })
+          : await manifest(identity, { ...prioOpts, preferCanonicalOnLocalConflict: true });
         rev = listing.bindingRevision || rev;
         knownCanEdit = Boolean(listing.canEdit);
         const allManifestFiles = (listing.files || []).filter(copyable);
@@ -5041,7 +5275,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
         const candidateFiles = allManifestFiles.filter((f) => !isLegacyRemoteFlightClubPath(f.path, preferred, allManifestFiles));
         const norm = p => String(p || "").normalize("NFC").replace(/^\/+/, "").replace(/^FlightClub(?:_Vault[^/]*)?\//i, "").normalize("NFKC").toLocaleLowerCase("uk");
         const stripExt = p => String(p || "").replace(/\.(?:md|markdown|canvas|base)$/i, "");
-        const wantNorm = norm(localOtherPath(resolvedRelPath || ""));
+        const wantNorm = norm(localOtherPath(resolvedRelPath || "", { preferCanonicalOnConflict: true }));
         const wantStripped = wantNorm.includes("/") ? wantNorm.split("/").slice(1).join("/") : wantNorm;
         const wantStemPath = stripExt(wantNorm);
         const wantStrippedStemPath = stripExt(wantStripped);
@@ -5076,7 +5310,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
 
     if (!remote) {
       if (!rev) {
-        const listing = await manifest(identity, prioOpts);
+        const listing = await manifest(identity, { ...prioOpts, preferCanonicalOnLocalConflict: true });
         rev = listing.bindingRevision || null;
         knownCanEdit = Boolean(listing.canEdit);
       }
@@ -5085,7 +5319,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
       } catch (err) {
         if (GONE_CODES.has(err?.code)) return { ok: false, status: "not_on_drive" };
         if (err?.code === "ROOT_BINDING_CHANGED" || err?.code === "INVALID_INPUT") {
-          const listing = await manifest(identity, prioOpts);
+          const listing = await manifest(identity, { ...prioOpts, preferCanonicalOnLocalConflict: true });
           rev = listing.bindingRevision || null;
           knownCanEdit = Boolean(listing.canEdit);
           try {
@@ -5105,7 +5339,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     const remoteBuf = fromBase64(remote.base64);
     if (await hashBytes(remoteBuf) !== remote.sha256) throw syncError("CONTENT_MISMATCH");
 
-    const rawRel = localOtherPath(nfc(String(remote.file.path || resolvedRelPath || remote.file.name || "").replace(/^\/+/, "")));
+    const rawRel = localOtherPath(nfc(String(remote.file.path || resolvedRelPath || remote.file.name || "").replace(/^\/+/, "")), { preferCanonicalOnConflict: true });
     if (!rawRel || !validPath(rawRel)) throw syncError("ACCESS_DENIED");
     const localPath = preferred ? `${preferred}/${rawRel}` : rawRel;
     if (RESERVED_LOCAL_ROOT.test(rawRel) || RESERVED_LOCAL_ROOT.test(localPath) || EXCLUDED.test(localPath) || isLegacyFlightClubSubtree(localPath, preferred, manifestFilesForGuard)) throw syncError("ACCESS_DENIED");
@@ -5145,9 +5379,41 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
       }
     }
     let savedFile = vault.getAbstractFileByPath(localPath);
-    // This fast path has no baseline or merge step. Leave existing notes in this
-    // folder to the regular sync loop, which can check and archive edits.
-    if (savedFile && OTHER_ROOT.test(rawRel)) throw syncError("REVISION_CONFLICT");
+    // This fast path has no baseline or merge step: adopt if content already matches (no data loss),
+    // and only refuse with REVISION_CONFLICT when the existing local file actually has differing edits.
+    if (savedFile && OTHER_ROOT.test(rawRel)) {
+      let alreadySame = false;
+      if (savedFile instanceof TFile && typeof vault.readBinary === "function") {
+        try {
+          const existingBytes = await vault.readBinary(savedFile);
+          const existingSha = await hashBytes(existingBytes);
+          if (existingSha === finalSha || existingSha === remote.sha256) {
+            alreadySame = true;
+          } else if (textFile && finalText !== null && /\.(?:md|markdown)$/i.test(localPath)) {
+            const existingText = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(existingBytes);
+            if (normalizeMdForAdoptCompare(existingText) === normalizeMdForAdoptCompare(finalText)) {
+              alreadySame = true;
+            }
+          }
+        } catch {}
+      }
+      if (!alreadySame) throw syncError("REVISION_CONFLICT");
+      const finalRevSame = String(remote.bindingRevision || rev || "");
+      remember(localPath, {
+        userId: identity.userId,
+        fileId: targetId,
+        bindingRevision: finalRevSame || null,
+        version: String(remote.revision.version),
+        sha256: finalSha,
+        remoteSha256: remote.sha256,
+        kind,
+        canEdit: Boolean(remote.canEdit ?? knownCanEdit),
+        sourcePath: rawRel,
+        propsVersion: 3,
+        ...statMeta(savedFile),
+      });
+      return { ok: true, status: "unchanged", fileId: targetId, localPath, file: savedFile, version: String(remote.revision.version), bindingRevision: finalRevSame || null, content: finalText };
+    }
     markInternalPath(localPath);
     if (savedFile instanceof TFile) {
       if (textFile && typeof vault.process === "function") await vault.process(savedFile, () => finalText);
