@@ -4997,22 +4997,32 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
 
     // A new open Canvas or Markdown note already has the paired root revision. The server still checks path, binding and write role.
     const directCreate = !OTHER_ROOT.test(rel) && (format === "canvas" || format === "text") && UUID.test(createBindingRevision || "") && inRoot;
-    const listing = directCreate ? { canEdit: true, bindingRevision: createBindingRevision } : await manifest(identity);
+    let listing = directCreate ? { canEdit: true, bindingRevision: createBindingRevision } : await manifest(identity);
     if (!listing.canEdit) throw syncError("WRITE_DENIED");
     if (OTHER_ROOT.test(rel) && createBindingRevision && listing.bindingRevision !== createBindingRevision) throw syncError("ROOT_BINDING_CHANGED");
     if (!rel || !validPath(nfc(rel)) || EXCLUDED.test(file.path)) throw syncError("ACCESS_DENIED");
     const decodedText = format !== "binary" ? new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(rawBytes) : null;
-    const payload = drivePayload(listing, { action: "create", path: rel, bindingRevision: listing.bindingRevision, requestId: safeRandomUuid(), format });
-    if (format === "binary") payload.base64 = toBase64(rawBytes);
-    else payload.content = decodedText;
+    const buildCreatePayload = (activeListing) => {
+      const nextPayload = drivePayload(activeListing, { action: "create", path: rel, bindingRevision: activeListing.bindingRevision, requestId: safeRandomUuid(), format });
+      if (format === "binary") nextPayload.base64 = toBase64(rawBytes);
+      else nextPayload.content = decodedText;
+      return nextPayload;
+    };
     let created;
     try {
-      created = await call(identity, {}, payload, "drive-device-v1", format === "binary" ? { "x-fc-binary": "1" } : {});
+      created = await call(identity, {}, buildCreatePayload(listing), "drive-device-v1", format === "binary" ? { "x-fc-binary": "1" } : {});
     } catch (createErr) {
-      if (createErr?.code === "CONTENT_LIMIT" || createErr?.httpStatus === 413) {
-        activeTransport.recordFailure(file.path, createErr, { cooldownMs: 3_600_000 });
+      if (directCreate && createErr?.code === "ROOT_BINDING_CHANGED") {
+        // Root/checkpoint rotated since last cached revision: refresh manifest once and retry create on active root.
+        listing = await manifest(identity, { preferCanonicalOnLocalConflict: true });
+        if (!listing.canEdit) throw syncError("WRITE_DENIED");
+        created = await call(identity, {}, buildCreatePayload(listing), "drive-device-v1", format === "binary" ? { "x-fc-binary": "1" } : {});
+      } else {
+        if (createErr?.code === "CONTENT_LIMIT" || createErr?.httpStatus === 413) {
+          activeTransport.recordFailure(file.path, createErr, { cooldownMs: 3_600_000 });
+        }
+        throw createErr;
       }
-      throw createErr;
     }
     const fid = created.fileId || created.file?.id;
     const localHash = await hashBytes(rawBytes);
@@ -5096,7 +5106,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
         canEdit: true, sourcePath: rel, propsVersion: 3, ...statMeta(vault.getAbstractFileByPath(file.path) || file),
       });
     }
-    return { ok: true, status: "created", fileId: fid, version: finalVersion, sha256: finalSha, path: file.path };
+    return { ok: true, status: "created", fileId: fid, version: finalVersion, sha256: finalSha, bindingRevision: listing.bindingRevision || null, path: file.path };
   }
 
   // Fast 1-file Pull (zero 480-file manifest scan; safely archives unpushed local edits before updating!).

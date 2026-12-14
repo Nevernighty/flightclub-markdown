@@ -2029,6 +2029,18 @@ body .fc-presence-extra-device.fc-presence-extra-device:hover {
   line-height: 1.25;
 }
 
+.fc-peer-syncing-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 2px;
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  color: #38bdf8;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.25;
+}
+
 .fc-visitor-tip-doc {
   font-size: 12.5px;
   font-weight: 600;
