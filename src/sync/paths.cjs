@@ -1,6 +1,6 @@
 "use strict";
 
-const RESERVED_LOCAL_ROOT = /^(?:(?:(?:інше|other)\/)?(?:(?:00\s+)?(?:FlightClub Shared|FlightClub Platform|FlightClub Sync Archive)|00\s+FlightClub)(?=\/|$)|\.obsidian|\.trash|\.git|\.makemd|\.space|_fc_conflicts)(?:\/|$)/iu;
+const RESERVED_LOCAL_ROOT = /^(?:(?:(?:інше|інша|other)\/)?(?:(?:00\s+)?(?:FlightClub Shared|FlightClub Platform|FlightClub Sync Archive)|00\s+FlightClub)(?=\/|$)|\.obsidian|\.trash|\.git|\.makemd|\.space|_fc_conflicts)(?:\/|$)/iu;
 const IGNORED_LOCAL_FILE = /(?:^|\/)(?:\.DS_Store|Thumbs\.db|desktop\.ini|~\$[^/]+|[^/]+\.(?:tmp|part|crdownload|bak))$/i;
 const WINDOWS_INVALID_SEG = /[. ]$|[<>:"\\|?*\x00-\x1f\x7f]/u;
 const WINDOWS_RESERVED_NAME = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i;
@@ -28,6 +28,87 @@ function nfc(value) {
 
 function foldPath(value) {
   return nfc(value).toLocaleLowerCase("uk");
+}
+
+// These names are interchangeable only at the Vault boundary. Keep the actual
+// remote spelling on the wire, including after a prefetched preview.
+const OTHER_ROOT = /^(?:інше|інша|other)(?=\/|$)/iu;
+const rawListing = Symbol("rawListing");
+const driveRoot = Symbol("driveRoot");
+const wirePath = Symbol("wirePath");
+
+function otherRoot(rows, prefix = "") {
+  const start = prefix ? nfc(prefix) + "/" : "";
+  let root = "";
+  for (const row of rows) {
+    const path = nfc(row?.path);
+    if (!path.startsWith(start)) continue;
+    const name = OTHER_ROOT.exec(path.slice(start.length))?.[0];
+    if (!name) continue;
+    if (root && root !== name) {
+      const where = prefix ? " у вибраній папці" : "";
+      throw Object.assign(new Error("Є кілька папок «інше»" + where +
+        ". Звірте other, інше та інша перед синхронізацією."), {code:"OTHER_ROOT_CONFLICT"});
+    }
+    root = name;
+  }
+  return root;
+}
+
+function otherPath(path, root) {
+  return typeof path === "string" ? path.replace(OTHER_ROOT, root || "інше") : path;
+}
+
+// Older clients copied an entire other/Files subtree beside інше/Files.
+// Only mask a complete, proven replica. Keep IDs visible to deletion detection.
+function maskMirrors(raw) {
+  const rows = raw.files;
+  if (raw.partial || !rows.some(r => /^інше(?:\/|$)/u.test(r?.path))) return rows;
+  const mirrors = rows.filter(r => OTHER_ROOT.test(r?.path) && otherPath(r.path) !== r.path);
+  if (!mirrors.length) return rows;
+  const canonical = new Map(), ids = new Set(), hidden = new Set();
+  for (const r of rows) {
+    if (!OTHER_ROOT.test(r?.path)) continue;
+    if (!r.id || ids.has(r.id) || r.blocked || r.ignored || r.pathAmbiguous) return rows;
+    ids.add(r.id);
+    if (otherPath(r.path) !== r.path) continue;
+    if (canonical.has(r.path)) return rows;
+    canonical.set(r.path, r);
+  }
+  for (const r of mirrors) {
+    const primary = canonical.get(otherPath(r.path));
+    if (!primary || primary.kind !== r.kind) return rows;
+    if (r.kind !== "folder") {
+      const a = primary.revision, b = r.revision;
+      if (!a || !b || !/^\d+$/.test(a.size) || String(a.size) !== String(b.size) ||
+          !/^[a-f0-9]{32}$/i.test(a.md5Checksum) || a.md5Checksum !== b.md5Checksum ||
+          ((a.sha256Checksum || b.sha256Checksum) && a.sha256Checksum !== b.sha256Checksum)) return rows;
+    }
+    hidden.add(r.id);
+  }
+  return rows.map(r => hidden.has(r?.id) ? {...r, ignored:true} : r);
+}
+
+function localListing(input, loaded, prefix) {
+  const raw = input[rawListing] || input;
+  const local = otherRoot(loaded, prefix);
+  const rows = maskMirrors(raw);
+  const drive = otherRoot(rows === raw.files ? rows : rows.filter(r => !r?.ignored));
+  const files = rows.map(row => {
+    const path = otherPath(row?.path, local);
+    // The sync loop updates paths in place after moves. Never mutate the cached manifest.
+    return row ? {...row, path, [wirePath]:row.path} : row;
+  });
+  return {...raw, files, [rawListing]:raw, [driveRoot]:drive};
+}
+
+function drivePayload(listing, data) {
+  if (!data?.path || !OTHER_ROOT.test(data.path)) return data;
+  if (listing.partial && !listing[driveRoot]) {
+    throw Object.assign(new Error("Неповний список Drive. Оновіть його перед записом у «інше»."),
+      {code:"SYNC_UNAVAILABLE"});
+  }
+  return {...data, path:otherPath(data.path, listing[driveRoot])};
 }
 
 function canonicalizeRelPath(value) {
@@ -208,6 +289,7 @@ function buildCaseCollisionIndex(paths) {
 }
 
 module.exports = {
+  OTHER_ROOT, otherRoot, otherPath, localListing, drivePayload, wirePath,
   RESERVED_LOCAL_ROOT,
   IGNORED_LOCAL_FILE,
   CYRILLIC_TO_LATIN_DIRECTION,

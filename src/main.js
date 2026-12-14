@@ -9,7 +9,7 @@ const { MarkdownView, Menu, Modal, Notice, Platform, Plugin, TFile, TFolder, req
 /*__FC_PLUGIN_UPDATE__*/
 /*__FC_MARKDOWN_MEDIA__*/
 /*__FC_MARKDOWN_DIFF__*/
-const PLUGIN_VERSION = "1.20.0";
+const PLUGIN_VERSION = "1.20.1";
 
 function fcSanitizeTeamSettingsPayload({ coreConfigs = null, plugins = null } = {}) {
   const hasLegacyPrefix = (rawPath) => (
@@ -119,9 +119,9 @@ function fcFormatVaultVisitorTime(visitor, canSeeExact) {
 }
 const SHARED_FOLDER = "FlightClub Shared/";
 const SYNC_ARCHIVE_PREFIX = "FlightClub Sync Archive";
-const SYNC_ARCHIVE_PATH_RE = /^(?:(?:інше|other)\/)?(?:00\s+)?FlightClub Sync Archive(?:\/|$)/iu;
-const PLATFORM_FOLDER_PATH_RE = /^(?:(?:інше|other)\/)?(?:(?:00\s+)?FlightClub Platform|00\s+FlightClub)(?:\/|$)/iu;
-const TEMPLATE_OR_ARCHIVE_RE = /(?:^|\/)(?:\.trash|(?:(?:інше|other)\/)?(?:Templates?|Шаблони))(?:\/|$)|(?:^|\/)(?:template|шаблон)[\s_-]/iu;
+const SYNC_ARCHIVE_PATH_RE = /^(?:(?:інше|інша|other)\/)?(?:00\s+)?FlightClub Sync Archive(?:\/|$)/iu;
+const PLATFORM_FOLDER_PATH_RE = /^(?:(?:інше|інша|other)\/)?(?:(?:00\s+)?FlightClub Platform|00\s+FlightClub)(?:\/|$)/iu;
+const TEMPLATE_OR_ARCHIVE_RE = /(?:^|\/)(?:\.trash|(?:(?:інше|інша|other)\/)?(?:Templates?|Шаблони))(?:\/|$)|(?:^|\/)(?:template|шаблон)[\s_-]/iu;
 const DEFAULT_HUB_CITIES = ["Київ", "Житомир", "Луцьк", "Львів"];
 
 const FC_SHA256_K = new Uint32Array([
@@ -479,11 +479,11 @@ function personLookupKeys(name) {
 }
 
 function isPlatformItemPath(path) {
-  return typeof path === "string" && /^(?:(?:інше|other)\/)?(?:00\s+)?FlightClub Platform\/(?:Приховані\/)?Майно\//iu.test(path) && /\.md$/i.test(path);
+  return typeof path === "string" && /^(?:(?:інше|інша|other)\/)?(?:00\s+)?FlightClub Platform\/(?:Приховані\/)?Майно\//iu.test(path) && /\.md$/i.test(path);
 }
 
 function isPlatformPersonPath(path) {
-  return typeof path === "string" && /^(?:(?:інше|other)\/)?(?:00\s+)?FlightClub Platform\/(?:Приховані\/)?Люди\//iu.test(path) && /\.md$/i.test(path);
+  return typeof path === "string" && /^(?:(?:інше|інша|other)\/)?(?:00\s+)?FlightClub Platform\/(?:Приховані\/)?Люди\//iu.test(path) && /\.md$/i.test(path);
 }
 
 function badgeToneForKind(kind) {
@@ -12530,7 +12530,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
     );
     const isReservedOpPath = p => typeof p === "string" && (
       isSyncArchivePath(p) ||
-      /^(?:(?:(?:інше|other)\/)?(?:(?:00\s+)?(?:FlightClub Shared|FlightClub Platform|FlightClub Sync Archive)|00\s+FlightClub)(?=\/|$)|\.obsidian|\.trash|\.git|\.makemd|\.space)(?:\/|$)/iu.test(p)
+      /^(?:(?:(?:інше|інша|other)\/)?(?:(?:00\s+)?(?:FlightClub Shared|FlightClub Platform|FlightClub Sync Archive)|00\s+FlightClub)(?=\/|$)|\.obsidian|\.trash|\.git|\.makemd|\.space)(?:\/|$)/iu.test(p)
     );
     let pruned = 0;
     if (this.driveFiles && typeof this.driveFiles.entries === "function") {
@@ -12616,7 +12616,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
     );
     const isReservedOpPath = p => typeof p === "string" && (
       isSyncArchivePath(p) ||
-      /^(?:(?:(?:інше|other)\/)?(?:(?:00\s+)?(?:FlightClub Shared|FlightClub Platform|FlightClub Sync Archive)|00\s+FlightClub)(?=\/|$)|\.obsidian|\.trash|\.git|\.makemd|\.space)(?:\/|$)/iu.test(p)
+      /^(?:(?:(?:інше|інша|other)\/)?(?:(?:00\s+)?(?:FlightClub Shared|FlightClub Platform|FlightClub Sync Archive)|00\s+FlightClub)(?=\/|$)|\.obsidian|\.trash|\.git|\.makemd|\.space)(?:\/|$)/iu.test(p)
     );
 
     for (const op of this.pendingFolderOps || []) {
@@ -14477,7 +14477,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
     // Never allow legacy FlightClub or reserved FlightClub system roots.
     if (/^flightclub(?:$|[\s_])/iu.test(clean)) return false;
     // Never allow інше / other or archive/platform/template roots.
-    if (/^(?:інше|other)$/iu.test(clean)) return false;
+    if (/^(?:інше|інша|other)$/iu.test(clean)) return false;
     if (isSyncArchivePath(clean) || isPlatformFolderPath(clean) || isTemplateOrArchivePath(clean)) return false;
     if (/^00\s+FlightClub/iu.test(clean)) return false;
     return true;
@@ -19772,7 +19772,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
     const seen = new Set();
     for (const f of files) {
       if (!f?.path || isSyncArchivePath(f.path)) continue;
-      const inTplDir = /(?:^|\/)(?:(?:інше|other)\/)?(?:Templates?|Шаблони)\//iu.test(f.path);
+      const inTplDir = /(?:^|\/)(?:(?:інше|інша|other)\/)?(?:Templates?|Шаблони)\//iu.test(f.path);
       const isTplName = /(?:^|\/)(?:template|шаблон|phone note template)/iu.test(f.path);
       if (!inTplDir && !isTplName) continue;
       if (seen.has(f.path)) continue;

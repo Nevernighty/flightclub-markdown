@@ -30,6 +30,7 @@ const syncPlanner = require("./sync/planner.cjs");
 const syncRootMigration = require("./sync/root-migration.cjs");
 const {
   foldPath,
+  OTHER_ROOT, otherRoot, otherPath, localListing, drivePayload, wirePath,
   isLegacyFlightClubSubtree,
   isLegacyRemoteFlightClubPath,
   formatArchiveRunStamp,
@@ -69,7 +70,7 @@ function extractEmbeddedDriveIdFromText(rawText) {
 function shouldUnescapeCalloutsOnPath(localPath) {
   return !/(?:^|\/)05 sop\/(?!SOP ДЛЯ НЕЙРОМЕРЕЖ)/i.test(String(localPath || ""));
 }
-const TEMPLATE_PATH_RE = /(?:^|\/)(?:(?:інше|other)\/)?(?:Templates?|Шаблони)(?:\/|$)/iu;
+const TEMPLATE_PATH_RE = /(?:^|\/)(?:(?:інше|інша|other)\/)?(?:Templates?|Шаблони)(?:\/|$)/iu;
 const TEMPLATE_FILE_RE = /(?:^|\/)(?:template|шаблон)[\s_-]/iu;
 function isTemplateFilePath(localPath) {
   const p = String(localPath || "");
@@ -85,7 +86,7 @@ const TEXT_KINDS = new Set(["markdown", "canvas", "text"]);
 const TEXT_EXTS = new Set(["md", "markdown", "canvas", "base", "txt", "yaml", "yml", "json", "csv"]);
 const BINARY_EXTS = new Set(["png", "jpg", "jpeg", "webp", "gif", "avif", "svg", "pdf", "mp3", "wav", "ogg", "m4a"]);
 const EXCLUDED = /\.(?:js|cjs|mjs|html?|css|exe|dll|ps1|bat|cmd|sh|lnk|desktop)$/i;
-const RESERVED_LOCAL_ROOT = /^(?:(?:(?:інше|other)\/)?(?:(?:00\s+)?(?:FlightClub Shared|FlightClub Platform|FlightClub Sync Archive)|00\s+FlightClub)(?=\/|$)|\.obsidian|\.trash|\.git|\.makemd|\.space)(?:\/|$)/iu;
+const RESERVED_LOCAL_ROOT = /^(?:(?:(?:інше|інша|other)\/)?(?:(?:00\s+)?(?:FlightClub Shared|FlightClub Platform|FlightClub Sync Archive)|00\s+FlightClub)(?=\/|$)|\.obsidian|\.trash|\.git|\.makemd|\.space)(?:\/|$)/iu;
 const IGNORED_LOCAL_FILE = /(?:^|\/)(?:\.DS_Store|Thumbs\.db|desktop\.ini|~\$[^/]+|[^/]+\.(?:tmp|part|crdownload|bak))$/i;
 const nfc = s => String(s || "").normalize("NFC");
 const nfcKey = s => nfc(s).toLowerCase();
@@ -621,6 +622,9 @@ function platformBinding(path, frontmatter, baseline) {
 
 function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentity, remember, parseYaml, summarizeTextUpdate, getLocalRoot = () => "", leaseManager = null, transport = null, stateStore = null, planDriveSync: clientPlanDriveSync = null }) {
   const vault = app.vault;
+  const adaptListing = input => localListing(input, vault.getAllLoadedFiles(), getLocalRoot());
+  const localOtherPath = path => OTHER_ROOT.test(path)
+    ? otherPath(path, otherRoot(vault.getAllLoadedFiles(), getLocalRoot())) : path;
   const activeLeaseManager = leaseManager || createFileLeaseManager();
   const activeTransport = transport || createTransport({ requestUrl, origin, getIdentity });
   const archiveRootDir = () => resolveArchiveBase(app);
@@ -684,7 +688,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
   }
 
   async function manifest(identity, { shouldContinue = () => true, cancelToken = null, priority = false, timeoutMs } = {}) {
-    return activeTransport.manifest(identity, { shouldContinue, cancelToken, priority, timeoutMs });
+    return adaptListing(await activeTransport.manifest(identity, { shouldContinue, cancelToken, priority, timeoutMs }));
   }
 
   function importPrefix(loaded, remoteFiles, localPaths) {
@@ -700,7 +704,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     const choices = [""];
     for (const entry of loaded) {
       if (choices.length > 64) break;
-      if (entry instanceof TFolder && validPath(entry.path) && !RESERVED_LOCAL_ROOT.test(entry.path)) {
+      if (entry instanceof TFolder && validPath(entry.path) && !RESERVED_LOCAL_ROOT.test(entry.path) && !OTHER_ROOT.test(entry.path)) {
         choices.push(entry.path);
       }
     }
@@ -994,7 +998,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
           }
           const remote = await call(identity, { file: file.id, revision: listing.bindingRevision });
           if (fatal || !shouldContinue()) break;
-          if (remote.file?.id !== file.id || remote.file?.path !== file.path || !VERSION.test(remote.revision?.version) ||
+          if (remote.file?.id !== file.id || remote.file?.path !== (file[wirePath] || file.path) || !VERSION.test(remote.revision?.version) ||
             !SHA.test(remote.sha256) || typeof remote.base64 !== "string" || remote.base64.length > 11_184_812) {
             record("skipped",file,path,"invalid_remote"); continue;
           }
@@ -1531,7 +1535,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     if (entry.channel !== "drive" || !ID.test(entry.fileId) || !UUID.test(entry.bindingRevision) ||
       !validPath(entry.sourcePath)) throw syncError("ACCESS_DENIED");
     const remote = await call(identity,{file:entry.fileId,revision:entry.bindingRevision});
-    if (remote.file?.id !== entry.fileId || remote.file?.path !== entry.sourcePath ||
+    if (remote.file?.id !== entry.fileId || otherPath(remote.file?.path) !== otherPath(entry.sourcePath) ||
       !VERSION.test(remote.revision?.version) || !SHA.test(remote.sha256) ||
       typeof remote.base64 !== "string" || remote.base64.length > 11_184_812) throw syncError("SYNC_UNAVAILABLE");
     const bytes = Uint8Array.from(atob(remote.base64),char=>char.charCodeAt(0));
@@ -1804,8 +1808,12 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
       ? syncPlanDriveSync
       : (typeof clientPlanDriveSync === "function" ? clientPlanDriveSync : (...args) => syncPlanner.planDriveSync(...args));
     const isCancelled = () => runCancel.cancelled || !shouldContinue();
-    const syncCall = (idArg, params, data, channel = "drive-device-v1", extraHeaders = {}) =>
-      call(idArg, params, data, channel, extraHeaders, { cancelToken: runCancel });
+    const syncCall = async (idArg, params, data, channel = "drive-device-v1", extraHeaders = {}) => {
+      const payload = channel === "drive-device-v1" && data?.path ? drivePayload(listing, data) : data;
+      const response = await call(idArg, params, payload, channel, extraHeaders, { cancelToken: runCancel });
+      if (payload === data || !response.file?.path) return response;
+      return {...response, file:{...response.file, path:localOtherPath(response.file.path)}};
+    };
     const bootstrapVault = vaultState === "FRESH" || vaultState === "COPIED_VAULT" || vaultState === "IDB_EVICTED";
     const runStamp = formatArchiveRunStamp();
     const usedArchiveKeys = new Set();
@@ -1968,7 +1976,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     const identity = getIdentity();
     if (!identity) throw syncError("AUTH_REQUIRED");
     const listing = (prefetchedListing && Array.isArray(prefetchedListing.files) && UUID.test(String(prefetchedListing.bindingRevision || "")) && ID.test(String(prefetchedListing.rootId || "")))
-      ? prefetchedListing
+      ? adaptListing(prefetchedListing)
       : await manifest(identity, { shouldContinue: () => !isCancelled(), cancelToken: runCancel });
     const loaded = vault.getAllLoadedFiles();
 
@@ -2193,7 +2201,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     }
     async function downloadRemoteBytes(file) {
       const remote = await syncCall(identity, { file: file.id, revision: listing.bindingRevision });
-      if (remote.file?.id !== file.id || remote.file?.path !== file.path || !VERSION.test(remote.revision?.version) ||
+      if (remote.file?.id !== file.id || remote.file?.path !== (file[wirePath] || file.path) || !VERSION.test(remote.revision?.version) ||
         !SHA.test(remote.sha256) || typeof remote.base64 !== "string" || remote.base64.length > 11_400_000) {
         throw syncError("SYNC_UNAVAILABLE");
       }
@@ -2534,7 +2542,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
           continue;
         }
         if (!relOld && relNew && targetFolder instanceof TFolder && !isReservedSystemPath(op.newPath)) {
-          const FORBIDDEN_INTO_RE = /^(?:(?:(?:інше|other)\/)?(?:00\s+)?(?:FlightClub Platform|FlightClub Shared|FlightClub Sync Archive)|Майно|Люди|Події|Приховані)(?:\/|$)/iu;
+          const FORBIDDEN_INTO_RE = /^(?:(?:(?:інше|інша|other)\/)?(?:00\s+)?(?:FlightClub Platform|FlightClub Shared|FlightClub Sync Archive)|Майно|Люди|Події|Приховані)(?:\/|$)/iu;
           if (!validPath(nfc(relNew)) || FORBIDDEN_INTO_RE.test(relNew) || isLegacyFlightClubSubtree(op.newPath, prefix, rawRemoteFiles) || remoteFolderByRelKey.has(relNew.normalize("NFC").toLowerCase())) {
             removeFolderOp(op);
             continue;
@@ -2554,7 +2562,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
       } else if (opKind === "create_folder" && op.path) {
         const relNew = stripPrefix(op.path);
         const targetFolder = findLocalEntry(op.path);
-        const FORBIDDEN_FOLDER_RE = /^(?:(?:(?:інше|other)\/)?(?:00\s+)?(?:FlightClub Platform|FlightClub Shared|FlightClub Sync Archive)|Майно|Люди|Події|Приховані)(?:\/|$)/iu;
+        const FORBIDDEN_FOLDER_RE = /^(?:(?:(?:інше|інша|other)\/)?(?:00\s+)?(?:FlightClub Platform|FlightClub Shared|FlightClub Sync Archive)|Майно|Люди|Події|Приховані)(?:\/|$)/iu;
         if (!relNew || !validPath(nfc(relNew)) || !(targetFolder instanceof TFolder) || isReservedSystemPath(op.path) || FORBIDDEN_FOLDER_RE.test(relNew) || isLegacyFlightClubSubtree(op.path, prefix, rawRemoteFiles)) {
           removeFolderOp(op);
           continue;
@@ -2969,6 +2977,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
               const nextLocal = joinPrefix(nextRel);
               remoteByLocalKey.delete(oldDesiredLocal.normalize("NFC").toLowerCase());
               file.path = nextRel;
+              file[wirePath] = drivePayload(listing, {path:nextRel}).path;
               remoteByLocalKey.set(nextLocal.normalize("NFC").toLowerCase(), file);
               const childMove = effectiveMoveById.get(file.id);
               if (childMove && childMove.newPath === nextLocal) {
@@ -3079,6 +3088,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
           });
           remoteByLocalKey.delete(desiredOldPath.normalize("NFC").toLowerCase());
           remote.path = movedRes.file?.path || move.relTarget;
+          remote[wirePath] = drivePayload(listing, {path:remote.path}).path;
           if (movedRes.revision?.version) remote.revision = movedRes.revision;
           remoteByLocalKey.set(move.newPath.normalize("NFC").toLowerCase(), remote);
           if (move.oldPath !== move.newPath) forget(move.oldPath);
@@ -4277,7 +4287,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
 
     // 5) New local files inside localVaultRoot -> upload to Google Drive (bounded concurrency + progress).
     if (pushLocal && listing.canEdit && !bindingTransition) {
-      const FORBIDDEN_DRIVE_DIR_RE = /^(?:(?:(?:інше|other)\/)?(?:00\s+)?(?:FlightClub Platform|FlightClub Shared|FlightClub Sync Archive)|Майно|Люди|Події|Приховані)(?:\/|$)/iu;
+      const FORBIDDEN_DRIVE_DIR_RE = /^(?:(?:(?:інше|інша|other)\/)?(?:00\s+)?(?:FlightClub Platform|FlightClub Shared|FlightClub Sync Archive)|Майно|Люди|Події|Приховані)(?:\/|$)/iu;
       const isPlatformNoteText = text => {
         if (typeof text !== "string") return false;
         if (/<!--\s*fc:(?:generated|read-only)\s*-->/i.test(text)) return true;
@@ -4590,6 +4600,9 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     const isMd = /\.(?:md|markdown)$/i.test(file.path);
     const preferred = nfc(getLocalRoot());
     const nfcFilePath = nfc(file.path);
+    const rel = preferred ? nfcFilePath.slice(preferred.length + 1) : nfcFilePath;
+    if (RESERVED_LOCAL_ROOT.test(rel)) throw syncError("ACCESS_DENIED");
+    if (localOtherPath(rel) !== rel) throw syncError("REVISION_CONFLICT");
     const inRoot = preferred ? nfcFilePath.startsWith(preferred + "/") : !RESERVED_LOCAL_ROOT.test(nfcFilePath);
     if (!inRoot || RESERVED_LOCAL_ROOT.test(nfcFilePath) || IGNORED_LOCAL_FILE.test(nfcFilePath) || isLegacyFlightClubSubtree(nfcFilePath, preferred)) {
       throw syncError("ACCESS_DENIED");
@@ -4751,13 +4764,13 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     }
 
     // A new open Canvas or Markdown note already has the paired root revision. The server still checks path, binding and write role.
-    const directCreate = (format === "canvas" || format === "text") && UUID.test(createBindingRevision || "") && inRoot;
+    const directCreate = !OTHER_ROOT.test(rel) && (format === "canvas" || format === "text") && UUID.test(createBindingRevision || "") && inRoot;
     const listing = directCreate ? { canEdit: true, bindingRevision: createBindingRevision } : await manifest(identity);
     if (!listing.canEdit) throw syncError("WRITE_DENIED");
-    const rel = preferred ? nfcFilePath.slice(preferred.length + 1) : nfcFilePath;
+    if (OTHER_ROOT.test(rel) && createBindingRevision && listing.bindingRevision !== createBindingRevision) throw syncError("ROOT_BINDING_CHANGED");
     if (!rel || !validPath(nfc(rel)) || EXCLUDED.test(file.path)) throw syncError("ACCESS_DENIED");
     const decodedText = format !== "binary" ? new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(rawBytes) : null;
-    const payload = { action: "create", path: rel, bindingRevision: listing.bindingRevision, requestId: safeRandomUuid(), format };
+    const payload = drivePayload(listing, { action: "create", path: rel, bindingRevision: listing.bindingRevision, requestId: safeRandomUuid(), format });
     if (format === "binary") payload.base64 = toBase64(rawBytes);
     else payload.content = decodedText;
     let created;
@@ -5020,7 +5033,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
         }
       }
       if (!targetId) {
-        const listing = fallbackListing || await manifest(identity, prioOpts);
+        const listing = fallbackListing ? adaptListing(fallbackListing) : await manifest(identity, prioOpts);
         rev = listing.bindingRevision || rev;
         knownCanEdit = Boolean(listing.canEdit);
         const allManifestFiles = (listing.files || []).filter(copyable);
@@ -5028,7 +5041,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
         const candidateFiles = allManifestFiles.filter((f) => !isLegacyRemoteFlightClubPath(f.path, preferred, allManifestFiles));
         const norm = p => String(p || "").normalize("NFC").replace(/^\/+/, "").replace(/^FlightClub(?:_Vault[^/]*)?\//i, "").normalize("NFKC").toLocaleLowerCase("uk");
         const stripExt = p => String(p || "").replace(/\.(?:md|markdown|canvas|base)$/i, "");
-        const wantNorm = norm(resolvedRelPath || "");
+        const wantNorm = norm(localOtherPath(resolvedRelPath || ""));
         const wantStripped = wantNorm.includes("/") ? wantNorm.split("/").slice(1).join("/") : wantNorm;
         const wantStemPath = stripExt(wantNorm);
         const wantStrippedStemPath = stripExt(wantStripped);
@@ -5092,10 +5105,10 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     const remoteBuf = fromBase64(remote.base64);
     if (await hashBytes(remoteBuf) !== remote.sha256) throw syncError("CONTENT_MISMATCH");
 
-    const rawRel = nfc(String(remote.file.path || resolvedRelPath || remote.file.name || "").replace(/^\/+/, ""));
+    const rawRel = localOtherPath(nfc(String(remote.file.path || resolvedRelPath || remote.file.name || "").replace(/^\/+/, "")));
     if (!rawRel || !validPath(rawRel)) throw syncError("ACCESS_DENIED");
     const localPath = preferred ? `${preferred}/${rawRel}` : rawRel;
-    if (RESERVED_LOCAL_ROOT.test(localPath) || EXCLUDED.test(localPath) || isLegacyFlightClubSubtree(localPath, preferred, manifestFilesForGuard)) throw syncError("ACCESS_DENIED");
+    if (RESERVED_LOCAL_ROOT.test(rawRel) || RESERVED_LOCAL_ROOT.test(localPath) || EXCLUDED.test(localPath) || isLegacyFlightClubSubtree(localPath, preferred, manifestFilesForGuard)) throw syncError("ACCESS_DENIED");
 
     const kind = remote.file.kind || (extOf(localPath) === "canvas" ? "canvas" : /\.(?:md|markdown)$/i.test(localPath) ? "markdown" : "text");
     const textFile = isTextKind(kind);
@@ -5131,8 +5144,11 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
         try { await vault.createFolder(dir); } catch {}
       }
     }
-    markInternalPath(localPath);
     let savedFile = vault.getAbstractFileByPath(localPath);
+    // This fast path has no baseline or merge step. Leave existing notes in this
+    // folder to the regular sync loop, which can check and archive edits.
+    if (savedFile && OTHER_ROOT.test(rawRel)) throw syncError("REVISION_CONFLICT");
+    markInternalPath(localPath);
     if (savedFile instanceof TFile) {
       if (textFile && typeof vault.process === "function") await vault.process(savedFile, () => finalText);
       else if (typeof vault.modifyBinary === "function") await vault.modifyBinary(savedFile, finalBytes);
