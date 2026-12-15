@@ -16,6 +16,28 @@ function readCanvas(raw) {
   } catch { return null; }
 }
 
+function sanitizeCanvasJson(raw) {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  try {
+    const doc = JSON.parse(raw.replace(/^\uFEFF/, ""));
+    if (!doc || typeof doc !== "object" || Array.isArray(doc)) return null;
+    const { nodes = [], edges = [] } = doc;
+    for (const items of [nodes, edges]) {
+      if (!Array.isArray(items) || items.some(item => !item || typeof item.id !== "string" || !item.id)) return null;
+      if (new Set(items.map(item => item.id)).size !== items.length) return null;
+    }
+    const ids = new Set(nodes.map(node => node.id));
+    const validEdges = edges.filter(edge => typeof edge.fromNode === "string" && typeof edge.toNode === "string" && ids.has(edge.fromNode) && ids.has(edge.toNode));
+    const prunedEdges = edges.length - validEdges.length;
+    const cleanDoc = { ...doc, nodes, edges: validEdges };
+    return {
+      doc: cleanDoc,
+      text: prunedEdges > 0 ? serialize(cleanDoc) : raw,
+      prunedEdges,
+    };
+  } catch { return null; }
+}
+
 function stableJson(value) {
   return JSON.stringify(value, (_key, item) => item && typeof item === "object" && !Array.isArray(item)
     ? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]])) : item);
@@ -23,6 +45,29 @@ function stableJson(value) {
 
 const same = (a, b) => stableJson(a) === stableJson(b);
 const serialize = value => JSON.stringify(value, null, 2) + "\n";
+
+function canonicalCanvasJson(raw, { stripMediaUrl = true, ignoreOrder = true } = {}) {
+  const doc = readCanvas(raw);
+  if (!doc) return null;
+  const nodes = doc.nodes.map((node) => {
+    if (!stripMediaUrl || !Object.hasOwn(node, "fc_media_url")) return node;
+    const { fc_media_url: _drop, ...rest } = node;
+    return rest;
+  });
+  const edges = [...doc.edges];
+  if (ignoreOrder) {
+    nodes.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    edges.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  }
+  return stableJson({ ...doc, nodes, edges });
+}
+
+function canvasContentEquals(a, b, { stripMediaUrl = true, ignoreOrder = true } = {}) {
+  if (a === b) return true;
+  const left = canonicalCanvasJson(a, { stripMediaUrl, ignoreOrder });
+  const right = canonicalCanvasJson(b, { stripMediaUrl, ignoreOrder });
+  return Boolean(left && right && left === right);
+}
 
 function canvasTextEquals(a, b) {
   if (a === b) return true;
@@ -345,6 +390,9 @@ function applyCanvasMediaRelink(raw, choices) {
 
 module.exports = {
   readCanvas,
+  sanitizeCanvasJson,
+  canonicalCanvasJson,
+  canvasContentEquals,
   canvasTextEquals,
   mergeCanvasJsonText,
   retainCanvasMedia,

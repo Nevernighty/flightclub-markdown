@@ -2,6 +2,9 @@
 
 const {
   canvasTextEquals,
+  canvasContentEquals,
+  canonicalCanvasJson,
+  sanitizeCanvasJson,
   mergeCanvasJsonText,
   readCanvas,
   retainCanvasMedia,
@@ -663,6 +666,29 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
       const oldest = baseTextCache.keys().next().value;
       if (oldest) baseTextCache.delete(oldest);
     }
+  };
+  const canvasBaseCache = new Map();
+  const cacheCanvasText = (fileId, path, text) => {
+    if (!fileId || (path && extOf(path) !== "canvas") || typeof text !== "string" || text.length > 1_048_576) return;
+    const norm = text.replace(/\r\n?/g, "\n");
+    if (!readCanvas(norm)) return;
+    canvasBaseCache.delete(fileId);
+    canvasBaseCache.set(fileId, norm);
+    if (canvasBaseCache.size > 24) {
+      const oldest = canvasBaseCache.keys().next().value;
+      if (oldest) canvasBaseCache.delete(oldest);
+    }
+  };
+  const canvasCanonicalSha = async (text) => {
+    if (typeof text !== "string") return null;
+    const canon = canonicalCanvasJson(text, { stripMediaUrl: true, ignoreOrder: true });
+    if (!canon) return null;
+    return hashBytes(new TextEncoder().encode(canon));
+  };
+  const canvasMetaPatch = async (path, text) => {
+    if (extOf(path) !== "canvas" || typeof text !== "string") return {};
+    const sha = await canvasCanonicalSha(text);
+    return sha ? { canvasCanonicalSha256: sha } : {};
   };
   const summarizeUpdate = (beforeBytes, afterBytes, path, kind) => {
     if (!summarizeTextUpdate || !/\.(?:md|markdown|txt)$/i.test(path) || !isTextKind(kind || "markdown")) return undefined;
@@ -1914,10 +1940,25 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
         };
       }
       const fileObj = await writeLocalBytes(localPath, bytesBuffer, textFile);
-      if (textFile && extOf(localPath) === "base" && fileId) {
-        try { cacheBaseText(fileId, localPath, new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytesBuffer)); } catch {}
+      let canvasCanonSha = null;
+      if (textFile && fileId && (extOf(localPath) === "base" || extOf(localPath) === "canvas")) {
+        try {
+          const decoded = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytesBuffer);
+          if (extOf(localPath) === "base") cacheBaseText(fileId, localPath, decoded);
+          else {
+            cacheCanvasText(fileId, localPath, decoded);
+            canvasCanonSha = await canvasCanonicalSha(decoded);
+          }
+        } catch {}
       }
-      return { writtenBytes: bytesBuffer, writtenSha256: await hashBytes(bytesBuffer), fileObj, healedFromGoogleDocs: false, healedText: null };
+      return {
+        writtenBytes: bytesBuffer,
+        writtenSha256: await hashBytes(bytesBuffer),
+        fileObj,
+        healedFromGoogleDocs: false,
+        healedText: null,
+        ...(canvasCanonSha ? { canvasCanonicalSha256: canvasCanonSha } : {}),
+      };
     }
     // A Drive version already archived as unrepairable stays a conflict until Drive has a newer version.
     function docsYamlConflictPending(known, file) {
@@ -3934,13 +3975,13 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
               }
             }
             if (extOf(localPath) === "canvas" && localNormText !== null && remoteNormText !== null) {
-              const localWithMedia = retainCanvasMedia(localNormText, remoteNormText);
-              const remoteWithMedia = retainCanvasMedia(remoteNormText, localNormText);
-              if (canvasTextEquals(localWithMedia, remoteWithMedia)) {
+              if (canvasContentEquals(localNormText, remoteNormText, { stripMediaUrl: true, ignoreOrder: true })) {
+                cacheCanvasText(file.id, localPath, remoteNormText);
+                const cMeta = await canvasMetaPatch(localPath, remoteNormText);
                 remember(localPath, {
                   userId: identity.userId, fileId: file.id, bindingRevision: listing.bindingRevision,
                   version: remote.revision.version, sha256: localHash, remoteSha256: remote.sha256, kind: file.kind,
-                  canEdit: Boolean(listing.canEdit), sourcePath: file.path, propsVersion: 3, ...statMeta(existing),
+                  canEdit: Boolean(listing.canEdit), sourcePath: file.path, propsVersion: 3, ...cMeta, ...statMeta(existing),
                 });
                 counts.unchanged++;
                 emit("unchanged", file, localPath, { reason: "adopted_canvas" });
@@ -3958,7 +3999,9 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
             remember(localPath, {
               userId: identity.userId, fileId: file.id, bindingRevision: listing.bindingRevision,
               version: healed.version, sha256: synced.writtenSha256, remoteSha256: healed.remoteSha256, kind: file.kind,
-              canEdit: Boolean(listing.canEdit), sourcePath: file.path, propsVersion: 3, ...statMeta(synced.fileObj),
+              canEdit: Boolean(listing.canEdit), sourcePath: file.path, propsVersion: 3,
+              ...(synced.canvasCanonicalSha256 ? { canvasCanonicalSha256: synced.canvasCanonicalSha256 } : {}),
+              ...statMeta(synced.fileObj),
             });
             counts.archivedConflicts++;
             counts.backups.push({ path: localPath, backupPath: backup, reason: "drive_wins_adopt" });
@@ -3966,8 +4009,14 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
             continue;
           }
 
-          const localMatchesKnown = localHash === known.sha256 || (localNormSha && localNormSha === known.sha256) ||
+          let localMatchesKnown = localHash === known.sha256 || (localNormSha && localNormSha === known.sha256) ||
             (known.remoteSha256 && (localHash === known.remoteSha256 || (localNormSha && localNormSha === known.remoteSha256)));
+          if (!localMatchesKnown && extOf(localPath) === "canvas" && known.canvasCanonicalSha256 && localNormText !== null) {
+            const localCanvasSha = await canvasCanonicalSha(localNormText);
+            if (localCanvasSha && localCanvasSha === known.canvasCanonicalSha256) {
+              localMatchesKnown = true;
+            }
+          }
           const localChanged = !localMatchesKnown;
           const remoteChanged = String(file.revision?.version) !== String(known.version);
 
@@ -4021,16 +4070,21 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
                 const remoteNext = isMdPath(localPath)
                   ? applyMdProps(localPath, remoteRawText, file.id, { fallbackText: localNormText }).text
                   : remoteRawText;
-                if (remoteNext.replace(/\r\n?/g, "\n") === localNormText) {
+                if (
+                  remoteNext.replace(/\r\n?/g, "\n") === localNormText ||
+                  (extOf(localPath) === "canvas" && canvasContentEquals(remoteRawText, localNormText, { stripMediaUrl: true, ignoreOrder: true }))
+                ) {
                   identicalRemoteContent = true;
+                  if (extOf(localPath) === "canvas") cacheCanvasText(file.id, localPath, remoteRawText);
                 }
               } catch {}
             }
             if (identicalRemoteContent) {
+              const cMeta = extOf(localPath) === "canvas" ? await canvasMetaPatch(localPath, localNormText) : {};
               remember(localPath, {
                 userId: identity.userId, fileId: file.id, bindingRevision: listing.bindingRevision,
                 version: String(remote.revision.version), sha256: localHash, remoteSha256: remote.sha256, kind: file.kind,
-                canEdit: Boolean(listing.canEdit), sourcePath: file.path, propsVersion: 3, ...statMeta(existing),
+                canEdit: Boolean(listing.canEdit), sourcePath: file.path, propsVersion: 3, ...cMeta, ...statMeta(existing),
               });
               counts.unchanged++;
               emit("unchanged", file, localPath, { reason: "remote_metadata_only" });
@@ -4041,7 +4095,9 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
             remember(localPath, {
               userId: identity.userId, fileId: file.id, bindingRevision: listing.bindingRevision,
               version: healed.version, sha256: synced.writtenSha256, remoteSha256: healed.remoteSha256, kind: file.kind,
-              canEdit: Boolean(listing.canEdit), sourcePath: file.path, propsVersion: 3, ...statMeta(synced.fileObj),
+              canEdit: Boolean(listing.canEdit), sourcePath: file.path, propsVersion: 3,
+              ...(synced.canvasCanonicalSha256 ? { canvasCanonicalSha256: synced.canvasCanonicalSha256 } : {}),
+              ...statMeta(synced.fileObj),
             });
             counts.downloaded++; counts.saved++;
             const update = summarizeUpdate(localBytes, synced.healedText ? encoder.encode(synced.healedText) : remote.data, localPath, file.kind);
@@ -4099,14 +4155,22 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
                 });
               }
               const nextVer = String(uploadedRes.revision?.version || file.revision.version);
+              let uploadedCanvasMeta = {};
+              if (extOf(localPath) === "base" || extOf(localPath) === "canvas") {
+                try {
+                  const uploadedText = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(uploadBytes);
+                  if (extOf(localPath) === "base") cacheBaseText(file.id, localPath, uploadedText);
+                  else {
+                    cacheCanvasText(file.id, localPath, uploadedText);
+                    uploadedCanvasMeta = await canvasMetaPatch(localPath, uploadedText);
+                  }
+                } catch {}
+              }
               remember(localPath, {
                 userId: identity.userId, fileId: file.id, bindingRevision: listing.bindingRevision,
                 version: nextVer, sha256: uploadSha, remoteSha256: uploadSha,
-                kind: file.kind, canEdit: true, sourcePath: file.path, propsVersion: 3, ...statMeta(ensured.fileObj),
+                kind: file.kind, canEdit: true, sourcePath: file.path, propsVersion: 3, ...uploadedCanvasMeta, ...statMeta(ensured.fileObj),
               });
-              if (extOf(localPath) === "base") {
-                try { cacheBaseText(file.id, localPath, new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(uploadBytes)); } catch {}
-              }
               counts.uploaded++;
               failedUpdates.delete(localPath);
               emit("uploaded", file, localPath);
@@ -4117,14 +4181,22 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
                 try {
                   const checkRemote = await downloadRemoteBytes(file);
                   if (checkRemote?.sha256 === uploadSha) {
+                    let recCanvasMeta = {};
+                    if (extOf(localPath) === "base" || extOf(localPath) === "canvas") {
+                      try {
+                        const uploadedText = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(uploadBytes);
+                        if (extOf(localPath) === "base") cacheBaseText(file.id, localPath, uploadedText);
+                        else {
+                          cacheCanvasText(file.id, localPath, uploadedText);
+                          recCanvasMeta = await canvasMetaPatch(localPath, uploadedText);
+                        }
+                      } catch {}
+                    }
                     remember(localPath, {
                       userId: identity.userId, fileId: file.id, bindingRevision: listing.bindingRevision,
                       version: checkRemote.revision.version, sha256: uploadSha, remoteSha256: uploadSha,
-                      kind: file.kind, canEdit: true, sourcePath: file.path, propsVersion: 3, ...statMeta(ensured.fileObj),
+                      kind: file.kind, canEdit: true, sourcePath: file.path, propsVersion: 3, ...recCanvasMeta, ...statMeta(ensured.fileObj),
                     });
-                    if (extOf(localPath) === "base") {
-                      try { cacheBaseText(file.id, localPath, new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(uploadBytes)); } catch {}
-                    }
                     counts.uploaded++;
                     failedUpdates.delete(localPath);
                     emit("uploaded", file, localPath, { reason: "reconciled" });
@@ -4179,21 +4251,23 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
             if (localNormText === remoteInjectedNorm) conflictMatchesRemote = true;
           }
           if (!conflictMatchesRemote && extOf(localPath) === "canvas" && remoteConflictNorm !== null && localNormText !== null) {
-            const localWithMedia = retainCanvasMedia(localNormText, remoteConflictNorm);
-            const remoteWithMedia = retainCanvasMedia(remoteConflictNorm, localNormText);
-            if (canvasTextEquals(localWithMedia, remoteWithMedia)) conflictMatchesRemote = true;
+            if (canvasContentEquals(localNormText, remoteConflictNorm, { stripMediaUrl: true, ignoreOrder: true })) conflictMatchesRemote = true;
           }
           if (conflictMatchesRemote) {
             const ensured = await ensureExistingMdProps(existing, localPath, localBytes, localHash, file.id);
+            let sameCanvasMeta = {};
+            if (extOf(localPath) === "base") {
+              try { cacheBaseText(file.id, localPath, new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(remote.data)); } catch {}
+            } else if (extOf(localPath) === "canvas" && remoteConflictNorm !== null) {
+              cacheCanvasText(file.id, localPath, remoteConflictNorm);
+              sameCanvasMeta = await canvasMetaPatch(localPath, remoteConflictNorm);
+            }
             remember(localPath, {
               userId: identity.userId, fileId: file.id, bindingRevision: listing.bindingRevision,
               version: remote.revision.version, sha256: ensured.sha256, remoteSha256: remote.sha256, kind: file.kind,
               canEdit: Boolean(listing.canEdit), sourcePath: file.path,
-              ...(ensured.deferred ? {} : { propsVersion: 3 }), ...statMeta(ensured.fileObj),
+              ...(ensured.deferred ? {} : { propsVersion: 3 }), ...sameCanvasMeta, ...statMeta(ensured.fileObj),
             });
-            if (extOf(localPath) === "base") {
-              try { cacheBaseText(file.id, localPath, new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(remote.data)); } catch {}
-            }
             counts.unchanged++;
             emit("unchanged", file, localPath);
             continue;
@@ -4228,10 +4302,27 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
               // Fall back safely to Drive-wins + archive backup below.
             }
           }
-          // For Obsidian .canvas conflicts, structurally merge cards/edges instead of dumping into Sync Archive!
+          // For Obsidian .canvas conflicts, structurally merge cards/edges using cached common ancestor when available
+          // so remote deletions are honored instead of resurrected on manual Drive sync.
           if (extOf(localPath) === "canvas" && pushLocal && listing.canEdit && localNormText !== null && remoteConflictNorm !== null) {
             try {
-              const mergedCanvas = mergeCanvasBestEffort(null, localNormText, remoteConflictNorm, { prefer: "local" });
+              const cachedCanvasBase = canvasBaseCache.get(file.id) ?? null;
+              const cleanLocal = readCanvas(localNormText) ? localNormText : (sanitizeCanvasJson(localNormText)?.text ?? localNormText);
+              const mergedCanvas = mergeCanvasBestEffort(cachedCanvasBase, cleanLocal, remoteConflictNorm, { prefer: "local" });
+              if (mergedCanvas && canvasContentEquals(mergedCanvas, remoteConflictNorm, { stripMediaUrl: false, ignoreOrder: true })) {
+                const remoteBytesToWrite = encoder.encode(remoteConflictNorm);
+                const fileObj = await writeLocalBytes(localPath, remoteBytesToWrite.buffer.slice(remoteBytesToWrite.byteOffset, remoteBytesToWrite.byteOffset + remoteBytesToWrite.byteLength), true);
+                cacheCanvasText(file.id, localPath, remoteConflictNorm);
+                const cMeta = await canvasMetaPatch(localPath, remoteConflictNorm);
+                remember(localPath, {
+                  userId: identity.userId, fileId: file.id, bindingRevision: listing.bindingRevision,
+                  version: String(remote.revision.version), sha256: await hashBytes(remoteBytesToWrite), remoteSha256: remote.sha256,
+                  kind: file.kind, canEdit: true, sourcePath: file.path, propsVersion: 3, ...cMeta, ...statMeta(fileObj),
+                });
+                counts.downloaded++; counts.saved++;
+                emit("saved", file, localPath, { reason: "canvas_remote_adopted" });
+                continue;
+              }
               if (mergedCanvas && !canvasTextEquals(mergedCanvas, remoteConflictNorm)) {
                 const mergedBytes = encoder.encode(mergedCanvas);
                 const mergedSha = await hashBytes(mergedBytes);
@@ -4242,10 +4333,12 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
                   content: mergedCanvas,
                 });
                 const fileObj = await writeLocalBytes(localPath, mergedBytes.buffer.slice(mergedBytes.byteOffset, mergedBytes.byteOffset + mergedBytes.byteLength), true);
+                cacheCanvasText(file.id, localPath, mergedCanvas);
+                const cMeta = await canvasMetaPatch(localPath, mergedCanvas);
                 remember(localPath, {
                   userId: identity.userId, fileId: file.id, bindingRevision: listing.bindingRevision,
                   version: String(mergedRes.revision?.version || remote.revision.version), sha256: mergedSha, remoteSha256: mergedSha,
-                  kind: file.kind, canEdit: true, sourcePath: file.path, propsVersion: 3, ...statMeta(fileObj),
+                  kind: file.kind, canEdit: true, sourcePath: file.path, propsVersion: 3, ...cMeta, ...statMeta(fileObj),
                 });
                 counts.uploaded++;
                 emit("uploaded", file, localPath, { reason: "canvas_merged" });
@@ -4874,6 +4967,13 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
       let decodedText = null;
       if (format !== "binary") {
         decodedText = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(rawBytes);
+        if (format === "canvas" && decodedText && !readCanvas(decodedText)) {
+          const sanitized = sanitizeCanvasJson(decodedText);
+          if (sanitized && readCanvas(sanitized.text)) {
+            decodedText = sanitized.text;
+            uploadBytes = encoder.encode(decodedText);
+          }
+        }
         if (isMd && ID.test(baseline.fileId) && !isTemplateFilePath(file.path)) {
           const nextText = upsertYamlProperties(decodedText, buildPatch(baseline.fileId), {
             parseYaml,
@@ -4912,9 +5012,11 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
         const res = await tryUpdate(baseline.version, expectedRemoteSha, decodedText, uploadBytes);
         const nextVersion = String(res.revision?.version || baseline.version);
         if (extOf(file.path) === "base" && decodedText !== null) cacheBaseText(baseline.fileId, file.path, decodedText);
+        if (extOf(file.path) === "canvas" && decodedText !== null) cacheCanvasText(baseline.fileId, file.path, decodedText);
+        const cMeta = extOf(file.path) === "canvas" ? await canvasMetaPatch(file.path, decodedText) : {};
         remember(file.path, {
           ...baseline, version: nextVersion, sha256: uploadSha, remoteSha256: uploadSha,
-          propsVersion: 3, ...statMeta(vault.getAbstractFileByPath(file.path) || file),
+          propsVersion: 3, ...cMeta, ...statMeta(vault.getAbstractFileByPath(file.path) || file),
         });
         return { ok: true, status: "uploaded", fileId: baseline.fileId, version: nextVersion, sha256: uploadSha, path: file.path };
       } catch (err) {
@@ -4925,9 +5027,11 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
             if (checkRemote?.sha256 === uploadSha && VERSION.test(checkRemote.revision?.version)) {
               const nextVersion = String(checkRemote.revision.version);
               if (extOf(file.path) === "base" && decodedText !== null) cacheBaseText(baseline.fileId, file.path, decodedText);
+              if (extOf(file.path) === "canvas" && decodedText !== null) cacheCanvasText(baseline.fileId, file.path, decodedText);
+              const cMeta = extOf(file.path) === "canvas" ? await canvasMetaPatch(file.path, decodedText) : {};
               remember(file.path, {
                 ...baseline, version: nextVersion, sha256: uploadSha, remoteSha256: uploadSha,
-                propsVersion: 3, ...statMeta(vault.getAbstractFileByPath(file.path) || file),
+                propsVersion: 3, ...cMeta, ...statMeta(vault.getAbstractFileByPath(file.path) || file),
               });
               return { ok: true, status: "uploaded", fileId: baseline.fileId, version: nextVersion, sha256: uploadSha, path: file.path };
             }
@@ -4948,13 +5052,15 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
             const alreadyEqual = uploadSha === remote.sha256 ||
               normLocal === normRemote ||
               (isMd && normalizeMdForAdoptCompare(normLocal) === normalizeMdForAdoptCompare(normRemote)) ||
-              (ext === "canvas" && canvasTextEquals(retainCanvasMedia(normLocal, normRemote), retainCanvasMedia(normRemote, normLocal)));
+              (ext === "canvas" && canvasContentEquals(normLocal, normRemote, { stripMediaUrl: true, ignoreOrder: true }));
             if (alreadyEqual) {
               const nextVersion = String(remote.revision.version);
               if (ext === "base") cacheBaseText(baseline.fileId, file.path, decodedText);
+              if (ext === "canvas") cacheCanvasText(baseline.fileId, file.path, normRemote);
+              const cMeta = ext === "canvas" ? await canvasMetaPatch(file.path, normRemote) : {};
               remember(file.path, {
                 ...baseline, version: nextVersion, sha256: uploadSha, remoteSha256: remote.sha256,
-                propsVersion: 3, ...statMeta(vault.getAbstractFileByPath(file.path) || file),
+                propsVersion: 3, ...cMeta, ...statMeta(vault.getAbstractFileByPath(file.path) || file),
               });
               return { ok: true, status: "uploaded", reconciled: true, fileId: baseline.fileId, version: nextVersion, sha256: uploadSha, path: file.path };
             }
@@ -4962,7 +5068,23 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
             if (ext === "base") {
               merged = mergeBaseYamlText(baseTextCache.get(baseline.fileId) ?? null, decodedText, remoteText, { preferLocal: true });
             } else if (ext === "canvas") {
-              merged = mergeCanvasBestEffort(null, normLocal, normRemote, { prefer: "local" });
+              const cachedCanvasBase = canvasBaseCache.get(baseline.fileId) ?? null;
+              const cleanLocal = readCanvas(normLocal) ? normLocal : (sanitizeCanvasJson(normLocal)?.text ?? normLocal);
+              merged = mergeCanvasBestEffort(cachedCanvasBase, cleanLocal, normRemote, { prefer: "local" });
+              if (typeof merged === "string" && canvasContentEquals(merged, normRemote, { stripMediaUrl: false, ignoreOrder: true })) {
+                const remoteVer = String(remote.revision.version);
+                const remoteNormBytes = encoder.encode(normRemote);
+                const remoteNormSha = await hashBytes(remoteNormBytes);
+                markInternalPath(file.path);
+                if (typeof vault.process === "function") await vault.process(file, () => normRemote);
+                cacheCanvasText(baseline.fileId, file.path, normRemote);
+                const cMeta = await canvasMetaPatch(file.path, normRemote);
+                remember(file.path, {
+                  ...baseline, version: remoteVer, sha256: remoteNormSha, remoteSha256: remote.sha256,
+                  propsVersion: 3, ...cMeta, ...statMeta(vault.getAbstractFileByPath(file.path) || file),
+                });
+                return { ok: true, status: "merged", fileId: baseline.fileId, version: remoteVer, sha256: remoteNormSha, content: normRemote, path: file.path };
+              }
             } else if (isMd) {
               const rawMerged = mergeMarkdownUnion(normLocal, normRemote);
               if (typeof rawMerged === "string") {
@@ -4983,9 +5105,11 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
               markInternalPath(file.path);
               if (typeof vault.process === "function") await vault.process(file, () => merged);
               if (ext === "base") cacheBaseText(baseline.fileId, file.path, merged);
+              if (ext === "canvas") cacheCanvasText(baseline.fileId, file.path, merged);
+              const cMeta = ext === "canvas" ? await canvasMetaPatch(file.path, merged) : {};
               remember(file.path, {
                 ...baseline, version: nextVersion, sha256: mergedSha, remoteSha256: mergedSha,
-                propsVersion: 3, ...statMeta(vault.getAbstractFileByPath(file.path) || file),
+                propsVersion: 3, ...cMeta, ...statMeta(vault.getAbstractFileByPath(file.path) || file),
               });
               return { ok: true, status: "merged", fileId: baseline.fileId, version: nextVersion, sha256: mergedSha, content: merged, path: file.path };
             }
@@ -5212,9 +5336,11 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     if (textFile && typeof vault.process === "function") await vault.process(file, () => finalText);
     else if (typeof vault.modifyBinary === "function") await vault.modifyBinary(file, finalBytes);
     if (extOf(file.path) === "base" && finalText !== null) cacheBaseText(baseline.fileId, file.path, finalText);
+    if (extOf(file.path) === "canvas" && finalText !== null) cacheCanvasText(baseline.fileId, file.path, finalText);
+    const cMeta = extOf(file.path) === "canvas" ? await canvasMetaPatch(file.path, finalText) : {};
     remember(file.path, {
       ...baseline, version: remoteVersion, sha256: finalSha, remoteSha256,
-      propsVersion: 3, ...statMeta(vault.getAbstractFileByPath(file.path) || file),
+      propsVersion: 3, ...cMeta, ...statMeta(vault.getAbstractFileByPath(file.path) || file),
     });
     return { ok: true, status: "downloaded", fileId: baseline.fileId, version: remoteVersion, backupPath, content: finalText, healedFromGoogleDocs, path: file.path };
   }
@@ -5285,31 +5411,42 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
         const candidateFiles = allManifestFiles.filter((f) => !isLegacyRemoteFlightClubPath(f.path, preferred, allManifestFiles));
         const norm = p => String(p || "").normalize("NFC").replace(/^\/+/, "").replace(/^FlightClub(?:_Vault[^/]*)?\//i, "").normalize("NFKC").toLocaleLowerCase("uk");
         const stripExt = p => String(p || "").replace(/\.(?:md|markdown|canvas|base)$/i, "");
+        const explicitNoteExt = name => {
+          const m = String(name || "").match(/\.(?:md|markdown|canvas|base)$/i);
+          if (!m) return null;
+          const e = m[0].toLowerCase();
+          return e === ".markdown" ? ".md" : e;
+        };
         const wantNorm = norm(localOtherPath(resolvedRelPath || "", { preferCanonicalOnConflict: true }));
         const wantStripped = wantNorm.includes("/") ? wantNorm.split("/").slice(1).join("/") : wantNorm;
         const wantStemPath = stripExt(wantNorm);
         const wantStrippedStemPath = stripExt(wantStripped);
         const wantBase = wantNorm ? (wantNorm.split("/").pop() || "") : "";
+        const wantNoteExt = explicitNoteExt(wantBase);
+        const allowStem = !wantNoteExt;
         const wantStem = stripExt(wantBase) || stripExt(norm(cleanTitle || ""));
         let matched = null;
+        let stemPathMatch = null;
         const baseHits = [];
         const stemHits = [];
         for (const f of candidateFiles) {
           const fp = norm(f.path);
+          const fBase = fp.split("/").pop() || "";
+          if (wantNoteExt && explicitNoteExt(fBase) !== wantNoteExt) continue;
           const fpStemPath = stripExt(fp);
-          if (wantNorm && (
-            fp === wantNorm ||
-            fp === wantStripped ||
-            fp.endsWith("/" + wantNorm) ||
-            (wantStemPath && (fpStemPath === wantStemPath || fpStemPath === wantStrippedStemPath || fpStemPath.endsWith("/" + wantStemPath)))
-          )) {
+          if (wantNorm && (fp === wantNorm || fp === wantStripped || fp.endsWith("/" + wantNorm))) {
             matched = f;
             break;
           }
-          const fBase = fp.split("/").pop() || "";
+          if (!stemPathMatch && allowStem && wantStemPath && (
+            fpStemPath === wantStemPath || fpStemPath === wantStrippedStemPath || fpStemPath.endsWith("/" + wantStemPath)
+          )) {
+            stemPathMatch = f;
+          }
           if (wantBase && fBase === wantBase) baseHits.push(f);
-          if (wantStem && stripExt(fBase) === wantStem) stemHits.push(f);
+          if (allowStem && wantStem && stripExt(fBase) === wantStem) stemHits.push(f);
         }
+        if (!matched && stemPathMatch) matched = stemPathMatch;
         if (!matched && baseHits.length === 1) matched = baseHits[0];
         if (!matched && stemHits.length === 1) matched = stemHits[0];
         if (!matched || !ID.test(String(matched.id || ""))) return { ok: false, status: "not_on_drive" };
@@ -5435,7 +5572,9 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     }
     savedFile = vault.getAbstractFileByPath(localPath) || savedFile;
     if (extOf(localPath) === "base" && finalText !== null) cacheBaseText(targetId, localPath, finalText);
+    if (extOf(localPath) === "canvas" && finalText !== null) cacheCanvasText(targetId, localPath, finalText);
     const finalRev = String(remote.bindingRevision || rev || "");
+    const cMeta = extOf(localPath) === "canvas" ? await canvasMetaPatch(localPath, finalText) : {};
     remember(localPath, {
       userId: identity.userId,
       fileId: targetId,
@@ -5447,6 +5586,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
       canEdit: Boolean(remote.canEdit ?? knownCanEdit),
       sourcePath: rawRel,
       propsVersion: 3,
+      ...cMeta,
       ...statMeta(savedFile),
     });
     return { ok: true, status: "downloaded", fileId: targetId, localPath, file: savedFile, version: String(remote.revision.version), bindingRevision: finalRev || null, content: finalText };
@@ -5665,6 +5805,8 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
       failedUpdates.clear();
       activeTransport.clearAllQuarantines(opts);
     },
+    cacheCanvasBase: (fileId, text) => cacheCanvasText(fileId, "", text),
+    getCachedCanvasBase: (fileId) => (fileId ? (canvasBaseCache.get(fileId) ?? null) : null),
     leaseManager: activeLeaseManager,
     transport: activeTransport,
     stateStore,
@@ -5683,6 +5825,9 @@ module.exports = {
   summarizePlatformNoteUpdate,
   mergeCanvasJsonText,
   canvasTextEquals,
+  canvasContentEquals,
+  canonicalCanvasJson,
+  sanitizeCanvasJson,
   readCanvas,
   retainCanvasMedia,
   summarizeCanvasDiff,

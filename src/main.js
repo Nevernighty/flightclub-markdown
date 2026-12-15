@@ -9,7 +9,7 @@ const { MarkdownView, Menu, Modal, Notice, Platform, Plugin, TFile, TFolder, req
 /*__FC_PLUGIN_UPDATE__*/
 /*__FC_MARKDOWN_MEDIA__*/
 /*__FC_MARKDOWN_DIFF__*/
-const PLUGIN_VERSION = "1.20.3";
+const PLUGIN_VERSION = "1.20.4";
 
 function fcSanitizeTeamSettingsPayload({ coreConfigs = null, plugins = null } = {}) {
   const hasLegacyPrefix = (rawPath) => (
@@ -779,6 +779,7 @@ const DRIVE_ID = /^[A-Za-z0-9_-]{3,200}$/;
 const TOKEN_RE = /^fco_[a-f0-9]{48}$/;
 const TTL = 20 * 60 * 1000;
 const MAX_NOTE = 120_000;
+const MAX_CANVAS = 1_048_576;
 const LABEL = {
   user: "Профіль людини",
   item: "Майно бібліотеки",
@@ -5182,6 +5183,9 @@ module.exports = class FlightClubMarkdown extends Plugin {
         const sig = `${active?.path || ""}|${viewType}`;
         if (sig && sig !== this._lastObservedLeafSig) {
           this._lastObservedLeafSig = sig;
+          if (active && ["md", "canvas"].includes(String(active.extension || "").toLowerCase())) {
+            this.attachLiveSessionToActiveNote?.(active);
+          }
           void Promise.resolve(this.sendVaultHeartbeat(true)).finally(() => {
             if (this.alive) void this.fetchWorkspaceActivity(true);
           });
@@ -7148,6 +7152,17 @@ module.exports = class FlightClubMarkdown extends Plugin {
   }
 
   findLiveDriveFile(fileId, remotePath) {
+    const fileHasConflictingId = (f) => {
+      if (!fileId || !f?.path || !this.driveFiles) return false;
+      const tracked = this.driveFiles.get(f.path);
+      return Boolean(tracked && tracked.kind !== "platform" && tracked.fileId && tracked.fileId !== fileId);
+    };
+    const explicitNoteExt = (name) => {
+      const m = String(name || "").match(/\.(?:md|markdown|canvas|base)$/i);
+      if (!m) return null;
+      const e = m[0].toLowerCase();
+      return e === ".markdown" ? ".md" : e;
+    };
     if (fileId && this.driveFiles) {
       for (const [p, row] of this.driveFiles.entries()) {
         if (isSyncArchivePath(p)) continue;
@@ -7165,22 +7180,25 @@ module.exports = class FlightClubMarkdown extends Plugin {
         .filter((c, idx, arr) => c && !isSyncArchivePath(c) && arr.indexOf(c) === idx);
       for (const c of candidates) {
         const found = this.app.vault.getAbstractFileByPath(c);
-        if (found instanceof TFile) return found;
+        if (found instanceof TFile && !fileHasConflictingId(found)) return found;
       }
       if (typeof this.app?.vault?.getFiles === "function") {
         const stripExt = s => String(s || "").replace(/\.(?:md|markdown|canvas|base)$/i, "");
         const normTarget = clean.replace(/^FlightClub(?:_Vault[^/]*)?\//i, "").normalize("NFKC").toLocaleLowerCase("uk");
         const targetBase = normTarget.split("/").pop() || "";
+        const targetNoteExt = explicitNoteExt(targetBase);
+        const allowStem = !targetNoteExt;
         const targetStem = stripExt(targetBase);
         let baseMatch = null;
         const stemMatches = [];
         for (const f of this.app.vault.getFiles()) {
-          if (isSyncArchivePath(f.path)) continue;
+          if (isSyncArchivePath(f.path) || fileHasConflictingId(f)) continue;
           const np = f.path.normalize("NFC").replace(/^FlightClub(?:_Vault[^/]*)?\//i, "").normalize("NFKC").toLocaleLowerCase("uk");
-          if (np === normTarget || np.endsWith("/" + normTarget)) return f;
           const fBase = np.split("/").pop() || "";
+          if (targetNoteExt && explicitNoteExt(fBase) !== targetNoteExt) continue;
+          if (np === normTarget || np.endsWith("/" + normTarget)) return f;
           if (!baseMatch && targetBase && fBase === targetBase) baseMatch = f;
-          if (targetStem && stripExt(fBase) === targetStem) stemMatches.push(f);
+          if (allowStem && targetStem && stripExt(fBase) === targetStem) stemMatches.push(f);
         }
         if (baseMatch) return baseMatch;
         if (stemMatches.length === 1) return stemMatches[0];
@@ -7188,7 +7206,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
     }
     if (fileId && typeof this.app?.vault?.getMarkdownFiles === "function") {
       for (const f of this.app.vault.getMarkdownFiles()) {
-        if (isSyncArchivePath(f.path)) continue;
+        if (isSyncArchivePath(f.path) || fileHasConflictingId(f)) continue;
         const meta = this.app?.metadataCache?.getFileCache?.(f)?.frontmatter;
         const fromMeta = typeof FC_YAML_PROPS !== "undefined" ? FC_YAML_PROPS.extractDriveIdFromMeta(meta) : null;
         if (fromMeta === fileId) return f;
@@ -7662,6 +7680,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
     this.liveSlug = null;
     this.liveConnected = false;
     this.livePeers = [];
+    this.selfLivePeer = null;
     if (session?.timer) clearTimeout(session.timer);
     if (session?.canvasWatcher) clearInterval(session.canvasWatcher);
     this.liveBannerEl?.remove();
@@ -8162,6 +8181,14 @@ module.exports = class FlightClubMarkdown extends Plugin {
     const sessionKey = this.liveSession ? (this.liveSession.key || this.liveSession.slug) : null;
     if (canObserve && this.liveSession?.file === active && sessionKey === target.key) {
       this.liveSession.mode = liveWriting ? "live" : "presence";
+      if (!this.liveConnected || (this.liveSession.retryDelay || 0) > 0) {
+        this.liveSession.retryDelay = 0;
+        if (this.liveSession.isCanvas) {
+          this.liveSession.batch = null;
+          this.liveSession.forceRefresh = true;
+        }
+        this.queueLiveCheck(this.liveSession, 0);
+      }
       this.renderLiveBanner();
       return;
     }
@@ -8197,6 +8224,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       pendingRemotePage: null,
       pendingRemoteRetries: 0,
       lastObservedCanvasText: null,
+      lastObservedCanvasSelectionSig: null,
       lastChangedCanvasNodeId: null,
       lastChangedCanvasNodeLabel: null,
       lastChangedCanvasNodeAt: 0,
@@ -8204,22 +8232,49 @@ module.exports = class FlightClubMarkdown extends Plugin {
     };
     if (session.isCanvas && typeof setInterval === "function") {
       session.canvasWatcher = setInterval(() => {
-        if (!this.alive || this.liveSession !== session || this.liveApplyingRemote || session.conflict) return;
-        const canWriteNow = Boolean(this.vaultConfig?.liveEnabled && this.liveSessionAuthorized(session));
-        if (!canWriteNow) return;
+        if (!this.alive || this.liveSession !== session || this.liveApplyingRemote) return;
         try {
-          const canvas = this.noteView(session.file)?.canvas;
-          if (!canvas || typeof canvas.getData !== "function" || canvas.isDragging) return;
+          const view = this.noteView(session.file);
+          const canvas = view?.canvas;
+          if (!canvas) return;
+          // Always observe live Canvas selection (clicks, teleports, deselections, inline card text)
+          // for both editors and read-only viewers so local presence + remote peers stay 100% in sync.
+          const directSel = this.readActivePresenceContext?.(session.file, view, { directOnly: true }) || {};
+          const selSig = `${directSel.canvasNodeId || ""}|${directSel.canvasNodeLabel || ""}`;
+          if (session.lastObservedCanvasSelectionSig === null) {
+            session.lastObservedCanvasSelectionSig = selSig;
+            this.syncLocalCanvasPresence?.(session.file, { view, presenceCtx: directSel });
+          } else if (selSig !== session.lastObservedCanvasSelectionSig) {
+            session.lastObservedCanvasSelectionSig = selSig;
+            session.lastChangedCanvasNodeId = null;
+            session.lastChangedCanvasNodeLabel = null;
+            session.lastChangedCanvasNodeAt = 0;
+            this.syncLocalCanvasPresence?.(session.file, { view, presenceCtx: directSel });
+            this.refreshDockViews?.(true);
+            this.renderLiveBanner?.();
+            if (!session.busy && !session.conflict) this.queueLiveCheck(session, 120);
+          }
+          if (session.conflict) return;
+          const canWriteNow = Boolean(this.vaultConfig?.liveEnabled && this.liveSessionAuthorized(session));
+          if (!canWriteNow || typeof canvas.getData !== "function" || canvas.isDragging) return;
           const data = canvas.getData();
           if (!data || typeof data !== "object") return;
-          const serialized = JSON.stringify(data, null, 2) + "\n";
+          const rawSerialized = JSON.stringify(data, null, 2) + "\n";
+          const sanitized = typeof FC_DRIVE_SYNC?.sanitizeCanvasJson === "function"
+            ? FC_DRIVE_SYNC.sanitizeCanvasJson(rawSerialized)
+            : (FC_DRIVE_SYNC.readCanvas(rawSerialized) ? { text: rawSerialized, prunedEdges: 0 } : null);
+          if (!sanitized) return;
+          const serialized = sanitized.text;
           if (session.lastObservedCanvasText === null) {
             session.lastObservedCanvasText = serialized;
             return;
           }
           const prevComparable = FC_DRIVE_SYNC.retainCanvasMedia(session.lastObservedCanvasText, serialized, session.base);
           const nextComparable = FC_DRIVE_SYNC.retainCanvasMedia(serialized, session.lastObservedCanvasText, session.base);
-          if (!FC_DRIVE_SYNC.canvasTextEquals(nextComparable, prevComparable)) {
+          const canvasEqual = typeof FC_DRIVE_SYNC?.canvasContentEquals === "function"
+            ? FC_DRIVE_SYNC.canvasContentEquals(nextComparable, prevComparable, { stripMediaUrl: true, ignoreOrder: true })
+            : FC_DRIVE_SYNC.canvasTextEquals(nextComparable, prevComparable);
+          if (!canvasEqual) {
             const changedNode = this.detectChangedCanvasNode?.(prevComparable, nextComparable);
             session.lastObservedCanvasText = serialized;
             session.lastTypedAt = Date.now();
@@ -8229,6 +8284,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
               session.lastChangedCanvasNodeLabel = changedNode.label || null;
               session.lastChangedCanvasNodeAt = Date.now();
             }
+            this.syncLocalCanvasPresence?.(session.file, { view, editing: true });
             if (!session.busy) this.queueLiveCheck(session, 140);
           }
         } catch {}
@@ -8526,9 +8582,15 @@ module.exports = class FlightClubMarkdown extends Plugin {
         const viewData = canvas?.getData?.();
         if (!viewData) return true;
         const viewRaw = JSON.stringify(viewData);
+        const cleanViewRaw = typeof FC_DRIVE_SYNC?.sanitizeCanvasJson === "function"
+          ? (FC_DRIVE_SYNC.sanitizeCanvasJson(viewRaw)?.text ?? viewRaw)
+          : viewRaw;
+        if (typeof FC_DRIVE_SYNC?.canvasContentEquals === "function") {
+          return FC_DRIVE_SYNC.canvasContentEquals(cleanViewRaw, localNorm, { stripMediaUrl: true, ignoreOrder: true });
+        }
         return FC_DRIVE_SYNC.canvasTextEquals(
-          FC_DRIVE_SYNC.retainCanvasMedia(viewRaw, localNorm),
-          FC_DRIVE_SYNC.retainCanvasMedia(localNorm, viewRaw),
+          FC_DRIVE_SYNC.retainCanvasMedia(cleanViewRaw, localNorm),
+          FC_DRIVE_SYNC.retainCanvasMedia(localNorm, cleanViewRaw),
         );
       };
       if (local.canvasView && !sameViewSnapshot()) return false;
@@ -8540,14 +8602,21 @@ module.exports = class FlightClubMarkdown extends Plugin {
           if (!stillCurrent()) return disk;
           if (local.canvasView && !sameViewSnapshot()) return disk;
           const expectedDisk = local.diskRaw ?? local.raw;
-          const diskStrippedOnlyMedia =
-            disk !== expectedDisk &&
-            (String(expectedDisk || "").includes("fc_media_url") || String(disk || "").includes("fc_media_url")) &&
-            FC_DRIVE_SYNC.canvasTextEquals(
-              FC_DRIVE_SYNC.retainCanvasMedia(disk, expectedDisk, localNorm),
-              FC_DRIVE_SYNC.retainCanvasMedia(expectedDisk, disk, localNorm),
+          const diskSemanticallySame =
+            disk === expectedDisk ||
+            disk === localNorm ||
+            (typeof FC_DRIVE_SYNC?.canvasContentEquals === "function" && (
+              FC_DRIVE_SYNC.canvasContentEquals(disk, expectedDisk, { stripMediaUrl: true, ignoreOrder: true }) ||
+              FC_DRIVE_SYNC.canvasContentEquals(disk, localNorm, { stripMediaUrl: true, ignoreOrder: true })
+            )) ||
+            (
+              (String(expectedDisk || "").includes("fc_media_url") || String(disk || "").includes("fc_media_url")) &&
+              FC_DRIVE_SYNC.canvasTextEquals(
+                FC_DRIVE_SYNC.retainCanvasMedia(disk, expectedDisk, localNorm),
+                FC_DRIVE_SYNC.retainCanvasMedia(expectedDisk, disk, localNorm),
+              )
             );
-          if (disk !== expectedDisk && !diskStrippedOnlyMedia && disk !== localNorm) return disk;
+          if (!diskSemanticallySame) return disk;
           written = true;
           return targetNorm;
         });
@@ -8558,12 +8627,26 @@ module.exports = class FlightClubMarkdown extends Plugin {
           const savedTx = liveCanvas.tx;
           const savedTy = liveCanvas.ty;
           const savedZoom = liveCanvas.tZoom;
+          const savedSelectedIds = [];
+          try {
+            const sel = liveCanvas.selection;
+            if (sel && typeof sel[Symbol.iterator] === "function") {
+              for (const item of sel) {
+                if (item?.id && (typeof item.x === "number" || typeof item.getData === "function" || item.text !== undefined || item.label !== undefined)) {
+                  savedSelectedIds.push(String(item.id));
+                }
+              }
+            }
+          } catch {}
           if (typeof liveCanvas.importData === "function") {
             liveCanvas.importData(parsed, true);
           } else if (typeof liveView?.setViewData === "function") {
             liveView.setViewData(targetNorm, false);
           } else {
             liveCanvas.setData?.(parsed);
+          }
+          if (liveView && typeof liveView === "object" && "data" in liveView) {
+            try { liveView.data = targetNorm; } catch {}
           }
           if (Number.isFinite(savedTx) && Number.isFinite(savedTy) && Number.isFinite(savedZoom)) {
             if (typeof liveCanvas.setViewport === "function") {
@@ -8574,12 +8657,31 @@ module.exports = class FlightClubMarkdown extends Plugin {
               liveCanvas.tZoom = savedZoom;
             }
           }
+          if (savedSelectedIds.length > 0 && liveCanvas.nodes) {
+            try {
+              const findNode = (id) => (typeof liveCanvas.nodes.get === "function" ? liveCanvas.nodes.get(id) : liveCanvas.nodes[id]) || null;
+              const restored = savedSelectedIds.map(findNode).filter(Boolean);
+              if (restored.length > 0) {
+                liveCanvas.deselectAll?.();
+                for (const rn of restored) liveCanvas.select?.(rn);
+              } else {
+                liveCanvas.deselectAll?.();
+                if (this.liveSession?.file === file) {
+                  this.liveSession.lastChangedCanvasNodeId = null;
+                  this.liveSession.lastChangedCanvasNodeLabel = null;
+                  this.liveSession.lastChangedCanvasNodeAt = 0;
+                }
+              }
+            } catch {}
+          }
           liveCanvas.markViewportChanged?.();
           liveCanvas.requestFrame?.();
         }
         if (this.liveSession?.file === file) {
           this.liveSession.lastObservedCanvasText = this.observeCanvasViewSnapshot(file, targetNorm);
+          this.syncLocalCanvasPresence?.(file, { view: liveView });
         }
+        this.cacheCanvasBase?.(this.liveSession?.file === file ? this.liveSession.fileId : this.driveFiles?.get?.(file.path)?.fileId, targetNorm);
         this.dirtyDriveFiles?.delete?.(file.path);
       } finally { this.liveApplyingRemote = false; }
       // Apply the snapshot immediately. Image transfers refresh the same surface later.
@@ -8647,6 +8749,31 @@ module.exports = class FlightClubMarkdown extends Plugin {
     return false;
   }
 
+  cacheCanvasBase(fileId, text) {
+    if (!fileId || typeof text !== "string" || text.length > MAX_CANVAS) return;
+    const norm = text.replace(/\r\n?/g, "\n");
+    if (typeof FC_DRIVE_SYNC?.readCanvas === "function" && !FC_DRIVE_SYNC.readCanvas(norm)) return;
+    this.canvasBaseCache ??= new Map();
+    this.canvasBaseCache.delete(fileId);
+    this.canvasBaseCache.set(fileId, norm);
+    if (this.canvasBaseCache.size > 24) {
+      const oldest = this.canvasBaseCache.keys().next().value;
+      if (oldest) this.canvasBaseCache.delete(oldest);
+    }
+    try { this.driveClient?.cacheCanvasBase?.(fileId, norm); } catch {}
+  }
+
+  getCachedCanvasBase(fileId) {
+    if (!fileId) return null;
+    const localHit = this.canvasBaseCache?.get?.(fileId);
+    if (typeof localHit === "string") return localHit;
+    try {
+      const clientHit = this.driveClient?.getCachedCanvasBase?.(fileId);
+      if (typeof clientHit === "string") return clientHit;
+    } catch {}
+    return null;
+  }
+
   async rememberDriveLiveBaseline(file, meta, contentText) {
     if (!file || isSyncArchivePath(file.path) || !meta?.fileId || !this.driveFiles) return;
     const existing = this.driveFiles.get(file.path);
@@ -8654,6 +8781,15 @@ module.exports = class FlightClubMarkdown extends Plugin {
     const normText = String(contentText ?? "").replace(/\r\n?/g, "\n");
     const sha = meta.sha256 || await contentHash(normText);
     const localSha = await contentHash(normText);
+    const isCanvas = file.extension?.toLowerCase?.() === "canvas" || existing?.kind === "canvas";
+    let canvasCanonicalSha256 = existing?.canvasCanonicalSha256;
+    if (isCanvas) {
+      this.cacheCanvasBase(meta.fileId, normText);
+      const canon = typeof FC_DRIVE_SYNC?.canonicalCanvasJson === "function"
+        ? FC_DRIVE_SYNC.canonicalCanvasJson(normText, { stripMediaUrl: true, ignoreOrder: true })
+        : null;
+      if (canon) canvasCanonicalSha256 = await contentHash(canon);
+    }
     const liveFile = this.app?.vault?.getAbstractFileByPath?.(file.path) || file;
     const sm = Number.isFinite(liveFile?.stat?.mtime) && Number.isFinite(liveFile?.stat?.size)
       ? { localMtime: liveFile.stat.mtime, localSize: liveFile.stat.size } : {};
@@ -8665,7 +8801,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
       version: meta.version ?? existing?.version ?? "1",
       sha256: localSha,
       remoteSha256: sha,
-      kind: existing?.kind || (file.extension?.toLowerCase?.() === "canvas" ? "canvas" : "markdown"),
+      ...(canvasCanonicalSha256 ? { canvasCanonicalSha256 } : {}),
+      kind: existing?.kind || (isCanvas ? "canvas" : "markdown"),
       canEdit: true,
       sourcePath: existing?.sourcePath || file.path,
       ...sm,
@@ -8697,19 +8834,26 @@ module.exports = class FlightClubMarkdown extends Plugin {
     if (session.kind === "drive") {
       if (!this.liveSessionAuthorized(session) || isSyncArchivePath(session.file?.path) || page?.fileId !== session.fileId || typeof page.content !== "string") return;
       const remoteText = page.content.replace(/\r\n?/g, "\n");
-      if (session.isCanvas && /^\d+$/.test(String(page.version ?? "")) &&
+      const hasNewerLiveRev = typeof page.rev === "number" && (session.liveRev === null || page.rev > session.liveRev);
+      if (session.isCanvas && !hasNewerLiveRev && /^\d+$/.test(String(page.version ?? "")) &&
           /^\d+$/.test(String(session.revision ?? "")) && BigInt(page.version) < BigInt(session.revision)) {
         if (session.pendingCanvasPage === page) session.pendingCanvasPage = null;
         return;
       }
+      const canvasEq = (a, b, opts = { stripMediaUrl: false, ignoreOrder: true }) => (
+        typeof FC_DRIVE_SYNC?.canvasContentEquals === "function"
+          ? FC_DRIVE_SYNC.canvasContentEquals(a, b, opts)
+          : FC_DRIVE_SYNC.canvasTextEquals(a, b)
+      );
       const ackNorm = typeof acknowledgedText === "string" ? acknowledgedText.replace(/\r\n?/g, "\n") : undefined;
-      if (ackNorm !== undefined && (remoteText === ackNorm || (session.isCanvas && FC_DRIVE_SYNC.canvasTextEquals(remoteText, ackNorm)))) {
+      if (ackNorm !== undefined && (remoteText === ackNorm || (session.isCanvas && canvasEq(remoteText, ackNorm)))) {
         session.base = remoteText;
         session.liveRev = page.rev ?? session.liveRev;
         session.revision = page.version ?? session.revision;
         session.sha256 = page.sha256 ?? await contentHash(remoteText);
         session.conflict = null;
         session.pendingCanvasPage = null;
+        if (session.isCanvas) this.cacheCanvasBase?.(session.fileId, remoteText);
         this.refreshCursorDecorations?.();
         await this.rememberDriveLiveBaseline(session.file, { fileId: session.fileId, version: session.revision, sha256: session.sha256 }, remoteText);
         return;
@@ -8719,68 +8863,121 @@ module.exports = class FlightClubMarkdown extends Plugin {
       const localRaw = String(local.raw ?? "");
       const normalized = localRaw.replace(/\r\n?/g, "\n");
       const isCanvas = Boolean(session.isCanvas || local.isCanvas);
-      const localNorm = isCanvas ? FC_DRIVE_SYNC.retainCanvasMedia(normalized, local.diskRaw, session.base, session.canvasAttachments) : normalized;
+      const cleanCanvasLocal = isCanvas && typeof FC_DRIVE_SYNC?.sanitizeCanvasJson === "function" && !FC_DRIVE_SYNC.readCanvas(normalized)
+        ? (FC_DRIVE_SYNC.sanitizeCanvasJson(normalized)?.text ?? normalized)
+        : normalized;
+      const localNorm = isCanvas ? FC_DRIVE_SYNC.retainCanvasMedia(cleanCanvasLocal, local.diskRaw, session.base, session.canvasAttachments) : normalized;
       let base = ackNorm ?? session.base;
+      let canvasLocalUntouched = false;
       if (base === null) {
-        if (localNorm === remoteText || (isCanvas && FC_DRIVE_SYNC.canvasTextEquals(localNorm, remoteText))) {
+        if (localNorm === remoteText || (isCanvas && canvasEq(localNorm, remoteText))) {
           base = localNorm;
         } else {
           const linked = this.driveBaselineFor?.(session.file);
-          const baseline = !isCanvas || (linked?.fileId === session.fileId &&
-            linked?.bindingRevision === this.vaultConfig.revision) ? linked : null;
-          const localHash = await contentHash(localNorm);
-          const rawHash = localRaw === localNorm ? localHash : await contentHash(localRaw);
-          const localBodyNorm = !isCanvas ? splitFrontmatter(localNorm).body : localNorm;
-          const remoteBodyNorm = !isCanvas ? splitFrontmatter(remoteText).body : remoteText;
-          const localBodyHash = !isCanvas && localBodyNorm !== localNorm ? await contentHash(localBodyNorm) : null;
-          const remoteBodyHash = !isCanvas && remoteBodyNorm !== remoteText ? await contentHash(remoteBodyNorm) : null;
-          const diskHash = isCanvas && typeof local.diskRaw === "string" &&
-            FC_DRIVE_SYNC.canvasTextEquals(localNorm, local.diskRaw) ? await contentHash(local.diskRaw) : null;
-          const remoteHash = page.sha256 || await contentHash(remoteText);
-          const remoteMatchesBaseline = Boolean(
-            baseline && (
-              baseline.sha256 === remoteHash || baseline.remoteSha256 === remoteHash ||
-              (remoteBodyHash && (baseline.sha256 === remoteBodyHash || baseline.remoteSha256 === remoteBodyHash))
-            ),
-          );
-          const matchesBaseline = Boolean(
-            baseline && (
-              baseline.sha256 === localHash || baseline.remoteSha256 === localHash ||
-              baseline.sha256 === rawHash || baseline.remoteSha256 === rawHash ||
-              (localBodyHash && (baseline.sha256 === localBodyHash || baseline.remoteSha256 === localBodyHash)) ||
-              (diskHash && (baseline.sha256 === diskHash || baseline.remoteSha256 === diskHash))
-            ),
-          );
-          if (remoteMatchesBaseline && !matchesBaseline) {
-            // Remote matches our last synced baseline while local has newer edits: adopt remote as base and push local forward (NEVER rollback!).
-            session.base = remoteText;
-            session.liveRev = page.rev ?? session.liveRev;
-            session.revision = page.version ?? session.revision;
-            session.sha256 = remoteHash;
-            session.conflict = null;
-            session.pendingCanvasPage = null;
-            this.refreshCursorDecorations?.();
-            this.queueLiveCheck(session, 140);
-            return;
+          const baseline = !isCanvas || linked?.fileId === session.fileId ? linked : null;
+          const cachedCanvasBase = isCanvas ? this.getCachedCanvasBase?.(session.fileId) : null;
+          if (isCanvas && cachedCanvasBase) {
+            if (canvasEq(localNorm, cachedCanvasBase, { stripMediaUrl: true, ignoreOrder: true })) {
+              base = localNorm;
+              canvasLocalUntouched = true;
+            } else if (canvasEq(remoteText, cachedCanvasBase, { stripMediaUrl: true, ignoreOrder: true })) {
+              session.base = remoteText;
+              session.liveRev = page.rev ?? session.liveRev;
+              session.revision = page.version ?? session.revision;
+              session.sha256 = page.sha256 || await contentHash(remoteText);
+              session.conflict = null;
+              session.pendingCanvasPage = null;
+              this.refreshCursorDecorations?.();
+              this.queueLiveCheck(session, 140);
+              return;
+            } else {
+              base = cachedCanvasBase;
+            }
           }
-          const dirty = !isCanvas && this.isActivelyTyping(session.file);
-          if (isCanvas ? matchesBaseline : (matchesBaseline || localBodyNorm === remoteBodyNorm || (!dirty && !baseline && !localNorm.trim()))) {
-            base = localNorm;
-          } else if (!isCanvas && typeof preRequestLocal === "string" && preRequestLocal !== localNorm) {
-            const preNorm = preRequestLocal.replace(/\r\n?/g, "\n");
-            const preHash = await contentHash(preNorm);
-            const preBody = splitFrontmatter(preNorm).body;
-            const preBodyHash = preBody !== preNorm ? await contentHash(preBody) : null;
-            const preMatchesBaseline = Boolean(
-              preNorm === remoteText ||
-              preBody === remoteBodyNorm ||
-              (baseline && (
-                baseline.sha256 === preHash || baseline.remoteSha256 === preHash ||
-                (preBodyHash && (baseline.sha256 === preBodyHash || baseline.remoteSha256 === preBodyHash))
-              )),
+          if (base === null) {
+            const localHash = await contentHash(localNorm);
+            const rawHash = localRaw === localNorm ? localHash : await contentHash(localRaw);
+            const localBodyNorm = !isCanvas ? splitFrontmatter(localNorm).body : localNorm;
+            const remoteBodyNorm = !isCanvas ? splitFrontmatter(remoteText).body : remoteText;
+            const localBodyHash = !isCanvas && localBodyNorm !== localNorm ? await contentHash(localBodyNorm) : null;
+            const remoteBodyHash = !isCanvas && remoteBodyNorm !== remoteText ? await contentHash(remoteBodyNorm) : null;
+            const diskHash = isCanvas && typeof local.diskRaw === "string" &&
+              canvasEq(localNorm, local.diskRaw, { stripMediaUrl: true, ignoreOrder: true }) ? await contentHash(local.diskRaw) : null;
+            const localCanvasCanon = isCanvas && typeof FC_DRIVE_SYNC?.canonicalCanvasJson === "function"
+              ? FC_DRIVE_SYNC.canonicalCanvasJson(localNorm, { stripMediaUrl: true, ignoreOrder: true }) : null;
+            const remoteCanvasCanon = isCanvas && typeof FC_DRIVE_SYNC?.canonicalCanvasJson === "function"
+              ? FC_DRIVE_SYNC.canonicalCanvasJson(remoteText, { stripMediaUrl: true, ignoreOrder: true }) : null;
+            const localCanvasCanonSha = localCanvasCanon ? await contentHash(localCanvasCanon) : null;
+            const remoteCanvasCanonSha = remoteCanvasCanon ? await contentHash(remoteCanvasCanon) : null;
+            const remoteHash = page.sha256 || await contentHash(remoteText);
+            const remoteMatchesBaseline = Boolean(
+              baseline && (
+                baseline.sha256 === remoteHash || baseline.remoteSha256 === remoteHash ||
+                (remoteBodyHash && (baseline.sha256 === remoteBodyHash || baseline.remoteSha256 === remoteBodyHash)) ||
+                (remoteCanvasCanonSha && baseline.canvasCanonicalSha256 === remoteCanvasCanonSha)
+              ),
             );
-            if (preMatchesBaseline) {
-              base = preNorm;
+            const statMatchesBaseline = Boolean(
+              isCanvas &&
+              baseline &&
+              Number.isFinite(baseline.localMtime) &&
+              Number.isFinite(baseline.localSize) &&
+              session.file?.stat?.mtime === baseline.localMtime &&
+              session.file?.stat?.size === baseline.localSize &&
+              !this.dirtyDriveFiles?.has?.(session.file.path) &&
+              !session.canvasPendingEdit &&
+              Date.now() - (session.lastTypedAt || 0) > 10_000,
+            );
+            const matchesBaseline = Boolean(
+              baseline && (
+                baseline.sha256 === localHash || baseline.remoteSha256 === localHash ||
+                baseline.sha256 === rawHash || baseline.remoteSha256 === rawHash ||
+                (localBodyHash && (baseline.sha256 === localBodyHash || baseline.remoteSha256 === localBodyHash)) ||
+                (diskHash && (baseline.sha256 === diskHash || baseline.remoteSha256 === diskHash)) ||
+                (localCanvasCanonSha && baseline.canvasCanonicalSha256 === localCanvasCanonSha) ||
+                statMatchesBaseline
+              ),
+            );
+            if (remoteMatchesBaseline && !matchesBaseline) {
+              // Remote matches our last synced baseline while local has newer edits: adopt remote as base and push local forward (NEVER rollback!).
+              session.base = remoteText;
+              session.liveRev = page.rev ?? session.liveRev;
+              session.revision = page.version ?? session.revision;
+              session.sha256 = remoteHash;
+              session.conflict = null;
+              session.pendingCanvasPage = null;
+              this.refreshCursorDecorations?.();
+              this.queueLiveCheck(session, 140);
+              return;
+            }
+            const dirty = !isCanvas && this.isActivelyTyping(session.file);
+            if (isCanvas ? matchesBaseline : (matchesBaseline || localBodyNorm === remoteBodyNorm || (!dirty && !baseline && !localNorm.trim()))) {
+              base = localNorm;
+              if (isCanvas) canvasLocalUntouched = true;
+            } else if (isCanvas && !this.dirtyDriveFiles?.has?.(session.file.path) && !session.canvasPendingEdit && Date.now() - (session.lastTypedAt || 0) > 10_000) {
+              // Fresh join / reopen of an untouched Canvas whose legacy baseline lacks canonical sha:
+              // adopt remote verbatim instead of running null-base union merge (which resurrects deleted cards).
+              const diskNotNewerThanBaseline = !baseline?.localMtime || !session.file?.stat?.mtime || session.file.stat.mtime <= baseline.localMtime;
+              if (diskNotNewerThanBaseline) {
+                base = localNorm;
+                canvasLocalUntouched = true;
+              }
+            } else if (!isCanvas && typeof preRequestLocal === "string" && preRequestLocal !== localNorm) {
+              const preNorm = preRequestLocal.replace(/\r\n?/g, "\n");
+              const preHash = await contentHash(preNorm);
+              const preBody = splitFrontmatter(preNorm).body;
+              const preBodyHash = preBody !== preNorm ? await contentHash(preBody) : null;
+              const preMatchesBaseline = Boolean(
+                preNorm === remoteText ||
+                preBody === remoteBodyNorm ||
+                (baseline && (
+                  baseline.sha256 === preHash || baseline.remoteSha256 === preHash ||
+                  (preBodyHash && (baseline.sha256 === preBodyHash || baseline.remoteSha256 === preBodyHash))
+                )),
+              );
+              if (preMatchesBaseline) {
+                base = preNorm;
+              }
             }
           }
         }
@@ -8789,16 +8986,20 @@ module.exports = class FlightClubMarkdown extends Plugin {
       if (!stillCurrent()) return;
       let merged;
       if (isCanvas) {
-        merged = FC_DRIVE_SYNC.mergeCanvasJsonText(base, localNorm, remoteText);
-        if (merged === null && typeof FC_DRIVE_SYNC.mergeCanvasBestEffort === "function") {
-          const parsedLocal = FC_DRIVE_SYNC.readCanvas(localNorm);
-          const parsedRemote = FC_DRIVE_SYNC.readCanvas(remoteText);
-          if (parsedLocal && parsedRemote) {
-            const localIds = new Set(parsedLocal.nodes.map((n) => n.id));
-            const overlaps = base !== null || !parsedLocal.nodes.length || !parsedRemote.nodes.length ||
-              parsedRemote.nodes.some((n) => localIds.has(n.id));
-            if (overlaps) {
-              merged = FC_DRIVE_SYNC.mergeCanvasBestEffort(base, localNorm, remoteText, { prefer: "local" });
+        if (canvasLocalUntouched) {
+          merged = remoteText;
+        } else {
+          merged = FC_DRIVE_SYNC.mergeCanvasJsonText(base, localNorm, remoteText);
+          if (merged === null && typeof FC_DRIVE_SYNC.mergeCanvasBestEffort === "function") {
+            const parsedLocal = FC_DRIVE_SYNC.readCanvas(localNorm);
+            const parsedRemote = FC_DRIVE_SYNC.readCanvas(remoteText);
+            if (parsedLocal && parsedRemote) {
+              const localIds = new Set(parsedLocal.nodes.map((n) => n.id));
+              const overlaps = base !== null || !parsedLocal.nodes.length || !parsedRemote.nodes.length ||
+                parsedRemote.nodes.some((n) => localIds.has(n.id));
+              if (overlaps) {
+                merged = FC_DRIVE_SYNC.mergeCanvasBestEffort(base, localNorm, remoteText, { prefer: base !== null ? "local" : "remote" });
+              }
             }
           }
         }
@@ -8817,7 +9018,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
         this.refreshCursorDecorations?.();
         return false;
       }
-      if (merged !== localNorm && (!isCanvas || !FC_DRIVE_SYNC.canvasTextEquals(merged, localNorm))) {
+      if (merged !== localNorm && (!isCanvas || !canvasEq(merged, localNorm, { stripMediaUrl: false, ignoreOrder: true }))) {
         if (!await this.applyRawDriveContent(session.file, local, merged, stillCurrent)) {
           if (stillCurrent() && isCanvas) {
             session.pendingCanvasPage = page;
@@ -8842,9 +9043,12 @@ module.exports = class FlightClubMarkdown extends Plugin {
       session.pendingRemotePage = null;
       session.pendingRemoteAck = undefined;
       session.pendingRemoteRetries = 0;
-      if (isCanvas) session.lastObservedCanvasText = this.observeCanvasViewSnapshot(session.file, merged);
+      if (isCanvas) {
+        this.cacheCanvasBase?.(session.fileId, remoteText);
+        session.lastObservedCanvasText = this.observeCanvasViewSnapshot(session.file, merged);
+      }
       this.refreshCursorDecorations?.();
-      if (merged === remoteText || (isCanvas && FC_DRIVE_SYNC.canvasTextEquals(merged, remoteText))) {
+      if (merged === remoteText || (isCanvas && canvasEq(merged, remoteText, { stripMediaUrl: false, ignoreOrder: true }))) {
         await this.rememberDriveLiveBaseline(session.file, { fileId: session.fileId, version: session.revision, sha256: session.sha256 }, remoteText);
       } else {
         this.queueLiveCheck(session, 140);
@@ -8906,6 +9110,10 @@ module.exports = class FlightClubMarkdown extends Plugin {
     if (this.liveModeChanging) { this.queueLiveCheck(session, 1_200); return; }
     if (!this.presenceSessionAuthorized(session)) {
       this.stopLiveSession();
+      const curActive = this.activeNote?.();
+      if (curActive === session.file && this.liveTargetFor?.(curActive)) {
+        this.attachLiveSessionToActiveNote(curActive);
+      }
       this.updateStatusBar();
       this.refreshDockViews(true);
       return;
@@ -8953,10 +9161,28 @@ module.exports = class FlightClubMarkdown extends Plugin {
       }
       if (liveWriting && !session.conflict && session.base !== null && !session.batch) {
         if (isDrive && session.isCanvas) {
-          if (!session.forceRefresh && !FC_DRIVE_SYNC.canvasTextEquals(localComparable, session.base) && localComparable.length <= MAX_NOTE) {
+          const isDraggingCanvas = Boolean(this.noteView?.(session.file)?.canvas?.isDragging);
+          let sendableCanvas = localComparable;
+          if (!FC_DRIVE_SYNC.readCanvas(sendableCanvas)) {
+            const sanitized = typeof FC_DRIVE_SYNC?.sanitizeCanvasJson === "function"
+              ? FC_DRIVE_SYNC.sanitizeCanvasJson(sendableCanvas)
+              : null;
+            sendableCanvas = sanitized && !isDraggingCanvas && FC_DRIVE_SYNC.readCanvas(sanitized.text)
+              ? sanitized.text
+              : null;
+          }
+          const canvasByteLen = typeof sendableCanvas === "string"
+            ? (typeof TextEncoder !== "undefined" ? new TextEncoder().encode(sendableCanvas).byteLength : sendableCanvas.length)
+            : Infinity;
+          const matchesBase = typeof sendableCanvas === "string" && (
+            typeof FC_DRIVE_SYNC?.canvasContentEquals === "function"
+              ? FC_DRIVE_SYNC.canvasContentEquals(sendableCanvas, session.base, { stripMediaUrl: false, ignoreOrder: true })
+              : FC_DRIVE_SYNC.canvasTextEquals(sendableCanvas, session.base)
+          );
+          if (!session.forceRefresh && typeof sendableCanvas === "string" && !matchesBase && canvasByteLen <= MAX_CANVAS) {
             session.batch = {
               opId: fcRandomUuid(), baseRev: session.liveRev, revision: session.revision,
-              baseContent: session.base, baseSha256: session.sha256, content: localComparable, isCanvas: true,
+              baseContent: session.base, baseSha256: session.sha256, content: sendableCanvas, isCanvas: true,
             };
           }
         } else {
@@ -8989,16 +9215,26 @@ module.exports = class FlightClubMarkdown extends Plugin {
         }
       }
       const presenceCtx = this.readActivePresenceContext?.(session.file, this.noteView?.(session.file)) || {};
+      const recentlyTypedNow = Date.now() - session.lastTypedAt < 4_000;
       const presenceAction = liveWriting
-        ? (rawSelection.anchor !== rawSelection.head || presenceCtx.canvasNodeId ? "selecting" : Date.now() - session.lastTypedAt < 4_000 ? "typing" : "viewing")
+        ? (session.isCanvas
+          ? (recentlyTypedNow || batch?.isCanvas ? "typing" : presenceCtx.canvasNodeId ? "selecting" : "viewing")
+          : (rawSelection.anchor !== rawSelection.head ? "selecting" : recentlyTypedNow ? "typing" : "viewing"))
         : "viewing";
       const basePayload = {
         clientId: this.clientId,
         source: this.sourceKind,
         ...selection,
-        ...(presenceCtx.canvasNodeId ? { canvasNodeId: presenceCtx.canvasNodeId } : {}),
-        ...(presenceCtx.canvasNodeLabel ? { canvasNodeLabel: presenceCtx.canvasNodeLabel } : {}),
-        ...(presenceCtx.heading ? { heading: presenceCtx.heading } : {}),
+        ...(session.isCanvas
+          ? {
+              canvasNodeId: presenceCtx.canvasNodeId ?? null,
+              canvasNodeLabel: presenceCtx.canvasNodeLabel ?? null,
+            }
+          : {
+              ...(presenceCtx.canvasNodeId ? { canvasNodeId: presenceCtx.canvasNodeId } : {}),
+              ...(presenceCtx.canvasNodeLabel ? { canvasNodeLabel: presenceCtx.canvasNodeLabel } : {}),
+              ...(presenceCtx.heading ? { heading: presenceCtx.heading } : {}),
+            }),
       };
 
       const result = isDrive
@@ -9079,7 +9315,13 @@ module.exports = class FlightClubMarkdown extends Plugin {
         }
         if (this.liveSession !== session) return;
         const peers = Array.isArray(response.peers) ? response.peers : [];
+        const prevSelfSig = `${this.selfLivePeer?.actionDetail || ""}|${this.selfLivePeer?.canvasNodeId || ""}|${this.selfLivePeer?.canvasNodeLabel || ""}`;
         this.selfLivePeer = peers.find(p => p.clientId === this.clientId) || null;
+        if (session.isCanvas && this.noteView?.(session.file)?.canvas) {
+          this.syncLocalCanvasPresence?.(session.file);
+        }
+        const nextSelfSig = `${this.selfLivePeer?.actionDetail || ""}|${this.selfLivePeer?.canvasNodeId || ""}|${this.selfLivePeer?.canvasNodeLabel || ""}`;
+        const selfChanged = prevSelfSig !== nextSelfSig;
         const unique = new Map();
         for (const peer of peers) {
           if (peer.clientId === this.clientId) continue;
@@ -9110,7 +9352,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
             // The base set while only watching is the room text, not what this file was last synced from.
             // Merging a stale local copy against it would push a deletion of the others' recent edits, so
             // resolve the base from the synced baseline exactly like a fresh join does.
-            if (!session.isCanvas) session.base = null;
+            session.base = null;
             await this.receiveLivePage(session, { fileId: response.fileId, rev: response.rev, version: response.version, sha256: response.sha256, content: response.content }, undefined, preRequestLocal);
           } else if (!isDrive && response.page) {
             await this.receiveLivePage(session, response.page);
@@ -9125,7 +9367,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
             this.liveManualPauseSlug = null;
           }
           const newConflict = isDrive ? (session.conflict?.sha256 || session.conflict?.version) : session.conflict?.updated_at;
-          if (connectionChanged || peersChanged || oldConflict !== newConflict || batch) {
+          if (connectionChanged || peersChanged || selfChanged || oldConflict !== newConflict || batch) {
             this.renderLiveBanner(); this.updateStatusBar(); this.refreshDockViews(true);
           }
           if (session.isCanvas) {
@@ -9148,6 +9390,34 @@ module.exports = class FlightClubMarkdown extends Plugin {
                     : 1_500;
           }
         }
+      } else if (isDrive && session.isCanvas && result.status === 422 && response?.code === "INVALID_CANVAS") {
+        // Never keep a rejected Canvas batch pinned in retry loop: drop it, consume any live room peers, and pull fresh state.
+        session.batch = null;
+        session.forceRefresh = true;
+        if (Array.isArray(response?.peers)) {
+          this.liveConnected = true;
+          session.retryDelay = 0;
+          this.selfLivePeer = response.peers.find(p => p.clientId === this.clientId) || this.selfLivePeer;
+          const unique422 = new Map();
+          for (const peer of response.peers) {
+            if (peer.clientId === this.clientId) continue;
+            const key = peer.userId && peer.userId !== this.vaultConfig.pairedUserId ? peer.userId : peer.clientId;
+            if (!unique422.has(key) || unique422.get(key).updatedAt < peer.updatedAt) unique422.set(key, peer);
+          }
+          this.livePeers = [...unique422.values()];
+        } else {
+          session.retryDelay = 0;
+        }
+        delay = 400;
+        this.renderLiveBanner(); this.refreshDockViews(true);
+      } else if (isDrive && result.status === 409 && response?.code === "ROOT_BINDING_CHANGED") {
+        session.batch = null;
+        session.forceRefresh = true;
+        this.liveConnected = false;
+        session.retryDelay = 1_500;
+        delay = session.retryDelay;
+        void this.prepareVaultImport?.().catch(() => {});
+        this.renderLiveBanner(); this.refreshDockViews(true);
       } else if (isDrive && session.isCanvas && result.status === 409 &&
                  ["CANVAS_SAVE_PENDING", "CANVAS_REFRESH_REQUIRED"].includes(response?.code)) {
         if (response?.code === "CANVAS_REFRESH_REQUIRED") {
@@ -9162,7 +9432,9 @@ module.exports = class FlightClubMarkdown extends Plugin {
           // A room that already holds exactly what this batch sent (its text arrived another way first)
           // acknowledges it: merging it again against the older base would insert it twice.
           const acknowledgement = session.isCanvas
-            ? (FC_DRIVE_SYNC.canvasTextEquals(response.content, batch.content) ? batch.content : undefined)
+            ? ((typeof FC_DRIVE_SYNC?.canvasContentEquals === "function"
+                ? FC_DRIVE_SYNC.canvasContentEquals(response.content, batch.content, { stripMediaUrl: false, ignoreOrder: true })
+                : FC_DRIVE_SYNC.canvasTextEquals(response.content, batch.content)) ? batch.content : undefined)
             : (response.content.replace(/\r\n?/g, "\n") === batch.content ? batch.content : undefined);
           await this.receiveLivePage(session, { fileId: response.fileId, rev: response.rev, version: response.version, sha256: response.sha256, content: response.content }, acknowledgement, preRequestLocal);
         } else {
@@ -9171,6 +9443,19 @@ module.exports = class FlightClubMarkdown extends Plugin {
         delay = session.isCanvas ? 220 : 250;
         this.renderLiveBanner(); this.refreshDockViews(true);
       } else {
+        // Clear any rejected or stale Canvas batch (400/415/403/404/5xx) so the next tick rebuilds from fresh state
+        // instead of infinitely replaying a poisoned snapshot and staying stuck in "Відновлюємо з'єднання".
+        if (batch && (session.isCanvas || [400, 415, 422, 403, 404].includes(result.status))) {
+          session.batch = null;
+        }
+        if (isDrive && (result.status === 403 || result.status === 404) && this.resolveDriveIdForFile?.(session.file) !== session.fileId) {
+          this.stopLiveSession();
+          const curActive = this.activeNote?.();
+          if (curActive === session.file && this.liveTargetFor?.(curActive)) {
+            this.attachLiveSessionToActiveNote(curActive);
+          }
+          return;
+        }
         this.liveConnected = false;
         session.retryDelay = result.status === 401 || result.status === 403 ? 12_000 : 5_000;
         delay = session.retryDelay;
@@ -9178,6 +9463,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       }
     } catch {
       if (this.liveSession === session) {
+        if (session.isCanvas && session.batch) session.batch = null;
         this.liveConnected = false;
         session.retryDelay = Math.min(20_000, Math.max(3_000, session.retryDelay * 2));
         delay = session.retryDelay;
@@ -9504,14 +9790,18 @@ module.exports = class FlightClubMarkdown extends Plugin {
               if (freshNorm === activeRemoteText) {
                 await this.rememberDriveLiveBaseline(session.file, { fileId: session.fileId, version: session.revision, sha256: session.sha256 }, activeRemoteText);
               } else if (isCanvas) {
-                if (freshNorm.length > MAX_NOTE) throw new Error("Розмір Canvas перевищує ліміт Live Edit.");
+                const canvasBytes = typeof TextEncoder !== "undefined" ? new TextEncoder().encode(freshNorm).byteLength : freshNorm.length;
+                if (canvasBytes > MAX_CANVAS) throw new Error("Розмір Canvas перевищує ліміт Live Edit.");
+                const cleanFresh = FC_DRIVE_SYNC.readCanvas(freshNorm)
+                  ? freshNorm
+                  : (typeof FC_DRIVE_SYNC?.sanitizeCanvasJson === "function" ? FC_DRIVE_SYNC.sanitizeCanvasJson(freshNorm)?.text : null) || freshNorm;
                 session.batch = {
                   opId: fcRandomUuid(),
                   baseRev: session.liveRev,
                   revision: session.revision,
                   baseSha256: session.sha256,
                   baseContent: activeRemoteText,
-                  content: freshNorm,
+                  content: cleanFresh,
                   isCanvas: true,
                 };
               } else {
@@ -9671,44 +9961,76 @@ module.exports = class FlightClubMarkdown extends Plugin {
     return null;
   }
 
-  readActivePresenceContext(file, view = null) {
+  extractCanvasNodeLabel(node) {
+    if (!node || typeof node !== "object") return null;
+    let liveEditorText = "";
+    try {
+      const edVal = node.child?.editor?.getValue?.();
+      if (typeof edVal === "string") liveEditorText = edVal;
+    } catch {}
+    let dataObj = null;
+    try {
+      if (typeof node.getData === "function") dataObj = node.getData();
+    } catch {}
+    const rawText = String(
+      liveEditorText ||
+      node.text ||
+      node.label ||
+      dataObj?.text ||
+      dataObj?.label ||
+      node.file?.basename ||
+      node.filePath?.split?.("/")?.pop?.() ||
+      (typeof dataObj?.file === "string" ? dataObj.file.split("/").pop() : "") ||
+      node.unknownData?.label ||
+      node.unknownData?.text ||
+      node.url ||
+      dataObj?.url ||
+      "",
+    )
+      .replace(/[#*_`[\]]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    return rawText.length > 52 ? rawText.slice(0, 51).trimEnd() + "…" : (rawText || null);
+  }
+
+  readActivePresenceContext(file, view = null, opts = {}) {
     if (!file) return {};
     const v = view || this.noteView?.(file) || null;
     const isCanvas = file.extension?.toLowerCase?.() === "canvas" || String(file.path || "").toLowerCase().endsWith(".canvas");
     if (isCanvas) {
       const sel = v?.canvas?.selection;
+      const isCanvasNodeObj = (item) => {
+        if (!item || typeof item !== "object" || !item.id) return false;
+        // Skip selected Canvas edges (edges carry from/to or fromNode/toNode without node geometry/content).
+        if ((item.fromNode || item.toNode || (item.from && item.to)) && typeof item.x !== "number" && item.text === undefined && item.label === undefined) {
+          return false;
+        }
+        return true;
+      };
       let firstNode = null;
       if (sel) {
         if (typeof sel[Symbol.iterator] === "function") {
-          for (const item of sel) { firstNode = item; break; }
+          for (const item of sel) {
+            if (isCanvasNodeObj(item)) { firstNode = item; break; }
+          }
         } else if (Array.isArray(sel) && sel.length) {
-          firstNode = sel[0];
+          firstNode = sel.find(isCanvasNodeObj) || null;
         }
       }
       if (!firstNode || !firstNode.id) {
-        const sess = this.liveSession?.file === file ? this.liveSession : null;
-        if (sess?.lastChangedCanvasNodeId && Date.now() - (sess.lastChangedCanvasNodeAt || 0) < 30_000) {
-          return {
-            canvasNodeId: sess.lastChangedCanvasNodeId,
-            canvasNodeLabel: sess.lastChangedCanvasNodeLabel || null,
-            heading: null,
-          };
+        if (!opts?.directOnly) {
+          const sess = this.liveSession?.file === file ? this.liveSession : null;
+          if (sess?.lastChangedCanvasNodeId && Date.now() - (sess.lastChangedCanvasNodeAt || 0) < 5_000) {
+            return {
+              canvasNodeId: sess.lastChangedCanvasNodeId,
+              canvasNodeLabel: sess.lastChangedCanvasNodeLabel || null,
+              heading: null,
+            };
+          }
         }
         return { canvasNodeId: null, canvasNodeLabel: null, heading: null };
       }
-      const rawText = String(
-        firstNode.text ||
-        firstNode.label ||
-        firstNode.file?.basename ||
-        firstNode.filePath?.split?.("/")?.pop?.() ||
-        firstNode.unknownData?.label ||
-        firstNode.url ||
-        "",
-      )
-        .replace(/[#*_`[\]]+/g, " ")
-        .replace(/\s+/g, " ")
-        .trim();
-      const canvasNodeLabel = rawText.length > 52 ? rawText.slice(0, 51).trimEnd() + "…" : (rawText || null);
+      const canvasNodeLabel = this.extractCanvasNodeLabel(firstNode);
       return {
         canvasNodeId: String(firstNode.id).trim().slice(0, 80) || null,
         canvasNodeLabel,
@@ -9730,6 +10052,51 @@ module.exports = class FlightClubMarkdown extends Plugin {
       }
     } catch {}
     return {};
+  }
+
+  syncLocalCanvasPresence(file, opts = {}) {
+    if (!file) return null;
+    const isCanvas = file.extension?.toLowerCase?.() === "canvas" || String(file.path || "").toLowerCase().endsWith(".canvas");
+    if (!isCanvas) return null;
+    const view = opts.view || this.noteView?.(file) || null;
+    let ctx = opts.presenceCtx || null;
+    if (!ctx && opts.forcedNode?.id) {
+      ctx = {
+        canvasNodeId: String(opts.forcedNode.id).trim().slice(0, 80) || null,
+        canvasNodeLabel: this.extractCanvasNodeLabel(opts.forcedNode),
+        heading: null,
+      };
+    }
+    if (!ctx) {
+      ctx = this.readActivePresenceContext(file, view, { directOnly: opts.directOnly !== false });
+    }
+    const sess = this.liveSession?.file === file ? this.liveSession : null;
+    const isEditing = Boolean(opts.editing || (sess && Date.now() - (sess.lastTypedAt || 0) < 4_000));
+    const nodeId = ctx?.canvasNodeId || null;
+    const nodeLabel = nodeId ? (ctx?.canvasNodeLabel || null) : null;
+    const action = isEditing ? "typing" : nodeId ? "selecting" : "viewing";
+    const actionDetail = nodeLabel
+      ? (isEditing ? `редагує картку «${nodeLabel}»` : `вибрав картку «${nodeLabel}»`)
+      : (isEditing ? "редагує Canvas" : "переглядає Canvas");
+    const prev = this.selfLivePeer || {};
+    this.selfLivePeer = {
+      ...prev,
+      clientId: prev.clientId || this.clientId || null,
+      userId: prev.userId || this.vaultConfig?.pairedUserId || null,
+      name: prev.name || this.vaultConfig?.pairedUser || "Ви",
+      avatarUrl: prev.avatarUrl ?? this.accountAvatarUrl ?? null,
+      roleLabel: prev.roleLabel || this.vaultConfig?.pairedRole || "Учасник",
+      hub: prev.hub ?? this.vaultConfig?.pairedHub ?? null,
+      source: prev.source || this.sourceKind || "obsidian",
+      color: prev.color || "#10b981",
+      action,
+      editing: isEditing,
+      actionDetail,
+      canvasNodeId: nodeId,
+      canvasNodeLabel: nodeLabel,
+      updatedAt: Date.now(),
+    };
+    return this.selfLivePeer;
   }
 
   clearJoinToasts() {
@@ -10003,14 +10370,45 @@ module.exports = class FlightClubMarkdown extends Plugin {
     const mergedByKey = new Map();
     const byPathIndex = new Map();
     const byTitleIndex = new Map();
+    const roomExtOf = (room) => {
+      if (!room) return "";
+      const p = String(room.path || "").trim();
+      const t = String(room.title || "").trim();
+      if (room.isCanvas || /\.canvas$/i.test(p) || /\.canvas$/i.test(t)) return ".canvas";
+      if (room.isBase || /\.base$/i.test(p) || /\.base$/i.test(t)) return ".base";
+      if (/\.(?:md|markdown)$/i.test(p) || /\.(?:md|markdown)$/i.test(t)) return ".md";
+      return "";
+    };
+    const roomsConflict = (a, b) => {
+      if (!a || !b) return false;
+      if (a.fileId && b.fileId && String(a.fileId) !== String(b.fileId)) return true;
+      const ea = roomExtOf(a);
+      const eb = roomExtOf(b);
+      if (ea && eb && ea !== eb) return true;
+      return false;
+    };
+    const titleIndexKey = (room) => {
+      const nt = normPath(room?.title || "");
+      if (!nt) return "";
+      const ext = roomExtOf(room);
+      const baseTitle = nt.replace(/\.(?:canvas|base)$/i, "");
+      return ext ? `${ext}|${baseTitle}` : `|${baseTitle}`;
+    };
     const findExisting = (room) => {
       const fidKey = room?.fileId ? "fid:" + String(room.fileId) : null;
       if (fidKey && mergedByKey.has(fidKey)) return mergedByKey.get(fidKey);
       const np = normPath(room?.path || "");
-      if (np && byPathIndex.has(np)) return byPathIndex.get(np);
-      const nt = normPath(room?.title || "");
-      if (nt && byTitleIndex.has(nt)) return byTitleIndex.get(nt);
-      return mergedByKey.get(canonicalRoomKey(room)) || null;
+      if (np && byPathIndex.has(np)) {
+        const cand = byPathIndex.get(np);
+        if (!roomsConflict(cand, room)) return cand;
+      }
+      const tk = titleIndexKey(room);
+      if (tk && byTitleIndex.has(tk)) {
+        const cand = byTitleIndex.get(tk);
+        if (!roomsConflict(cand, room)) return cand;
+      }
+      const fallback = mergedByKey.get(canonicalRoomKey(room)) || null;
+      return fallback && !roomsConflict(fallback, room) ? fallback : null;
     };
     for (const room of rawRooms) {
       if (!room) continue;
@@ -10022,7 +10420,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
         if (room.kind === "drive" && target.kind !== "drive") target.kind = "drive";
         if (room.fileId && !target.fileId) target.fileId = room.fileId;
         if (room.path && (!target.path || room.path.length > target.path.length)) target.path = room.path;
-        if (room.title && (!target.title || target.title === "Опублікований вольт")) target.title = room.title;
+        if (room.title && (!target.title || target.title === "Опублікований вольт" || (/\.canvas$/i.test(room.title) && !/\.canvas$/i.test(target.title)))) target.title = room.title;
         if (room.slug && room.slug === this.liveSlug) target.slug = room.slug;
         if (room.outsideDriveRoot && !target.fileId) target.outsideDriveRoot = true;
         if (room.peerDriveRoot && !target.peerDriveRoot) target.peerDriveRoot = room.peerDriveRoot;
@@ -10030,14 +10428,21 @@ module.exports = class FlightClubMarkdown extends Plugin {
       }
       if (target.fileId) mergedByKey.set("fid:" + String(target.fileId), target);
       const np = normPath(target.path || room.path || "");
-      if (np) byPathIndex.set(np, target);
-      const nt = normPath(target.title || room.title || "");
-      if (nt) byTitleIndex.set(nt, target);
+      if (np && (!byPathIndex.has(np) || !roomsConflict(byPathIndex.get(np), target))) byPathIndex.set(np, target);
+      const tk = titleIndexKey(target);
+      if (tk && (!byTitleIndex.has(tk) || !roomsConflict(byTitleIndex.get(tk), target))) byTitleIndex.set(tk, target);
+      const activeIsCanvas = Boolean(activeFile && /\.canvas$/i.test(String(activeFile.path || "")));
+      const activeIsBase = Boolean(activeFile && /\.base$/i.test(String(activeFile.path || "")));
+      const targetExt = roomExtOf(target);
       for (const p of room.peers || []) {
         if (!p) continue;
         const isSelfClient = Boolean(p.clientId && p.clientId === this.clientId);
         if (isSelfClient && activeFile) {
-          const roomMatchesActive = Boolean(
+          const sameExt = !targetExt
+            || (activeIsCanvas ? targetExt === ".canvas" : activeIsBase ? targetExt === ".base" : targetExt === ".md");
+          const diffFileId = Boolean(target.fileId && activeFileId && target.fileId !== activeFileId);
+          const nt = normPath(target.title || room.title || "");
+          const roomMatchesActive = !diffFileId && sameExt && Boolean(
             (target.fileId && activeFileId && target.fileId === activeFileId) ||
             (this.liveSlug && (target.slug === this.liveSlug || room.slug === this.liveSlug)) ||
             (activePathNorm && np && np === activePathNorm) ||
@@ -10119,23 +10524,55 @@ module.exports = class FlightClubMarkdown extends Plugin {
     const isCanvasFile = Boolean(file && (file.extension?.toLowerCase?.() === "canvas" || String(file.path || "").toLowerCase().endsWith(".canvas")));
     const isBaseFile = Boolean(file && /\.base$/i.test(String(file.path || "")));
     const activeLink = file && typeof this.linkFor === "function" ? this.linkFor(file) : null;
+    const normRoomPath = (raw) => String(raw || "")
+      .trim()
+      .replace(/\\/g, "/")
+      .replace(/^\/+|\/+$/g, "")
+      .replace(/^FlightClub(?:_Vault[^/]*)?\//i, "")
+      .replace(/\.(?:md|markdown)$/i, "")
+      .normalize("NFKC")
+      .toLocaleLowerCase("uk");
     const isRoomCurrent = (room) => {
       if (!room) return false;
+      if (room.fileId && activeDriveId && String(room.fileId) !== String(activeDriveId)) return false;
+      const rIsCanvas = Boolean(room.isCanvas || /\.canvas$/i.test(String(room.path || room.title || "")));
+      const rIsBase = Boolean(room.isBase || /\.base$/i.test(String(room.path || room.title || "")));
+      if (file && (rIsCanvas !== isCanvasFile || rIsBase !== isBaseFile)) return false;
       return Boolean(
         (room.slug && this.liveSlug && room.slug === this.liveSlug) ||
         (room.kind === "drive" && room.fileId && (this.liveSession?.fileId === room.fileId || activeDriveId === room.fileId)) ||
         (room.kind === "shared" && room.path && sharedPath && sharedPath === room.path) ||
-        (file?.path && room.path && (room.path === file.path || file.path.endsWith("/" + room.path)))
+        (file?.path && room.path && (normRoomPath(room.path) === normRoomPath(file.path) || normRoomPath(file.path).endsWith("/" + normRoomPath(room.path))))
       );
+    };
+    const sameRoomIdentity = (roomA, roomB, peerA, peerB) => {
+      if (peerA?.clientId && peerB?.clientId && String(peerA.clientId) === String(peerB.clientId)) return true;
+      if (!roomA || !roomB) return false;
+      if (roomA.fileId && roomB.fileId) return String(roomA.fileId) === String(roomB.fileId);
+      if (roomA.slug && roomB.slug && roomA.slug === roomB.slug) return true;
+      const pA = normRoomPath(roomA.path || "");
+      const pB = normRoomPath(roomB.path || "");
+      if (pA && pB && (pA === pB || pA.endsWith("/" + pB) || pB.endsWith("/" + pA))) return true;
+      const cA = Boolean(roomA.isCanvas || /\.canvas$/i.test(String(roomA.path || roomA.title || "")));
+      const cB = Boolean(roomB.isCanvas || /\.canvas$/i.test(String(roomB.path || roomB.title || "")));
+      const bA = Boolean(roomA.isBase || /\.base$/i.test(String(roomA.path || roomA.title || "")));
+      const bB = Boolean(roomB.isBase || /\.base$/i.test(String(roomB.path || roomB.title || "")));
+      if (cA !== cB || bA !== bB) return false;
+      const tA = normRoomPath(roomA.title || "").replace(/\.(?:canvas|base)$/i, "");
+      const tB = normRoomPath(roomB.title || "").replace(/\.(?:canvas|base)$/i, "");
+      return Boolean(tA && tB && tA === tB);
     };
     const buildCurrentRoom = () => {
       if (file) {
+        const displayTitle = isCanvasFile
+          ? (file.name || (file.basename ? `${file.basename}.canvas` : "Canvas"))
+          : (file.basename || file.name || "Документ");
         return {
           kind: activeDriveId || activeLiveTarget?.kind === "drive" ? "drive" : sharedPath ? "shared" : activeLink ? "m" : "vault",
           fileId: activeDriveId || activeLiveTarget?.fileId || null,
           slug: activeLink?.slug || activeLiveTarget?.slug || this.liveSlug || (activeDriveId ? `drive:${activeDriveId}` : `vault:${file.path}`),
           path: file.path || "",
-          title: file.basename || file.name || "Документ",
+          title: displayTitle,
           isCanvas: isCanvasFile,
           isBase: isBaseFile,
           isGantt: false,
@@ -10178,7 +10615,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
 
     const currentRoom = buildCurrentRoom();
     if (hasToken && this.accountVerified) {
-      const selfPeer = this.selfLivePeer || {
+      let selfPeer = this.selfLivePeer || {
         clientId: myClientId,
         userId: myUserId,
         name: this.vaultConfig.pairedUser || "Ви",
@@ -10188,6 +10625,30 @@ module.exports = class FlightClubMarkdown extends Plugin {
         source: this.sourceKind || "obsidian",
         color: "#10b981",
       };
+      // For an open Canvas view, always derive live local selection/editing directly from the mounted Canvas
+      // so closing/reopening, clicking, deselecting, or teleporting never renders stale self presence.
+      if (isCanvasFile && file) {
+        const liveCanvasView = this.noteView?.(file);
+        if (liveCanvasView?.canvas) {
+          const liveCtx = this.readActivePresenceContext?.(file, liveCanvasView, { directOnly: false }) || {};
+          const sess = this.liveSession?.file === file ? this.liveSession : null;
+          const isEditingLocal = Boolean(sess && Date.now() - (sess.lastTypedAt || 0) < 4_000);
+          const nid = liveCtx.canvasNodeId || null;
+          const nlbl = nid ? (liveCtx.canvasNodeLabel || null) : null;
+          const nextAction = isEditingLocal ? "typing" : nid ? "selecting" : "viewing";
+          const nextDetail = nlbl
+            ? (isEditingLocal ? `редагує картку «${nlbl}»` : `вибрав картку «${nlbl}»`)
+            : (isEditingLocal ? "редагує Canvas" : "переглядає Canvas");
+          selfPeer = {
+            ...selfPeer,
+            action: nextAction,
+            editing: isEditingLocal,
+            actionDetail: nextDetail,
+            canvasNodeId: nid,
+            canvasNodeLabel: nlbl,
+          };
+        }
+      }
       const selfKey = myUserId ? `u:${myUserId}` : myClientId ? `c:${myClientId}` : "self";
       byPerson.set(selfKey, {
         key: selfKey,
@@ -10230,13 +10691,17 @@ module.exports = class FlightClubMarkdown extends Plugin {
         const existing = byPerson.get(pk);
         if (existing.isSelf) {
           // Enrich self's active room metadata (e.g. Drive fileId / actionDetail) without creating a duplicate card.
-          if (isSelfClient || isHere) {
+          if (isSelfClient || isHere || sameRoomIdentity(existing.room, normalizedRoom, existing.peer, peer)) {
             if (normalizedRoom.fileId && !existing.room.fileId) existing.room = { ...existing.room, ...normalizedRoom };
-            if (peer.actionDetail && !existing.peer.actionDetail) existing.peer = { ...existing.peer, ...peer };
-            if (typeof peer.line === "number" && !existing.peer.line) existing.peer = { ...existing.peer, line: peer.line };
-            if (peer.heading && !existing.peer.heading) existing.peer = { ...existing.peer, heading: peer.heading };
-          } else if (normalizedRoom.title && normalizedRoom.title !== existing.room.title) {
-            if (!existing.otherDevices.some((d) => d.title === normalizedRoom.title)) {
+            if (!isCanvasFile) {
+              if (peer.actionDetail && !existing.peer.actionDetail) existing.peer = { ...existing.peer, ...peer };
+              if (typeof peer.line === "number" && !existing.peer.line) existing.peer = { ...existing.peer, line: peer.line };
+              if (peer.heading && !existing.peer.heading) existing.peer = { ...existing.peer, heading: peer.heading };
+            } else if (!existing.peer.actionDetail && peer.actionDetail) {
+              existing.peer = { ...existing.peer, actionDetail: peer.actionDetail };
+            }
+          } else if (normalizedRoom.title && !sameRoomIdentity(existing.room, normalizedRoom, existing.peer, peer)) {
+            if (!existing.otherDevices.some((d) => sameRoomIdentity(d.room, normalizedRoom, d.peer, peer))) {
               existing.otherDevices.push({ room: normalizedRoom, peer });
             }
           }
@@ -10249,16 +10714,16 @@ module.exports = class FlightClubMarkdown extends Plugin {
           || (isHere === existing.isHere && incomingEditing && !existingEditing)
           || (isHere === existing.isHere && incomingEditing === existingEditing && (Number(peer.updatedAt) || 0) > (Number(existing.peer.updatedAt) || 0));
         if (preferIncoming) {
-          if (existing.room?.title && existing.room.title !== normalizedRoom.title) {
-            if (!existing.otherDevices.some((d) => d.room?.title === existing.room.title)) {
+          if (existing.room?.title && !sameRoomIdentity(existing.room, normalizedRoom, existing.peer, peer)) {
+            if (!existing.otherDevices.some((d) => sameRoomIdentity(d.room, existing.room, d.peer, existing.peer))) {
               existing.otherDevices.push({ room: existing.room, peer: existing.peer });
             }
           }
           existing.peer = { ...existing.peer, ...peer };
           existing.room = normalizedRoom;
           existing.isHere = isHere;
-        } else if (normalizedRoom.title && normalizedRoom.title !== existing.room?.title) {
-          if (!existing.otherDevices.some((d) => d.room?.title === normalizedRoom.title)) {
+        } else if (normalizedRoom.title && !sameRoomIdentity(existing.room, normalizedRoom, existing.peer, peer)) {
+          if (!existing.otherDevices.some((d) => sameRoomIdentity(d.room, normalizedRoom, d.peer, peer))) {
             existing.otherDevices.push({ room: normalizedRoom, peer });
           }
         }
@@ -10362,6 +10827,20 @@ module.exports = class FlightClubMarkdown extends Plugin {
           }
         }
       } catch {}
+      // Immediately synchronize local presence & UI with the focused Canvas card instead of waiting on next poll.
+      if (this.liveSession?.file === file) {
+        this.liveSession.lastChangedCanvasNodeId = null;
+        this.liveSession.lastChangedCanvasNodeLabel = null;
+        this.liveSession.lastChangedCanvasNodeAt = 0;
+        const focusedLabel = this.extractCanvasNodeLabel?.(node) || null;
+        this.liveSession.lastObservedCanvasSelectionSig = `${nodeId}|${focusedLabel || ""}`;
+      }
+      this.syncLocalCanvasPresence?.(file, { view, forcedNode: node });
+      this.refreshDockViews?.(true);
+      this.renderLiveBanner?.();
+      if (this.liveSession?.file === file && !this.liveSession.busy) {
+        this.queueLiveCheck?.(this.liveSession, 0);
+      }
       const info = this.describePeerActivity(peer, true);
       new Notice(`🎯 ${peer?.name || "Учасник"} · ${info.text}`, 3200);
       return true;
@@ -10562,7 +11041,13 @@ module.exports = class FlightClubMarkdown extends Plugin {
       const liveMatch = (this.livePeers || []).find((lp) =>
         (peer?.clientId && lp.clientId === peer.clientId) || (peer?.userId && lp.userId === peer.userId)
       );
-      return this.jumpToPeerCursor(liveMatch || peer, targetFile, { elapsedMs: Date.now() - teleportStartedAt });
+      const preferLiveMatch = Boolean(
+        liveMatch && (
+          !peer ||
+          (this.liveConnected && (Number(liveMatch.updatedAt) || 0) >= (Number(peer?.updatedAt) || 0))
+        ),
+      );
+      return this.jumpToPeerCursor(preferLiveMatch ? liveMatch : peer, targetFile, { elapsedMs: Date.now() - teleportStartedAt });
     } finally {
       if (this._teleportBusyKey === teleportKey) this._teleportBusyKey = null;
     }
@@ -10594,26 +11079,43 @@ module.exports = class FlightClubMarkdown extends Plugin {
     const peers = target ? this.livePeers : (activeSharedFileId ? (this.sharedPeers || []).filter(p => p.fileId === activeSharedFileId) : []);
     const showAllDock = this.vaultConfig?.presenceShowAll !== false;
     const allRooms = showAllDock ? this.dedupeOnlineRooms(this.workspaceActivity, this.sharedPeers, file, sharedPath) : [];
-    const dockEntries = [];
-    const seenDockKeys = new Set();
+    const dockByKey = new Map();
     const myUserId = this.vaultConfig?.pairedUserId || null;
-    const pushDockPeer = (entryPeer, entryRoom, isHere) => {
+    const isPeerEditing = (p) => Boolean(p?.editing || p?.action === "typing" || p?.action === "editing_meta");
+    const pushDockPeer = (entryPeer, entryRoom, isHere, fromLiveSession = false) => {
       if (!entryPeer) return;
       if (entryPeer.clientId && entryPeer.clientId === this.clientId) return;
       const key = entryPeer.userId ? `u:${entryPeer.userId}` : entryPeer.clientId ? `c:${entryPeer.clientId}` : `n:${entryPeer.name || ""}`;
-      if (seenDockKeys.has(key)) return;
-      seenDockKeys.add(key);
-      dockEntries.push({ peer: entryPeer, room: entryRoom, isHere });
+      const prev = dockByKey.get(key);
+      if (!prev) {
+        dockByKey.set(key, { peer: entryPeer, room: entryRoom, isHere, fromLiveSession });
+        return;
+      }
+      const prevTs = Number(prev.peer?.updatedAt) || 0;
+      const nextTs = Number(entryPeer?.updatedAt) || 0;
+      const prevEdit = isPeerEditing(prev.peer);
+      const nextEdit = isPeerEditing(entryPeer);
+      // Never let a stale disconnected livePeers snapshot shadow fresher workspaceActivity state.
+      const prevIsStaleDisconnected = Boolean(prev.fromLiveSession && !this.liveConnected && !fromLiveSession);
+      const preferIncoming =
+        prevIsStaleDisconnected ||
+        (isHere && !prev.isHere) ||
+        (isHere === prev.isHere && nextTs > prevTs) ||
+        (isHere === prev.isHere && nextTs === prevTs && nextEdit && !prevEdit);
+      if (preferIncoming) {
+        dockByKey.set(key, { peer: { ...prev.peer, ...entryPeer }, room: entryRoom, isHere, fromLiveSession });
+      }
     };
+    const isCanvasBannerFile = Boolean(file && (file.extension?.toLowerCase?.() === "canvas" || String(file.path || "").toLowerCase().endsWith(".canvas")));
     const hereRoom = {
       kind: target?.kind === "drive" ? "drive" : link ? "m" : "shared",
       fileId: driveId || null,
       slug: link?.slug || this.liveSlug || null,
       path: file.path,
-      title: file.basename,
+      title: isCanvasBannerFile ? (file.name || `${file.basename}.canvas`) : file.basename,
       peers,
     };
-    for (const p of peers) pushDockPeer(p, hereRoom, true);
+    for (const p of peers) pushDockPeer(p, hereRoom, true, true);
     if (showAllDock) {
       for (const room of allRooms) {
         const roomIsHere = Boolean(
@@ -10623,10 +11125,11 @@ module.exports = class FlightClubMarkdown extends Plugin {
         );
         for (const p of room.peers || []) {
           if (myUserId && p.userId === myUserId && !roomIsHere) continue;
-          pushDockPeer(p, room, roomIsHere);
+          pushDockPeer(p, room, roomIsHere, false);
         }
       }
     }
+    const dockEntries = [...dockByKey.values()];
     const bannerSig = JSON.stringify([
       file.path,
       target?.key || "",
@@ -10638,7 +11141,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       showAllDock,
       sharedPath || "",
       peers.map(p => [p.clientId || p.userId, p.name, p.line, p.editing, p.actionDetail, p.color, p.canvasNodeId, p.canvasNodeLabel, p.avatarUrl]),
-      dockEntries.map(d => [d.peer.clientId || d.peer.userId, d.peer.name, d.peer.line, d.peer.editing, d.peer.actionDetail, d.room?.title, d.peer.canvasNodeId, d.peer.avatarUrl, d.isHere]),
+      dockEntries.map(d => [d.peer.clientId || d.peer.userId, d.peer.name, d.peer.line, d.peer.editing, d.peer.actionDetail, d.room?.title, d.peer.canvasNodeId, d.peer.canvasNodeLabel, d.peer.avatarUrl, d.isHere]),
     ]);
     if (this.liveBannerEl && this.liveBannerEl.parentElement === container && this.liveBannerSignature === bannerSig) {
       return;
@@ -10895,10 +11398,11 @@ module.exports = class FlightClubMarkdown extends Plugin {
     }
     banner.append(status);
 
-    if (peers.length > 0) {
+    const hereBannerPeers = dockEntries.filter((d) => d.isHere).map((d) => d.peer);
+    if (hereBannerPeers.length > 0) {
       const peersWrap = doc.createElement("div");
       peersWrap.className = "fc-live-peers";
-      for (const peer of peers) {
+      for (const peer of hereBannerPeers) {
         const group = doc.createElement("div");
         group.className = "fc-live-peer-group";
         if (peer.color) group.style.borderColor = peer.color;
@@ -10912,7 +11416,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
         const sameAccount = peer.userId && peer.userId === this.vaultConfig.pairedUserId;
         const prof = userProfileUrl(peer.userId);
         const verb = peer.actionDetail || (peer.editing ? "редагує" : "переглядає");
-        const where = peer.line && !String(verb).includes("ряд.") ? ` · ряд. ${peer.line}` : "";
+        const where = !isCanvasBannerFile && peer.line && !String(verb).includes("ряд.") ? ` · ряд. ${peer.line}` : "";
         if (peer.opsec) {
           const obadge = doc.createElement("span");
           obadge.className = "fc-opsec-badge";
@@ -11280,7 +11784,10 @@ module.exports = class FlightClubMarkdown extends Plugin {
       if (nfcRoot && activePath.startsWith(nfcRoot + "/")) {
         activePath = activePath.slice(nfcRoot.length + 1);
       }
-      const activeTitle = active?.basename ? active.basename.normalize("NFC") : (activeLeafType === ZONE_GRAPH_VIEW_TYPE ? "Gantt View" : "Obsidian Vault");
+      const isCanvasActive = Boolean(active && (active.extension?.toLowerCase?.() === "canvas" || /\.canvas$/i.test(String(active.path || ""))));
+      const activeTitle = active?.basename
+        ? (isCanvasActive ? (active.name ? active.name.normalize("NFC") : `${active.basename.normalize("NFC")}.canvas`) : active.basename.normalize("NFC"))
+        : (activeLeafType === ZONE_GRAPH_VIEW_TYPE ? "Gantt View" : "Obsidian Vault");
       const fileId = active ? (this.resolveDriveIdForFile?.(active) || this.driveFilesLookup?.(active.path)?.fileId || null) : null;
       const outsideDriveRoot = !fileId && this.isOutsideLocalDriveRoot(active);
       const uploadingToDrive = Boolean(active && !fileId && !outsideDriveRoot && (this.isDrivePushInFlight?.(active.path) || this.priorityCanvasJobs?.has?.(active.path)));
@@ -13659,7 +14166,12 @@ module.exports = class FlightClubMarkdown extends Plugin {
     if (!this.alive) return pushRes;
 
     const curActive = this.activeNote?.() || this.app?.workspace?.getActiveFile?.();
-    if (pushRes?.status === "created" && curActive === file && !opts.skipLiveAttach) {
+    if (
+      ["created", "uploaded", "merged", "unchanged"].includes(pushRes?.status) &&
+      curActive === file &&
+      !opts.skipLiveAttach &&
+      (!this.liveSession || this.liveSession.file !== file || !this.liveConnected || (this.liveSession.retryDelay || 0) > 0)
+    ) {
       this.attachLiveSessionToActiveNote?.(file);
       void this.sendVaultHeartbeat?.(true);
     }
@@ -13888,6 +14400,33 @@ module.exports = class FlightClubMarkdown extends Plugin {
               const view = this.noteView?.(job.file);
               if (view?.editor && view.getMode?.() !== "preview" && view.editor.getValue() !== res.content) {
                 this.applyEditorHunksPreservingCursor(view.editor, view.editor.getValue(), res.content, 0);
+              } else if (view?.canvas && /\.canvas$/i.test(String(job.file?.path || "")) && !view.canvas.isDragging) {
+                const parsedCanvas = FC_DRIVE_SYNC?.readCanvas?.(res.content);
+                if (parsedCanvas) {
+                  const savedTx = view.canvas.tx;
+                  const savedTy = view.canvas.ty;
+                  const savedZoom = view.canvas.tZoom;
+                  const prevApplying = this.liveApplyingRemote;
+                  this.liveApplyingRemote = true;
+                  try {
+                    if (typeof view.canvas.importData === "function") view.canvas.importData(parsedCanvas, true);
+                    else if (typeof view.setViewData === "function") view.setViewData(res.content, false);
+                    else view.canvas.setData?.(parsedCanvas);
+                    if ("data" in view) { try { view.data = res.content; } catch {} }
+                    if (Number.isFinite(savedTx) && Number.isFinite(savedTy) && Number.isFinite(savedZoom)) {
+                      if (typeof view.canvas.setViewport === "function") view.canvas.setViewport(savedTx, savedTy, savedZoom);
+                      else { view.canvas.tx = savedTx; view.canvas.ty = savedTy; view.canvas.tZoom = savedZoom; }
+                    }
+                    view.canvas.markViewportChanged?.();
+                    view.canvas.requestFrame?.();
+                    this.cacheCanvasBase?.(baseline.fileId, res.content);
+                    if (this.liveSession?.file === job.file) {
+                      this.liveSession.lastObservedCanvasText = this.observeCanvasViewSnapshot(job.file, res.content);
+                    }
+                  } finally {
+                    this.liveApplyingRemote = prevApplying;
+                  }
+                }
               }
             }
           }
@@ -15401,8 +15940,15 @@ module.exports = class FlightClubMarkdown extends Plugin {
         this.lastDriveSyncFinishedAt = Date.now();
       }
       if (this.alive && isCurrentRun) {
-        if (!this.liveSession && this.activeNote()) {
-          this.attachLiveSessionToActiveNote(this.activeNote());
+        const activeAfterSync = this.activeNote();
+        if (activeAfterSync) {
+          const activeTarget = this.liveTargetFor?.(activeAfterSync);
+          const needsAttach = !this.liveSession
+            || this.liveSession.file !== activeAfterSync
+            || (activeTarget && (this.liveSession.key || this.liveSession.slug) !== activeTarget.key)
+            || !this.liveConnected
+            || (this.liveSession.retryDelay || 0) > 0;
+          if (needsAttach) this.attachLiveSessionToActiveNote(activeAfterSync);
         }
         this.updateStatusBar();
         this.renderFileExplorerBadges();
