@@ -9,7 +9,7 @@ const { MarkdownView, Menu, Modal, Notice, Platform, Plugin, TFile, TFolder, req
 /*__FC_PLUGIN_UPDATE__*/
 /*__FC_MARKDOWN_MEDIA__*/
 /*__FC_MARKDOWN_DIFF__*/
-const PLUGIN_VERSION = "1.20.4";
+const PLUGIN_VERSION = "1.20.5";
 
 function fcSanitizeTeamSettingsPayload({ coreConfigs = null, plugins = null } = {}) {
   const hasLegacyPrefix = (rawPath) => (
@@ -2714,6 +2714,7 @@ function fcUiIconSvg(kind, doc, size = 14) {
     check: ["M3 8.5l3.2 3.2L13 4.8"],
     alert: ["M8 2.2l6 10.8H2z", "M8 6.5v3.2", "M8 11.5h.01"],
     folder: ["M2 4.2h4.2l1.4 1.6H14v7H2z"],
+    folderInput: ["M2 4.2h4.2l1.4 1.6H14v7H2", "M2 9.2h6.8", "M6.4 6.9L8.8 9.2l-2.4 2.3"],
     sliders: ["M2.5 4.5h11", "M2.5 11.5h11", "M5.5 2.5v4", "M10.5 9.5v4"],
     plus: ["M8 3v10", "M3 8h10"],
     lock: ["M4 7.5h8v6H4z", "M5.5 7.5V5.2a2.5 2.5 0 0 1 5 0v2.3"],
@@ -3569,6 +3570,8 @@ function readVaultConfig(raw) {
       : [],
     enforceSameFolderAttachments: v.enforceSameFolderAttachments !== false,
     attachmentFolderNormalizedV1: v.attachmentFolderNormalizedV1 === true,
+    enforceSameFolderCanvas: v.enforceSameFolderCanvas !== false,
+    canvasFolderNormalizedV1: v.canvasFolderNormalizedV1 === true,
     explorerLetterSort: v.explorerLetterSort !== false,
     explorerOtherCollapsed: false,
     structureAutoLog: Array.isArray(v.structureAutoLog)
@@ -4683,6 +4686,12 @@ module.exports = class FlightClubMarkdown extends Plugin {
           );
           menu.addItem((item) =>
             item
+              .setTitle("Перенести всі файли в папку Canvas")
+              .setIcon("folder-input")
+              .onClick(() => void this.openMoveCanvasFilesModal(file)),
+          );
+          menu.addItem((item) =>
+            item
               .setTitle("Зібрати архів Canvas (папка + файли)")
               .setIcon("archive")
               .onClick(() => void this.collectCanvasArchive(file)),
@@ -4831,6 +4840,16 @@ module.exports = class FlightClubMarkdown extends Plugin {
         const file = this.app.workspace.getActiveFile?.();
         if (!(file instanceof TFile) || file.extension !== "canvas") return false;
         if (!checking) void this.openCanvasRelink(file);
+        return true;
+      },
+    });
+    this.addCommand({
+      id: "move-canvas-files-to-folder",
+      name: "Перенести всі файли в папку Canvas",
+      checkCallback: (checking) => {
+        const file = this.app.workspace.getActiveFile?.();
+        if (!(file instanceof TFile) || file.extension !== "canvas") return false;
+        if (!checking) void this.openMoveCanvasFilesModal(file);
         return true;
       },
     });
@@ -5208,6 +5227,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
         this.setupFileExplorerObserver();
         this.renderFileExplorerBadges();
         this.enhanceNativeObsidianGraphLeaves();
+        void this.ensureCanvasSameFolder();
         this.attachLiveSessionToActiveNote(active);
       });
     } else {
@@ -5215,6 +5235,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       this.setupFileExplorerObserver();
       this.renderFileExplorerBadges();
       this.enhanceNativeObsidianGraphLeaves();
+      void this.ensureCanvasSameFolder();
       setTimeout(() => {
         if (this.alive) this.attachLiveSessionToActiveNote(this.activeNote());
       }, 400);
@@ -5530,6 +5551,96 @@ module.exports = class FlightClubMarkdown extends Plugin {
       return false;
     } catch {
       return false;
+    }
+  }
+
+  // v1.20.5 · Align Obsidian's Canvas "Default location for new canvas files" (and root-default new note location used
+  // by "Convert to file…") to "current" ("Same folder as current file") without clobbering custom folder choices.
+  async ensureCanvasSameFolder({ force = false } = {}) {
+    if (this._ensuringCanvasFolder) return false;
+    if (!force && this.vaultConfig?.enforceSameFolderCanvas === false) return false;
+    this._ensuringCanvasFolder = true;
+    try {
+      const app = this.app;
+      const vault = app?.vault;
+      const entry = app?.internalPlugins?.getPluginById?.("canvas")
+        || app?.internalPlugins?.plugins?.canvas
+        || null;
+      const native = entry?.instance && typeof entry.instance === "object" ? entry.instance : null;
+      const adapter = vault?.adapter || null;
+      const cfgDir = String(vault?.configDir || ".obsidian").replace(/\/+$/, "");
+      const cfgPath = `${cfgDir}/canvas.json`;
+      const isPlainObj = (v) => Boolean(v && typeof v === "object" && !Array.isArray(v));
+      const liveOpts = isPlainObj(native?.options) ? native.options : null;
+      const canConfigVault = Boolean(vault && typeof vault.getConfig === "function" && typeof vault.setConfig === "function");
+      const curAppLoc = canConfigVault ? vault.getConfig("newFileLocation") : undefined;
+
+      // Fast in-memory no-op path once already aligned (zero disk I/O on subsequent startups).
+      if (!force && liveOpts?.newFileLocation === "current" && (!canConfigVault || curAppLoc === "current" || curAppLoc === "folder")) {
+        if (this.vaultConfig && !this.vaultConfig.canvasFolderNormalizedV1) {
+          this.vaultConfig.canvasFolderNormalizedV1 = true;
+          void this.persist?.().catch(() => {});
+        }
+        return false;
+      }
+
+      let changed = false;
+      let canvasHandled = false;
+      const canSaveCanvas = Boolean(
+        typeof entry?.saveData === "function" ||
+        typeof native?.plugin?.saveData === "function" ||
+        typeof adapter?.write === "function",
+      );
+      if (canSaveCanvas) {
+        let diskOpts = {};
+        let diskCorrupt = false;
+        if (typeof adapter?.exists === "function" && typeof adapter?.read === "function") {
+          try {
+            if (await adapter.exists(cfgPath)) {
+              const parsed = JSON.parse(await adapter.read(cfgPath));
+              if (isPlainObj(parsed)) diskOpts = parsed;
+              else diskCorrupt = true;
+            }
+          } catch {
+            diskCorrupt = true;
+          }
+        }
+        if (!diskCorrupt) {
+          const current = { ...diskOpts, ...(liveOpts || {}) };
+          const curCanvasLoc = current.newFileLocation;
+          const alreadyCurrent = curCanvasLoc === "current";
+          const shouldUpdate = !alreadyCurrent && (
+            force ||
+            !this.vaultConfig?.canvasFolderNormalizedV1 ||
+            !curCanvasLoc ||
+            curCanvasLoc === "root"
+          );
+          if (shouldUpdate) {
+            const next = { ...current, newFileLocation: "current" };
+            if (typeof entry?.saveData === "function") await entry.saveData(next);
+            else if (typeof native?.plugin?.saveData === "function") await native.plugin.saveData(next);
+            else await adapter.write(cfgPath, JSON.stringify(next, null, 2) + "\n");
+            if (native) native.options = next;
+            changed = true;
+          }
+          canvasHandled = true;
+        }
+      }
+
+      if (canConfigVault && curAppLoc !== "current" && (!curAppLoc || curAppLoc === "root")) {
+        vault.setConfig("newFileLocation", "current");
+        changed = true;
+      }
+
+      if ((!canSaveCanvas || canvasHandled) && (canvasHandled || canConfigVault) && this.vaultConfig && !this.vaultConfig.canvasFolderNormalizedV1) {
+        this.vaultConfig.canvasFolderNormalizedV1 = true;
+        void this.persist?.().catch(() => {});
+      }
+      return changed;
+    } catch {
+      return false;
+    } finally {
+      this._ensuringCanvasFolder = false;
     }
   }
 
@@ -8232,7 +8343,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
     };
     if (session.isCanvas && typeof setInterval === "function") {
       session.canvasWatcher = setInterval(() => {
-        if (!this.alive || this.liveSession !== session || this.liveApplyingRemote) return;
+        if (!this.alive || this.liveSession !== session || this.liveApplyingRemote || this._canvasMoveBusy) return;
         try {
           const view = this.noteView(session.file);
           const canvas = view?.canvas;
@@ -13083,6 +13194,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
         this.liveSessionAuthorized(this.liveSession)
       );
       if (isActiveLiveDrive) {
+        if (this._canvasMoveBusy) return;
         this.lastEditorInputAt?.set(file.path, Date.now());
         // Push BOTH .canvas edits AND .md Obsidian Properties UI changes immediately via Live Edit!
         this.scheduleLiveEditorPush(null, file, this.liveSession.key);
@@ -13563,7 +13675,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
   }
 
   scheduleStructurePrompt() {
-    if (!this.alive) return;
+    if (!this.alive || this._canvasMoveBusy) return;
     this.updateStatusBar();
     this.refreshDockViews();
     this.schedulePersist(300);
@@ -13598,11 +13710,11 @@ module.exports = class FlightClubMarkdown extends Plugin {
 
     // Wait cleanly for any in-flight sync instead of silently dropping the user's confirmed delete/push click!
     const waitStart = Date.now();
-    while (this.alive && (this.driveDownloading || this.publishingDrive || this.reviewSyncBusy || this.savingNote) && Date.now() - waitStart < 15_000) {
+    while (this.alive && (this.driveDownloading || this.publishingDrive || this.reviewSyncBusy || this.savingNote || this._canvasMoveBusy) && Date.now() - waitStart < 15_000) {
       await new Promise(resolve => setTimeout(resolve, 120));
     }
     if (!this.alive) return;
-    if (this.driveDownloading || this.publishingDrive || this.reviewSyncBusy || this.savingNote) {
+    if (this.driveDownloading || this.publishingDrive || this.reviewSyncBusy || this.savingNote || this._canvasMoveBusy) {
       report("Зараз триває інша синхронізація. Спробуйте підтвердити видалення ще раз за кілька секунд.");
       return;
     }
@@ -14627,6 +14739,10 @@ module.exports = class FlightClubMarkdown extends Plugin {
     this.dialog = modal;
     modal.onOpen = () => {
       const root = modal.contentEl;
+      modal.modalEl?.addClass?.("fc-modal");
+      modal.modalEl?.addClass?.("fc-rename-folder-modal");
+      root.addClass?.("fc-modal");
+      root.addClass?.("fc-rename-folder-modal");
       modal.setTitle("📁 Перейменувати / замінити папку на Google Drive");
       root.createEl("p", {
         cls: "fc-deck-sub",
@@ -14704,7 +14820,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
         this.vaultConfig.driveAutoSync === false || this.updatingPlugin || this.updater?.blocked()) {
       return;
     }
-    if (this.driveDownloading || this.publishingDrive || this.reviewSyncBusy || this.savingNote || this.treeSyncBusy) {
+    if (this.driveDownloading || this.publishingDrive || this.reviewSyncBusy || this.savingNote || this.treeSyncBusy || this._canvasMoveBusy) {
       if (!periodic) this.driveResyncQueued = true;
       return;
     }
@@ -15214,6 +15330,10 @@ module.exports = class FlightClubMarkdown extends Plugin {
     this.dialog = modal;
     modal.onOpen = async () => {
       const root = modal.contentEl;
+      modal.modalEl?.addClass?.("fc-modal");
+      modal.modalEl?.addClass?.("fc-root-migration-modal");
+      root.addClass?.("fc-modal");
+      root.addClass?.("fc-root-migration-modal");
       modal.setTitle("Перенести Vault на корінь (прибрати підпапку FlightClub/)");
       const statusEl = root.createEl("p", { cls: "fc-deck-sub", text: "Аналізуємо файли та папки Vault…", attr: { role: "status" } });
       const summaryBox = root.createDiv({ cls: "fc-migration-summary" });
@@ -15410,7 +15530,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
     }
     // RC-3: a manual sync click MUST preempt any invisible quiet background sync instead of silently dropping the click.
     if (!quiet) await this.preemptQuietSyncForManualAction();
-    if (this.driveDownloading || this.publishingDrive || this.reviewSyncBusy || this.savingNote || this.importingSlug) {
+    if (this.driveDownloading || this.publishingDrive || this.reviewSyncBusy || this.savingNote || this.importingSlug || this._canvasMoveBusy) {
       if (!quiet && !automatic && typeof Notice === "function") {
         new Notice(
           this.driveDownloading
@@ -18882,6 +19002,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
     const modal = new Modal(plugin.app);
     plugin.dialog = modal;
     modal.onOpen = () => {
+      modal.modalEl?.addClass?.("fc-modal");
       modal.titleEl?.setText?.("Нова задача [ ]");
       const root = modal.contentEl.createDiv({ cls: "fc-task-create-modal", attr: { "data-fc-create-task-modal": "" } });
 
@@ -19367,6 +19488,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
     const modal = new Modal(this.app);
     this.dialog = modal;
     modal.onOpen = async () => {
+      modal.modalEl?.addClass?.("fc-modal");
       modal.titleEl?.setText?.("Налаштування Графа та Gantt (ADMAX)");
       const root = modal.contentEl.createDiv({ cls: "fc-graph-cfg-modal", attr: { "data-fc-admax-graph-modal": "" } });
       root.createEl("p", {
@@ -20158,6 +20280,743 @@ module.exports = class FlightClubMarkdown extends Plugin {
     return { ok: true, archiveDir, canvasPath: archivedCanvasPath, copiedCount, missingCount };
   }
 
+  _isCanvasMoveSyncBusy() {
+    return Boolean(
+      this.driveDownloading ||
+      this.publishingDrive ||
+      this.reviewSyncBusy ||
+      this.savingNote ||
+      this.treeSyncBusy ||
+      this._canvasMoveBusy ||
+      this.updatingPlugin ||
+      this._migratingRoot,
+    );
+  }
+
+  _isReservedCanvasMovePath(filePath) {
+    if (!filePath || typeof filePath !== "string") return true;
+    const clean = filePath.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+    if (!clean) return true;
+    const cfgDir = String(this.app?.vault?.configDir || ".obsidian").replace(/\/+$/, "");
+    if (cfgDir && (clean === cfgDir || clean.startsWith(cfgDir + "/"))) return true;
+    if (clean.split("/").some(seg => seg.startsWith("."))) return true;
+    if (isSyncArchivePath(clean) || isPlatformFolderPath(clean) || isTemplateOrArchivePath(clean)) return true;
+    if (clean === "FlightClub Shared" || clean.startsWith("FlightClub Shared/")) return true;
+    return false;
+  }
+
+  _canWriteDriveVault() {
+    return Boolean(
+      this.vaultConfig?.pairedCanEditDrive ??
+      this.vaultConfig?.pairedCanSyncWrite ??
+      this.vaultConfig?.pairedCanEdit ??
+      this.accountIsAdmax,
+    );
+  }
+
+  _hasUnrelatedPendingStructure() {
+    const summary = this.pendingStructureSummary?.() || {};
+    return Boolean(
+      (summary.fileDeletes?.length || 0) > 0 ||
+      (summary.folderDeletes?.length || 0) > 0 ||
+      (summary.folderOps?.length || 0) > 0 ||
+      (this.pendingDriveDeletes?.length || 0) > 0 ||
+      (this.pendingFolderOps?.length || 0) > 0,
+    );
+  }
+
+  async buildCanvasFolderMovePlan(canvasFile) {
+    if (!(canvasFile instanceof TFile) || canvasFile.extension?.toLowerCase?.() !== "canvas") {
+      return { ok: false, error: "not_canvas" };
+    }
+    const vault = this.app?.vault;
+    const parentPath = typeof canvasFile.parent?.path === "string" && canvasFile.parent.path !== "/"
+      ? canvasFile.parent.path.replace(/^\/+|\/+$/g, "")
+      : "";
+    const canvasDir = parentPath || (canvasFile.path.includes("/") ? canvasFile.path.slice(0, canvasFile.path.lastIndexOf("/")) : "");
+    const localRoot = String(this.vaultConfig?.localVaultRoot || "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+    if (!canvasDir || (localRoot && canvasDir.normalize("NFC") === localRoot.normalize("NFC"))) {
+      return { ok: false, error: "canvas_in_root", canvasDir };
+    }
+    if (this._isReservedCanvasMovePath(canvasDir)) {
+      return { ok: false, error: "reserved_target", canvasDir };
+    }
+    const view = this.noteView?.(canvasFile);
+    let raw = "";
+    if (typeof view?.canvas?.getData === "function") {
+      try {
+        const data = view.canvas.getData();
+        if (data && typeof data === "object") raw = JSON.stringify(data, null, 2) + "\n";
+      } catch {}
+    }
+    if (!raw) raw = await vault.read(canvasFile);
+
+    const nfcKey = (s) => String(s || "").normalize("NFC").toLowerCase();
+    const allLoaded = typeof vault.getAllLoadedFiles === "function" ? vault.getAllLoadedFiles() : [];
+    const allFiles = typeof vault.getFiles === "function"
+      ? vault.getFiles()
+      : allLoaded.filter(f => f instanceof TFile);
+    const fileByKey = new Map();
+    const byExactName = new Map();
+    const byMdStem = new Map();
+    for (const f of allFiles) {
+      if (!(f instanceof TFile) || !f.path) continue;
+      fileByKey.set(nfcKey(f.path), f);
+      if (isSyncArchivePath(f.path)) continue;
+      const nameK = nfcKey(f.name || f.path.split("/").pop() || "");
+      if (nameK) {
+        if (!byExactName.has(nameK)) byExactName.set(nameK, []);
+        byExactName.get(nameK).push(f);
+      }
+      if (/\.md$/i.test(f.path)) {
+        const stemK = nfcKey(f.basename || (f.name || "").replace(/\.md$/i, ""));
+        if (stemK) {
+          if (!byMdStem.has(stemK)) byMdStem.set(stemK, []);
+          byMdStem.get(stemK).push(f);
+        }
+      }
+    }
+
+    const ambiguousBasenames = new Set();
+    for (const [k, list] of byExactName) if (list.length > 1) ambiguousBasenames.add(k);
+    for (const [k, list] of byMdStem) if (list.length > 1) ambiguousBasenames.add(k);
+
+    const targetDirKey = nfcKey(canvasDir);
+    const existingPathsInTarget = [];
+    for (const entry of (allLoaded.length ? allLoaded : allFiles)) {
+      const ep = entry?.path;
+      if (!ep || typeof ep !== "string") continue;
+      const dir = ep.includes("/") ? ep.slice(0, ep.lastIndexOf("/")) : "";
+      if (nfcKey(dir) === targetDirKey) existingPathsInTarget.push(ep);
+    }
+
+    const refsByDestKey = new Map();
+    const addRef = (destPath, srcPath) => {
+      if (!destPath || !srcPath) return;
+      const dKey = nfcKey(destPath);
+      const sKey = nfcKey(srcPath);
+      if (!dKey || dKey === sKey || sKey === nfcKey(canvasFile.path) || isSyncArchivePath(srcPath)) return;
+      if (!refsByDestKey.has(dKey)) refsByDestKey.set(dKey, new Set());
+      refsByDestKey.get(dKey).add(sKey);
+    };
+    const resolvedLinks = this.app?.metadataCache?.resolvedLinks;
+    if (resolvedLinks && typeof resolvedLinks === "object") {
+      for (const [srcPath, targets] of Object.entries(resolvedLinks)) {
+        if (!targets || typeof targets !== "object") continue;
+        for (const [destPath, count] of Object.entries(targets)) {
+          if (count > 0) addRef(destPath, srcPath);
+        }
+      }
+    }
+    try {
+      const canvasIndex = this.app?.internalPlugins?.getPluginById?.("canvas")?.instance?.index?.getAll?.();
+      if (canvasIndex && typeof canvasIndex === "object") {
+        for (const [otherCanvasPath, meta] of Object.entries(canvasIndex)) {
+          for (const emb of Array.isArray(meta?.embeds) ? meta.embeds : []) {
+            if (typeof emb?.file === "string") addRef(emb.file, otherCanvasPath);
+          }
+        }
+      }
+    } catch {}
+
+    const resolveFile = (rawLink, ref) => {
+      let candidate = String(rawLink || "").trim().replace(/\\/g, "/");
+      if (!candidate) return null;
+      if (candidate.startsWith("./") || candidate.startsWith("../")) {
+        candidate = FC_CANVAS_SYNC.resolveCanvasRelPath(candidate, canvasDir);
+        if (!candidate) return null;
+      } else {
+        candidate = candidate.replace(/^\/+/, "");
+      }
+      const direct = vault.getAbstractFileByPath?.(candidate);
+      if (direct instanceof TFile) return direct.path;
+      const byNfc = fileByKey.get(nfcKey(candidate));
+      if (byNfc) return byNfc.path;
+      if (ref?.syntax === "wiki" && !/\.md$/i.test(candidate)) {
+        const byMdPath = fileByKey.get(nfcKey(candidate + ".md"));
+        if (byMdPath) return byMdPath.path;
+      }
+      if (typeof this.app?.metadataCache?.getFirstLinkpathDest === "function") {
+        const dest = this.app.metadataCache.getFirstLinkpathDest(candidate, canvasFile.path);
+        if (dest instanceof TFile) return dest.path;
+      }
+      if (ref?.syntax === "wiki" && !candidate.includes("/")) {
+        const k = nfcKey(candidate);
+        const exactHits = byExactName.get(k) || [];
+        if (exactHits.length === 1) return exactHits[0].path;
+        const mdHits = byMdStem.get(k) || [];
+        if (mdHits.length === 1) return mdHits[0].path;
+      }
+      return null;
+    };
+
+    const isPaired = Boolean(this.vaultConfig?.deviceToken);
+    const canWriteDrive = this._canWriteDriveVault();
+    const targetInDrive = this.isPathInDriveRoot(canvasDir);
+    const pendingDeleteIds = new Set((this.pendingDriveDeletes || []).map(d => d?.fileId).filter(Boolean));
+    const pendingDeleteKeys = new Set((this.pendingDriveDeletes || []).map(d => nfcKey(d?.path)).filter(Boolean));
+    const userId = this.vaultConfig?.pairedUserId || null;
+
+    const isBlocked = (nfcPath) => {
+      const tf = fileByKey.get(nfcKey(nfcPath));
+      const p = tf?.path || nfcPath;
+      if (this._isReservedCanvasMovePath(p)) return "reserved";
+      const base = this.driveFilesLookup?.(p) || null;
+      if (base?.kind === "platform" || (tf && this.platformNote?.(tf))) return "platform";
+      if (localRoot && this.isPathInDriveRoot(p) !== targetInDrive) return "cross_root";
+      if (isPaired && base && (!userId || base.userId === userId) && (base.canEdit === false || !canWriteDrive)) return "read_only";
+      if (
+        this.liveSession?.file?.path === p ||
+        this.isDrivePushInFlight?.(p) ||
+        this.priorityCanvasJobs?.has?.(p) ||
+        (tf && this.isActivelyTyping?.(tf))
+      ) return "busy";
+      if ((base?.fileId && pendingDeleteIds.has(base.fileId)) || pendingDeleteKeys.has(nfcKey(p))) return "pending_delete";
+      return null;
+    };
+
+    const plan = FC_CANVAS_SYNC.planCanvasFolderCollect(raw, {
+      canvasPath: canvasFile.path,
+      resolveFile,
+      existingPathsInTarget,
+      isBlocked,
+      getRefCount: (p) => refsByDestKey.get(nfcKey(p))?.size || 0,
+    });
+    if (!plan.ok) return { ok: false, error: plan.reason || "invalid_canvas", canvasDir };
+
+    const movable = plan.movable.map((item) => {
+      const tf = fileByKey.get(nfcKey(item.from));
+      const exactFrom = tf?.path || item.from;
+      const exactName = tf?.name || item.name;
+      const exactTo = `${canvasDir}/${exactName}`;
+      const base = this.driveFilesLookup?.(exactFrom) || null;
+      const fileId = (
+        base && base.kind !== "platform" && base.fileId &&
+        (!userId || base.userId === userId) &&
+        this.isPathInDriveRoot(exactFrom)
+      ) ? base.fileId : null;
+      return { ...item, exactFrom, exactTo, fileId };
+    });
+
+    return {
+      ...plan,
+      movable,
+      canvasDir,
+      ambiguousBasenames,
+      isPaired,
+      canWriteDrive,
+      alwaysUpdateLinks: vault?.getConfig?.("alwaysUpdateLinks") !== false,
+    };
+  }
+
+  async executeMoveCanvasFiles(canvasFile, items, { canvasDir = "", syncToDrive = false, onProgress = null } = {}) {
+    if (!this.alive || !(canvasFile instanceof TFile) || canvasFile.extension?.toLowerCase?.() !== "canvas") {
+      return { ok: false, error: "not_canvas" };
+    }
+    if (this._isCanvasMoveSyncBusy()) return { ok: false, error: "sync_busy" };
+    const list = Array.isArray(items) ? items : [];
+    if (!list.length) return { ok: true, moved: [], skipped: [], failed: [], canvasChanged: 0, syncedToDrive: false, hadUnrelatedStructure: false };
+
+    const parentPath = typeof canvasFile.parent?.path === "string" && canvasFile.parent.path !== "/"
+      ? canvasFile.parent.path.replace(/^\/+|\/+$/g, "")
+      : "";
+    const targetDir = String(canvasDir || parentPath || (canvasFile.path.includes("/") ? canvasFile.path.slice(0, canvasFile.path.lastIndexOf("/")) : ""))
+      .replace(/^\/+|\/+$/g, "");
+    const localRoot = String(this.vaultConfig?.localVaultRoot || "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+    if (!targetDir || (localRoot && targetDir.normalize("NFC") === localRoot.normalize("NFC"))) {
+      return { ok: false, error: "canvas_in_root" };
+    }
+    if (this._isReservedCanvasMovePath(targetDir)) return { ok: false, error: "reserved_target" };
+
+    const MAX_PENDING_MOVES = 200;
+    const existingPendingIds = new Set((this.pendingDriveMoves || []).map(m => m?.fileId).filter(Boolean));
+    const newTrackedIds = new Set();
+    for (const item of list) {
+      const from = item?.exactFrom || item?.from;
+      const base = from ? this.driveFilesLookup?.(from) : null;
+      const fid = item?.fileId || (base && base.kind !== "platform" && base.fileId && base.userId === this.vaultConfig?.pairedUserId && this.isPathInDriveRoot(from) ? base.fileId : null);
+      if (fid && !existingPendingIds.has(fid)) newTrackedIds.add(fid);
+    }
+    const existingCount = (this.pendingDriveMoves || []).length;
+    if (existingCount + newTrackedIds.size > MAX_PENDING_MOVES) {
+      return {
+        ok: false,
+        error: "move_queue_full",
+        limit: MAX_PENDING_MOVES,
+        available: Math.max(0, MAX_PENDING_MOVES - existingCount),
+      };
+    }
+
+    const vault = this.app?.vault;
+    const rename = this.app?.fileManager?.renameFile?.bind(this.app.fileManager)
+      ?? vault?.rename?.bind(vault);
+    if (typeof rename !== "function") return { ok: false, error: "rename_unavailable" };
+
+    const nfcKey = (s) => String(s || "").normalize("NFC").toLowerCase();
+    const targetDirKey = nfcKey(targetDir);
+    const hasCollisionInTarget = (destPath) => {
+      if (vault.getAbstractFileByPath?.(destPath)) return true;
+      const destKey = nfcKey(destPath);
+      const entries = typeof vault.getAllLoadedFiles === "function" ? vault.getAllLoadedFiles() : (vault.getFiles?.() || []);
+      for (const e of entries) {
+        const ep = e?.path;
+        if (!ep) continue;
+        const dir = ep.includes("/") ? ep.slice(0, ep.lastIndexOf("/")) : "";
+        if (nfcKey(dir) === targetDirKey && nfcKey(ep) === destKey) return true;
+      }
+      return false;
+    };
+
+    const moved = [];
+    const skipped = [];
+    const failed = [];
+    const movedPairs = [];
+    let canvasChanged = 0;
+    let writtenCanvasText = null;
+    const willTrySyncDrive = Boolean(syncToDrive && this.vaultConfig?.deviceToken && this._canWriteDriveVault());
+
+    this._canvasMoveBusy = true;
+    try {
+      const openView = this.noteView?.(canvasFile);
+      if (typeof openView?.save === "function") {
+        await openView.save().catch(() => {});
+      }
+      const targetFolder = vault.getAbstractFileByPath?.(targetDir);
+      if (!(targetFolder instanceof TFolder)) {
+        return { ok: false, error: "target_missing" };
+      }
+
+      for (let i = 0; i < list.length; i++) {
+        if (!this.alive) break;
+        const item = list[i];
+        const from = item?.exactFrom || item?.from;
+        if (!from || typeof from !== "string") continue;
+        const tf = vault.getAbstractFileByPath?.(from);
+        if (!(tf instanceof TFile)) {
+          skipped.push({ from, reason: "missing" });
+          continue;
+        }
+        const to = item?.exactTo || `${targetDir}/${tf.name || from.split("/").pop()}`;
+        if (nfcKey(from) === nfcKey(to) || nfcKey(from) === nfcKey(canvasFile.path)) {
+          skipped.push({ from, reason: "already_in_folder" });
+          continue;
+        }
+        if (this._isReservedCanvasMovePath(from)) {
+          skipped.push({ from, reason: "reserved" });
+          continue;
+        }
+        if (this.liveSession?.file?.path === from || this.isDrivePushInFlight?.(from) || this.priorityCanvasJobs?.has?.(from)) {
+          skipped.push({ from, reason: "busy" });
+          continue;
+        }
+        if (hasCollisionInTarget(to)) {
+          skipped.push({ from, reason: "collision_target" });
+          continue;
+        }
+        try { onProgress?.(i + 1, list.length, item); } catch {}
+        const baseBefore = this.driveFilesLookup?.(from) || null;
+        const trackedId = item?.fileId || (
+          baseBefore && baseBefore.kind !== "platform" && baseBefore.fileId &&
+          baseBefore.userId === this.vaultConfig?.pairedUserId &&
+          this.isPathInDriveRoot(from) ? baseBefore.fileId : null
+        );
+        try {
+          await rename(tf, to);
+          moved.push({ from, to, fileId: trackedId });
+          movedPairs.push([from, to]);
+          const nfcFrom = from.normalize("NFC");
+          if (nfcFrom !== from) movedPairs.push([nfcFrom, to]);
+        } catch (err) {
+          failed.push({ from, to, reason: err?.message || "rename_failed" });
+        }
+      }
+
+      if (moved.length > 0 && this.alive) {
+        const ambig = new Set();
+        const nameCounts = new Map();
+        const stemCounts = new Map();
+        for (const f of (vault.getFiles?.() || [])) {
+          if (!(f instanceof TFile) || !f.path || isSyncArchivePath(f.path)) continue;
+          const nk = nfcKey(f.name || f.path.split("/").pop());
+          if (nk) nameCounts.set(nk, (nameCounts.get(nk) || 0) + 1);
+          if (/\.md$/i.test(f.path)) {
+            const sk = nfcKey(f.basename || (f.name || "").replace(/\.md$/i, ""));
+            if (sk) stemCounts.set(sk, (stemCounts.get(sk) || 0) + 1);
+          }
+        }
+        for (const [k, c] of nameCounts) if (c > 1) ambig.add(k);
+        for (const [k, c] of stemCounts) if (c > 1) ambig.add(k);
+
+        const rewrite = (current) => {
+          const next = FC_CANVAS_SYNC.applyCanvasFileMoves(current, movedPairs, {
+            canvasDir: targetDir,
+            ambiguousBasenames: ambig,
+          });
+          canvasChanged = next.changed;
+          if (next.changed > 0) writtenCanvasText = next.text;
+          return next.text;
+        };
+        let canvasRewriteError = null;
+        try {
+          if (typeof vault.process === "function") {
+            await vault.process(canvasFile, rewrite);
+          } else if (typeof vault.read === "function" && typeof vault.modify === "function") {
+            const cur = await vault.read(canvasFile);
+            const next = rewrite(cur);
+            if (canvasChanged > 0) await vault.modify(canvasFile, next);
+          }
+        } catch (err) {
+          canvasRewriteError = err?.message || "canvas_rewrite_failed";
+          failed.push({ from: canvasFile.path, to: canvasFile.path, reason: canvasRewriteError });
+        }
+
+        if (canvasChanged > 0 && writtenCanvasText) {
+          const liveView = this.noteView?.(canvasFile);
+          const liveCanvas = liveView?.canvas;
+          if (liveCanvas && typeof liveCanvas.getData === "function") {
+            try {
+              const curMem = liveCanvas.getData();
+              const curMemText = curMem && typeof curMem === "object" ? JSON.stringify(curMem, null, 2) + "\n" : "";
+              const sameMem = curMemText && FC_CANVAS_SYNC.canvasContentEquals(curMemText, writtenCanvasText, { stripMediaUrl: true, ignoreOrder: true });
+              if (!sameMem) {
+                const parsedNext = FC_CANVAS_SYNC.readCanvas(writtenCanvasText);
+                if (parsedNext) {
+                  const savedTx = liveCanvas.tx;
+                  const savedTy = liveCanvas.ty;
+                  const savedZoom = liveCanvas.tZoom;
+                  if (typeof liveCanvas.importData === "function") liveCanvas.importData(parsedNext, true);
+                  else if (typeof liveView?.setViewData === "function") liveView.setViewData(writtenCanvasText, false);
+                  else liveCanvas.setData?.(parsedNext);
+                  if (liveView && typeof liveView === "object" && "data" in liveView) liveView.data = writtenCanvasText;
+                  if (Number.isFinite(savedTx) && Number.isFinite(savedTy) && Number.isFinite(savedZoom)) {
+                    if (typeof liveCanvas.setViewport === "function") liveCanvas.setViewport(savedTx, savedTy, savedZoom);
+                    else { liveCanvas.tx = savedTx; liveCanvas.ty = savedTy; liveCanvas.tZoom = savedZoom; }
+                  }
+                }
+              }
+            } catch {}
+          }
+          const willPushNow = Boolean(willTrySyncDrive && moved.some(m => Boolean(m.fileId)) && !this._hasUnrelatedPendingStructure());
+          if (willPushNow && this.liveSession?.isCanvas && this.liveSession.file === canvasFile) {
+            this.liveSession.lastObservedCanvasText = this.observeCanvasViewSnapshot?.(canvasFile, writtenCanvasText) ?? writtenCanvasText;
+          }
+        }
+        await this.persist?.().catch(() => {});
+      }
+    } finally {
+      this._canvasMoveBusy = false;
+    }
+
+    let syncedToDrive = false;
+    const hadUnrelatedStructure = this._hasUnrelatedPendingStructure();
+    if (moved.length > 0 && this.alive) {
+      this.renderFileExplorerBadges?.();
+      this.queuePublishCheck?.();
+      this.updateStatusBar?.();
+      this.refreshDockViews?.();
+      const movedTracked = moved.filter(m => Boolean(m.fileId)).length;
+      if (willTrySyncDrive && movedTracked > 0 && !hadUnrelatedStructure) {
+        try {
+          await this.pushStructureChangesToDrive();
+          syncedToDrive = true;
+        } catch {}
+      }
+      if (!syncedToDrive) this.scheduleStructurePrompt?.();
+      if (canvasChanged > 0 && this.liveSession?.isCanvas && this.liveSession.file === canvasFile) {
+        this.liveSession.canvasPendingEdit = true;
+        this.liveSession.lastTypedAt = Date.now();
+        this.queueLiveCheck?.(this.liveSession, 250);
+      }
+      if (this.driveResyncQueued && !syncedToDrive) {
+        this.driveResyncQueued = false;
+        this.scheduleDriveSync?.(canvasFile.path);
+      }
+    } else if (this.driveResyncQueued && this.alive) {
+      this.driveResyncQueued = false;
+      this.scheduleDriveSync?.();
+    }
+
+    return { ok: true, moved, skipped, failed, canvasChanged, syncedToDrive, hadUnrelatedStructure };
+  }
+
+  async openMoveCanvasFilesModal(canvasFile) {
+    if (!this.alive || !(canvasFile instanceof TFile) || canvasFile.extension?.toLowerCase?.() !== "canvas") {
+      new Notice("Відкрийте файл Canvas (.canvas), щоб перенести його файли.");
+      return { ok: false, error: "not_canvas" };
+    }
+    if (this._isCanvasMoveSyncBusy()) {
+      new Notice("Зараз триває синхронізація або збереження. Спробуйте за кілька секунд.");
+      return { ok: false, error: "sync_busy" };
+    }
+    const plan = await this.buildCanvasFolderMovePlan(canvasFile);
+    if (!plan.ok) {
+      if (plan.error === "canvas_in_root") {
+        new Notice("Цей Canvas лежить у корені Vault — спочатку перемістіть його в окрему папку.", 5500);
+      } else if (plan.error === "reserved_target") {
+        new Notice("Для службових і архівних папок перенесення вимкнено.");
+      } else {
+        new Notice("Canvas пошкоджений: не вдалося прочитати вузли.");
+      }
+      return plan;
+    }
+    if (!plan.movable.length && !plan.blocked.length && !plan.missing.length) {
+      new Notice(
+        plan.alreadyInFolder.length
+          ? "Усі файли цього Canvas уже знаходяться в його папці."
+          : "У цьому Canvas немає прикріплених файлів.",
+      );
+      return { ok: true, noop: true, plan };
+    }
+
+    const reasonLabels = {
+      reserved: "Службова папка або шаблон",
+      platform: "Синхронізована сторінка сайту",
+      cross_root: "Інша зона синхронізації Drive",
+      read_only: "Лише перегляд",
+      busy: "Зараз синхронізується або відкритий у Live Edit",
+      pending_delete: "У черзі на видалення",
+      collision_target: "Файл із такою назвою вже є в папці",
+      collision_batch: "Кілька файлів з однаковою назвою",
+    };
+    const pluralFiles = (n) => {
+      const m10 = n % 10;
+      const m100 = n % 100;
+      if (m10 === 1 && m100 !== 11) return `${n} файл`;
+      if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return `${n} файли`;
+      return `${n} файлів`;
+    };
+
+    this.dialog?.close();
+    const modal = new Modal(this.app);
+    this.dialog = modal;
+    modal.modalEl.addClass("fc-relink-modal", "fc-canvas-move-modal");
+    modal.titleEl.setText("Перенести файли в папку Canvas");
+    const body = modal.contentEl.createDiv({ cls: "fc-relink fc-canvas-move" });
+    body.createEl("p", {
+      cls: "fc-relink-lead",
+      text: `${canvasFile.basename} · цільова папка «${plan.canvasDir}»`,
+    });
+
+    const stats = body.createDiv({ cls: "fc-relink-stats" });
+    for (const [label, value] of [
+      ["До переносу", plan.movable.length],
+      ["Уже в папці", plan.alreadyInFolder.length],
+      ["Пропущено", plan.blocked.length + plan.missing.length],
+    ]) {
+      const cell = stats.createDiv({ cls: "fc-relink-stat" });
+      cell.createSpan({ cls: "fc-relink-stat-label", text: label });
+      cell.createSpan({ cls: "fc-relink-stat-value", text: String(value) });
+    }
+
+    const warnings = [];
+    if (!plan.alwaysUpdateLinks) {
+      warnings.push("Автооновлення посилань Obsidian вимкнено — після переносу перевірте посилання в нотатках.");
+    }
+    const hasUnrelated = this._hasUnrelatedPendingStructure();
+    if (plan.isPaired && plan.canWriteDrive && hasUnrelated) {
+      warnings.push("У черзі вже є непідтверджені видалення або зміни папок — після переносу підтвердьте їх у панелі синхронізації.");
+    }
+    for (const msg of warnings) {
+      body.createDiv({ cls: "fc-canvas-move-warn", text: msg });
+    }
+    const capWarn = body.createDiv({ cls: "fc-canvas-move-warn fc-canvas-move-cap-warn" });
+    capWarn.hidden = true;
+
+    const selected = new Set(plan.movable.filter(item => item.defaultSelected).map(item => item.exactFrom));
+    const checkboxes = new Map();
+    const existingPendingIds = new Set((this.pendingDriveMoves || []).map(m => m?.fileId).filter(Boolean));
+    const existingPendingCount = (this.pendingDriveMoves || []).length;
+    const MAX_PENDING_MOVES = 200;
+
+    if (plan.movable.length > 0) {
+      const rootSafeCount = plan.movable.filter(i => i.fromRoot && i.defaultSelected).length;
+      const safeCount = plan.movable.filter(i => i.defaultSelected).length;
+      if (plan.movable.length > 1 || (rootSafeCount > 0 && rootSafeCount < plan.movable.length)) {
+        const filters = body.createDiv({ cls: "fc-canvas-move-filters" });
+        const addFilterBtn = (text, predicate) => {
+          const btn = filters.createEl("button", { cls: "fc-canvas-move-filter", text, attr: { type: "button" } });
+          btn.addEventListener("click", () => {
+            selected.clear();
+            for (const item of plan.movable) {
+              const on = Boolean(predicate(item));
+              if (on) selected.add(item.exactFrom);
+              const cb = checkboxes.get(item.exactFrom);
+              if (cb) cb.checked = on;
+            }
+            syncUi();
+          });
+        };
+        if (rootSafeCount > 0 && rootSafeCount < plan.movable.length) {
+          addFilterBtn(`Лише з кореня (${rootSafeCount})`, i => i.fromRoot && i.defaultSelected);
+        }
+        if (safeCount > 0 && safeCount < plan.movable.length) {
+          addFilterBtn(`Безпечні (${safeCount})`, i => i.defaultSelected);
+        }
+        addFilterBtn(`Обрати всі (${plan.movable.length})`, () => true);
+        addFilterBtn("Зняти вибір", () => false);
+      }
+
+      const list = body.createDiv({ cls: "fc-relink-list fc-canvas-move-list" });
+      for (const item of plan.movable) {
+        const row = list.createEl("label", { cls: "fc-relink-row fc-canvas-move-row" });
+        const cb = row.createEl("input", { cls: "fc-canvas-move-check", attr: { type: "checkbox" } });
+        cb.checked = selected.has(item.exactFrom);
+        checkboxes.set(item.exactFrom, cb);
+        const info = row.createDiv({ cls: "fc-canvas-move-info" });
+        const head = info.createDiv({ cls: "fc-canvas-move-head" });
+        head.createSpan({ cls: "fc-relink-name", text: item.name });
+        const tags = [];
+        if (item.fromRoot) tags.push({ text: "У корені", cls: "is-root" });
+        if (item.refCount > 0) {
+          const refLabel = (item.refCount % 10 === 1 && item.refCount % 100 !== 11)
+            ? `Ще в ${item.refCount} файлі`
+            : `Ще в ${item.refCount} файлах`;
+          tags.push({ text: refLabel, cls: "is-shared" });
+        }
+        if (item.kind === "link") tags.push({ text: "Посилання з тексту", cls: "is-muted" });
+        for (const tag of tags) {
+          head.createSpan({ cls: `fc-canvas-move-tag ${tag.cls}`, text: tag.text });
+        }
+        info.createDiv({
+          cls: "fc-relink-path",
+          text: `${item.fromRoot ? "Корінь" : item.srcDir} → ${plan.canvasDir}`,
+          attr: { title: `${item.exactFrom} → ${item.exactTo}` },
+        });
+        cb.addEventListener("change", () => {
+          if (cb.checked) selected.add(item.exactFrom);
+          else selected.delete(item.exactFrom);
+          syncUi();
+        });
+      }
+    }
+
+    if (plan.blocked.length > 0) {
+      const details = body.createEl("details", { cls: "fc-canvas-move-details" });
+      if (!plan.movable.length) details.open = true;
+      details.createEl("summary", { cls: "fc-canvas-move-summary", text: `Пропущено (${plan.blocked.length})` });
+      const list = details.createDiv({ cls: "fc-relink-list" });
+      for (const row of plan.blocked) {
+        const el = list.createDiv({ cls: "fc-relink-row" });
+        el.createDiv({ cls: "fc-relink-name", text: row.name });
+        el.createDiv({ cls: "fc-relink-path", text: reasonLabels[row.reason] || row.reason });
+        el.createDiv({ cls: "fc-relink-path is-muted", text: row.from });
+      }
+    }
+
+    if (plan.missing.length > 0) {
+      const details = body.createEl("details", { cls: "fc-canvas-move-details" });
+      if (!plan.movable.length) details.open = true;
+      details.createEl("summary", { cls: "fc-canvas-move-summary", text: `Не знайдено у Vault (${plan.missing.length})` });
+      const list = details.createDiv({ cls: "fc-relink-list" });
+      for (const row of plan.missing) {
+        const el = list.createDiv({ cls: "fc-relink-row" });
+        el.createDiv({ cls: "fc-relink-name", text: row.name });
+        el.createDiv({ cls: "fc-relink-path is-muted", text: row.raw });
+      }
+      const relinkBtn = details.createEl("button", {
+        cls: "fc-canvas-move-relink",
+        text: "Перелінкувати медіа…",
+        attr: { type: "button" },
+      });
+      relinkBtn.addEventListener("click", () => {
+        modal.close();
+        void this.openCanvasRelink(canvasFile);
+      });
+    }
+
+    const canOfferSync = Boolean(plan.isPaired && plan.canWriteDrive && !hasUnrelated);
+    let syncCheckbox = null;
+    if (canOfferSync && plan.movable.some(i => Boolean(i.fileId))) {
+      const syncWrap = body.createEl("label", { cls: "fc-canvas-move-sync" });
+      syncCheckbox = syncWrap.createEl("input", { attr: { type: "checkbox" } });
+      syncCheckbox.checked = true;
+      syncWrap.createSpan({ text: "Одразу синхронізувати переміщення з Google Drive" });
+    }
+
+    const actions = body.createDiv({ cls: "fc-relink-actions" });
+    const cancel = actions.createEl("button", { text: "Скасувати", attr: { type: "button" } });
+    const apply = actions.createEl("button", { cls: "mod-cta fc-relink-apply", attr: { type: "button" } });
+
+    const countNewTracked = () => {
+      const ids = new Set();
+      for (const item of plan.movable) {
+        if (selected.has(item.exactFrom) && item.fileId && !existingPendingIds.has(item.fileId)) {
+          ids.add(item.fileId);
+        }
+      }
+      return ids.size;
+    };
+
+    const syncUi = () => {
+      const n = selected.size;
+      const newTracked = countNewTracked();
+      const overCap = existingPendingCount + newTracked > MAX_PENDING_MOVES;
+      if (overCap) {
+        const avail = Math.max(0, MAX_PENDING_MOVES - existingPendingCount);
+        capWarn.setText(`Ліміт черги переміщень — ${MAX_PENDING_MOVES} (вільно: ${avail}). Спочатку синхронізуйте поточні зміни структури або оберіть менше файлів.`);
+        capWarn.hidden = false;
+      } else {
+        capWarn.hidden = true;
+      }
+      apply.setText(n ? `Перенести ${pluralFiles(n)}` : "Немає файлів для переносу");
+      apply.disabled = !n || overCap;
+      if (syncCheckbox) {
+        const hasTracked = plan.movable.some(i => selected.has(i.exactFrom) && i.fileId);
+        syncCheckbox.disabled = !hasTracked;
+      }
+    };
+    syncUi();
+
+    let running = false;
+    cancel.addEventListener("click", () => { if (!running) modal.close(); });
+    apply.addEventListener("click", async () => {
+      if (running || !selected.size) return;
+      const chosen = plan.movable.filter(item => selected.has(item.exactFrom));
+      if (!chosen.length) return;
+      running = true;
+      apply.disabled = true;
+      cancel.disabled = true;
+      try {
+        const res = await this.executeMoveCanvasFiles(canvasFile, chosen, {
+          canvasDir: plan.canvasDir,
+          syncToDrive: Boolean(syncCheckbox?.checked && !syncCheckbox.disabled),
+          onProgress: (done, total) => apply.setText(`Переносимо ${done}/${total}…`),
+        });
+        if (!res.ok) {
+          running = false;
+          cancel.disabled = false;
+          syncUi();
+          if (res.error === "sync_busy") {
+            new Notice("Зараз триває синхронізація. Спробуйте за кілька секунд.");
+          } else if (res.error === "move_queue_full") {
+            new Notice(`Ліміт черги переміщень (${res.limit}). Спочатку синхронізуйте зміни структури.`);
+          } else {
+            new Notice("Не вдалося перенести файли в папку Canvas.");
+          }
+          return;
+        }
+        const parts = [`Перенесено ${pluralFiles(res.moved.length)} у «${plan.canvasDir}»`];
+        if (res.skipped.length) parts.push(`пропущено: ${res.skipped.length}`);
+        if (res.failed.length) parts.push(`помилок: ${res.failed.length}`);
+        if (res.syncedToDrive) parts.push("синхронізовано з Drive");
+        else if (res.moved.some(m => m.fileId) && res.hadUnrelatedStructure) parts.push("підтвердьте зміни структури в панелі синку");
+        new Notice(parts.join(" · "), 6000);
+        modal.close();
+      } catch (err) {
+        running = false;
+        cancel.disabled = false;
+        syncUi();
+        new Notice("Не вдалося перенести файли: " + (err?.message || "помилка запису"));
+      }
+    });
+    modal.onClose = () => {
+      if (this.dialog === modal) this.dialog = null;
+      modal.contentEl?.empty?.();
+    };
+    modal.open();
+    return { ok: true, plan, modal };
+  }
+
   enhanceGeneratedCanvasLeaves() {
     const leaves = this.app?.workspace?.getLeavesOfType?.("canvas") || [];
     for (const { view } of leaves) {
@@ -20166,6 +21025,24 @@ module.exports = class FlightClubMarkdown extends Plugin {
       view?.contentEl?.classList?.toggle("fc-generated-canvas", generated);
       const actionsEl = view?.containerEl?.querySelector?.(".view-actions")
         || view?.contentEl?.closest?.(".workspace-leaf-content")?.querySelector?.(".view-actions");
+      if (actionsEl && view?.file instanceof TFile && !actionsEl.querySelector("[data-fc-canvas-move-files-btn]")) {
+        const moveBtn = actionsEl.createEl("button", {
+          cls: "clickable-icon view-action fc-canvas-move-btn",
+          attr: {
+            type: "button",
+            "data-fc-canvas-move-files-btn": "1",
+            "aria-label": "Перенести всі файли в папку Canvas",
+            title: "Перенести всі файли в папку Canvas",
+          },
+        });
+        const moveSvg = fcUiIconSvg("folderInput", actionsEl.ownerDocument, 15);
+        if (moveSvg) moveBtn.append(moveSvg);
+        moveBtn.createSpan({ cls: "fc-canvas-move-label", text: "Файли в папку" });
+        moveBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          if (view?.file) void this.openMoveCanvasFilesModal(view.file);
+        });
+      }
       if (actionsEl && view?.file instanceof TFile && !actionsEl.querySelector("[data-fc-canvas-archive-btn]")) {
         const btn = actionsEl.createEl("button", {
           cls: "clickable-icon view-action fc-canvas-archive-btn",
@@ -20190,9 +21067,11 @@ module.exports = class FlightClubMarkdown extends Plugin {
   teardownNativeGraphOverlays() {
     for (const { view } of this.app?.workspace?.getLeavesOfType?.("canvas") || []) {
       view?.contentEl?.classList?.remove("fc-generated-canvas");
-      const btn = view?.containerEl?.querySelector?.("[data-fc-canvas-archive-btn]")
-        || view?.contentEl?.closest?.(".workspace-leaf-content")?.querySelector?.("[data-fc-canvas-archive-btn]");
-      try { btn?.remove?.(); } catch {}
+      for (const sel of ["[data-fc-canvas-archive-btn]", "[data-fc-canvas-move-files-btn]"]) {
+        const btn = view?.containerEl?.querySelector?.(sel)
+          || view?.contentEl?.closest?.(".workspace-leaf-content")?.querySelector?.(sel);
+        try { btn?.remove?.(); } catch {}
+      }
     }
     for (const { view } of this.app?.workspace?.getLeavesOfType?.("empty") || []) {
       const box = view?.contentEl?.querySelector?.("[data-fc-newtab-actions]")
@@ -20650,7 +21529,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
     const modal = new Modal(this.app);
     this.dialog = modal;
     modal.onOpen = () => {
-      modal.modalEl?.classList?.add?.("fc-daily-modal-shell");
+      modal.modalEl?.classList?.add?.("fc-modal", "fc-daily-modal-shell");
       modal.titleEl?.setText?.("Daily Note");
       fcRenderDailyCalendar(modal.contentEl, {
         plugin: this,
@@ -20689,6 +21568,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
   openTaskDatePicker(onPick) {
     const modal = new Modal(this.app);
     modal.onOpen = () => {
+      modal.modalEl?.addClass?.("fc-modal");
       modal.titleEl?.setText?.("Дедлайн задачі");
       const root = modal.contentEl.createDiv({ cls: "fc-task-date-picker", attr: { "data-fc-task-date-picker": "" } });
       const input = root.createEl("input", { attr: { type: "date", "aria-label": "Дата дедлайну" } });
@@ -20732,7 +21612,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
     const modal = new Modal(this.app);
     this.dialog = modal;
     modal.onOpen = async () => {
-      modal.modalEl?.classList?.add?.("fc-modal-tall", "fc-bases-modal-shell");
+      modal.modalEl?.classList?.add?.("fc-modal", "fc-modal-tall", "fc-bases-modal-shell");
       modal.titleEl?.setText?.("Бази Vault");
       const root = modal.contentEl.createDiv({ cls: "fc-bases-modal", attr: { "data-fc-bases-modal": "" } });
       if (!baseFiles.length) {
@@ -20971,7 +21851,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
     const modal = new Modal(this.app);
     this.dialog = modal;
     modal.onOpen = () => {
-      modal.modalEl?.classList?.add?.("fc-modal-tall", "fc-tpl-modal-shell");
+      modal.modalEl?.classList?.add?.("fc-modal", "fc-modal-tall", "fc-tpl-modal-shell");
       modal.titleEl?.setText?.("Створити файл з шаблона");
       const root = modal.contentEl.createDiv({ cls: "fc-tpl-modal", attr: { "data-fc-template-modal": "" } });
       if (!templates.length) {
@@ -22172,6 +23052,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       const modal = new Modal(plugin.app);
       plugin.dialog = modal;
       modal.onOpen = () => {
+        modal.modalEl?.addClass?.("fc-modal");
         modal.titleEl?.setText?.("Створити проєкт");
         const root = modal.contentEl.createDiv({ cls: "fc-proj-create-modal", attr: { "data-fc-create-project-modal": "" } });
         const dirField = root.createEl("label", { cls: "fc-deck-field" });
@@ -25330,7 +26211,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
     const modal = new Modal(this.app);
     this.dialog = modal;
     let ctrl = null;
-    modal.modalEl?.classList?.add?.("fc-zgraph-modal");
+    modal.modalEl?.classList?.add?.("fc-modal", "fc-zgraph-modal");
     modal.onOpen = () => {
       modal.titleEl.setText("Gantt Chart");
       ctrl = this.renderGraphInsights(modal.contentEl, {
@@ -25923,6 +26804,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       ["refreshOnStartup", "Синхронізувати при запуску Obsidian"],
       ["quietSyncNotices", "Приглушити спливаючі сповіщення фонової синхронізації"],
       ["enforceSameFolderAttachments", "Вкладення у ту саму папку, що й поточна нотатка (./)"],
+      ["enforceSameFolderCanvas", "Нові Canvas і файли з Canvas у тій самій папці"],
       ["importPages", "Імпортувати доступні сторінки бази знань /m/"],
       ["importPhotos", "Завантажувати фото майна"],
     ]) {
@@ -25944,6 +26826,10 @@ module.exports = class FlightClubMarkdown extends Plugin {
           if (key === "enforceSameFolderAttachments" && checkbox.checked) {
             this.ensureAttachmentSameFolder({ force: true });
             new Notice("Налаштування Obsidian оновлено: нові вкладення зберігаються в тій самій папці (./).");
+          }
+          if (key === "enforceSameFolderCanvas" && checkbox.checked) {
+            await this.ensureCanvasSameFolder({ force: true });
+            new Notice("Налаштування Obsidian оновлено: нові Canvas і файли зберігаються в поточній папці.");
           }
           this.refreshDockViews();
         } catch {
@@ -30574,6 +31460,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
     const modal = new Modal(this.app);
     this.dialog = modal;
     modal.onOpen = () => {
+      modal.modalEl?.addClass?.("fc-modal");
       modal.titleEl.setText(title);
       const form = modal.contentEl.createEl("form", { cls: "flightclub-markdown-form" });
       form.createEl("p", { text: description });
@@ -30818,9 +31705,11 @@ module.exports = class FlightClubMarkdown extends Plugin {
       }
       changed = true;
     }
-    if (changed) this.renderFileExplorerBadges();
-    this.queuePublishCheck();
-    if (changed) void this.persist().catch(() => new Notice("Не вдалося зберегти прив’язку FlightClub."));
+    if (!this._canvasMoveBusy) {
+      if (changed) this.renderFileExplorerBadges();
+      this.queuePublishCheck();
+      if (changed) void this.persist().catch(() => new Notice("Не вдалося зберегти прив’язку FlightClub."));
+    }
   }
 
   persist() {

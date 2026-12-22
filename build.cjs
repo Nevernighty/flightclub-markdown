@@ -27,7 +27,7 @@ const yamlProps = input("yaml-properties.cjs");
 const canvasSync = input("canvas-sync.cjs");
 const drive = input("drive-client.cjs");
 const bundled = [
-  "const [FC_TREE_SYNC, FC_DRIVE_SYNC, FC_YAML_PROPS] = (() => {",
+  "const [FC_TREE_SYNC, FC_DRIVE_SYNC, FC_YAML_PROPS, FC_CANVAS_SYNC] = (() => {",
   "const modules = new Map();",
   "const localReq = (id) => {",
   "  if (modules.has(id)) return modules.get(id);",
@@ -42,7 +42,7 @@ const bundled = [
   "def(['./sync-plan.cjs'], (module, require) => {\n" + planner + "\n});",
   "def(['./platform-note.cjs'], (module, require) => {\n" + platformNote + "\n});",
   "const yamlProps = def(['./yaml-properties.cjs'], (module, require) => {\n" + yamlProps + "\n});",
-  "def(['./canvas-sync.cjs'], (module, require) => {\n" + canvasSync + "\n});",
+  "const canvasSyncMod = def(['./canvas-sync.cjs'], (module, require) => {\n" + canvasSync + "\n});",
   "def(['./paths.cjs', './sync/paths.cjs'], (module, require) => {\n" + syncPaths + "\n});",
   "def(['./transport.cjs', './sync/transport.cjs'], (module, require) => {\n" + syncTransport + "\n});",
   "def(['./leases.cjs', './sync/leases.cjs'], (module, require) => {\n" + syncLeases + "\n});",
@@ -51,7 +51,7 @@ const bundled = [
   "def(['./root-migration.cjs', './sync/root-migration.cjs'], (module, require) => {\n" + syncRootMigration + "\n});",
   "const treeSync = def(['./sync-client.cjs'], (module, require) => {\n" + client + "\n});",
   "const driveSync = def(['./drive-client.cjs'], (module, require) => {\n" + drive + "\n});",
-  "return [treeSync, driveSync, yamlProps];",
+  "return [treeSync, driveSync, yamlProps, canvasSyncMod];",
   "})();",
 ].join("\n");
 

@@ -4,6 +4,8 @@
    ============================================================================ */
 
 /* ── 1. Design Tokens & Keyframes ──────────────────────────────────────────── */
+body,
+.fc-modal,
 .fc-hub-wrap,
 .fc-settings-wrap,
 .fc-live-banner,
@@ -17,7 +19,18 @@
 .fc-mention-panel,
 .fc-update-details,
 .fc-relink-modal,
-.fc-live-reenable-modal {
+.fc-live-reenable-modal,
+.fc-root-migration-modal,
+.fc-rename-folder-modal,
+.fc-task-create-modal,
+.fc-proj-create-modal,
+.fc-graph-cfg-modal,
+.fc-daily-modal-shell,
+.fc-task-date-picker,
+.fc-bases-modal,
+.fc-tpl-modal,
+.fc-zgraph-modal,
+.flightclub-markdown-form {
   --fc-bg-base: var(--background-primary);
   --fc-bg-surface: var(--background-secondary);
   --fc-bg-subtle: color-mix(in srgb, var(--background-secondary) 72%, var(--background-primary));
@@ -682,10 +695,10 @@ body .fc-sync-metric.fc-sync-metric {
   min-height: 32px;
   padding: 5px 8px;
   margin: 0;
-  border-radius: var(--fc-r-md);
-  border: 1px solid var(--fc-line);
-  background: var(--fc-bg-surface);
-  color: var(--fc-text);
+  border-radius: var(--fc-r-md, 6px);
+  border: 1px solid var(--fc-line, var(--background-modifier-border));
+  background: var(--fc-bg-surface, var(--background-secondary));
+  color: var(--fc-text, var(--text-normal));
   font-size: 11.5px;
   font-weight: 600;
   line-height: 1.25;
@@ -701,8 +714,8 @@ body .fc-deck-btn.fc-deck-btn:hover:not(:disabled),
 body .fc-entity-pill.fc-entity-pill:hover:not(:disabled),
 body .fc-role-pill.fc-role-pill:hover:not(:disabled),
 body .fc-sync-metric.fc-sync-metric:hover:not(:disabled) {
-  border-color: var(--fc-line-strong);
-  background: var(--fc-bg-hover);
+  border-color: var(--fc-line-strong, var(--background-modifier-border-hover, var(--text-muted)));
+  background: var(--fc-bg-hover, var(--background-modifier-hover));
 }
 
 body .fc-deck-btn.fc-deck-btn:disabled {
@@ -710,24 +723,52 @@ body .fc-deck-btn.fc-deck-btn:disabled {
   cursor: not-allowed;
 }
 
-body button.mod-cta.mod-cta,
-body .fc-deck-btn.mod-cta.mod-cta {
-  background: var(--fc-accent);
-  border-color: var(--fc-accent);
+body .fc-deck-btn.mod-cta.mod-cta,
+body .fc-modal button.mod-cta.mod-cta,
+body .fc-hub-wrap button.mod-cta.mod-cta,
+body .fc-settings-wrap button.mod-cta.mod-cta,
+body .fc-sync-review button.mod-cta.mod-cta,
+body .fc-conflict-modal button.mod-cta.mod-cta,
+body .fc-update-dialog button.mod-cta.mod-cta,
+body .fc-structure-modal button.mod-cta.mod-cta,
+body .fc-team-plugins-modal button.mod-cta.mod-cta,
+body .fc-event-publish-modal button.mod-cta.mod-cta,
+body .fc-relink-modal button.mod-cta.mod-cta,
+body .fc-live-reenable-modal button.mod-cta.mod-cta,
+body .fc-root-migration-modal button.mod-cta.mod-cta,
+body .fc-rename-folder-modal button.mod-cta.mod-cta,
+body .fc-task-date-picker button.mod-cta.mod-cta,
+body .flightclub-markdown-form button.mod-cta.mod-cta {
+  background: var(--fc-accent, #ed2939);
+  border-color: var(--fc-accent, #ed2939);
   color: #ffffff;
   font-weight: 700;
 }
 
-body button.mod-cta.mod-cta:hover:not(:disabled),
-body .fc-deck-btn.mod-cta.mod-cta:hover:not(:disabled) {
-  background: var(--fc-accent-hover);
-  border-color: var(--fc-accent-hover);
+body .fc-deck-btn.mod-cta.mod-cta:hover:not(:disabled),
+body .fc-modal button.mod-cta.mod-cta:hover:not(:disabled),
+body .fc-hub-wrap button.mod-cta.mod-cta:hover:not(:disabled),
+body .fc-settings-wrap button.mod-cta.mod-cta:hover:not(:disabled),
+body .fc-sync-review button.mod-cta.mod-cta:hover:not(:disabled),
+body .fc-conflict-modal button.mod-cta.mod-cta:hover:not(:disabled),
+body .fc-update-dialog button.mod-cta.mod-cta:hover:not(:disabled),
+body .fc-structure-modal button.mod-cta.mod-cta:hover:not(:disabled),
+body .fc-team-plugins-modal button.mod-cta.mod-cta:hover:not(:disabled),
+body .fc-event-publish-modal button.mod-cta.mod-cta:hover:not(:disabled),
+body .fc-relink-modal button.mod-cta.mod-cta:hover:not(:disabled),
+body .fc-live-reenable-modal button.mod-cta.mod-cta:hover:not(:disabled),
+body .fc-root-migration-modal button.mod-cta.mod-cta:hover:not(:disabled),
+body .fc-rename-folder-modal button.mod-cta.mod-cta:hover:not(:disabled),
+body .fc-task-date-picker button.mod-cta.mod-cta:hover:not(:disabled),
+body .flightclub-markdown-form button.mod-cta.mod-cta:hover:not(:disabled) {
+  background: var(--fc-accent-hover, #d41e2e);
+  border-color: var(--fc-accent-hover, #d41e2e);
 }
 
 body .fc-deck-btn.mod-warning.mod-warning {
-  background: var(--fc-warn-soft);
-  border-color: var(--fc-warn-line);
-  color: var(--fc-text);
+  background: var(--fc-warn-soft, rgba(245, 158, 11, 0.14));
+  border-color: var(--fc-warn-line, rgba(245, 158, 11, 0.45));
+  color: var(--fc-text, var(--text-normal));
 }
 
 body .fc-entity-pill.fc-entity-pill.is-active,
@@ -6934,22 +6975,23 @@ body .fc-zgraph-menu-item.fc-zgraph-menu-item {
   cursor: pointer;
 }
 body .fc-zgraph-menu-item.fc-zgraph-menu-item:hover {
-  background: rgba(255, 255, 255, 0.06);
-  border-color: rgba(255, 255, 255, 0.08);
+  background: var(--fc-bg-hover, var(--background-modifier-hover));
+  border-color: var(--fc-line, var(--background-modifier-border));
 }
 body .fc-zgraph-menu-item.fc-zgraph-menu-item.is-active {
-  background: rgba(237, 41, 57, 0.14);
-  border-color: rgba(237, 41, 57, 0.4);
-  color: #ffffff;
+  background: var(--fc-accent-soft, rgba(237, 41, 57, 0.14));
+  border-color: var(--fc-accent-line, rgba(237, 41, 57, 0.4));
+  color: var(--fc-text, var(--text-normal));
   font-weight: 600;
 }
 body .fc-zgraph-menu-item.fc-zgraph-menu-item-accent {
-  color: #FCA5A5;
-  border-color: rgba(237, 41, 57, 0.28);
-  background: rgba(237, 41, 57, 0.08);
+  color: var(--fc-accent, #ed2939);
+  border-color: var(--fc-accent-line, rgba(237, 41, 57, 0.28));
+  background: var(--fc-accent-soft, rgba(237, 41, 57, 0.08));
 }
 body .fc-zgraph-menu-item.fc-zgraph-menu-item-accent:hover {
-  background: rgba(237, 41, 57, 0.18);
+  background: var(--fc-accent, #ed2939);
+  border-color: var(--fc-accent, #ed2939);
   color: #ffffff;
 }
 
@@ -7240,15 +7282,15 @@ body .fc-tpl-modal .fc-conflict-actions button.fc-deck-btn {
   min-height: 38px;
   padding: 8px 14px;
   border-radius: 6px;
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  background: rgba(255, 255, 255, 0.05);
-  color: var(--text-normal, #F4F6F9);
+  border: 1px solid var(--fc-line, var(--background-modifier-border));
+  background: var(--fc-bg-surface, var(--background-secondary));
+  color: var(--fc-text, var(--text-normal));
   font-size: 13px;
   font-weight: 600;
   justify-content: center;
 }
 body .fc-tpl-modal .fc-conflict-actions button.fc-deck-btn:hover {
-  background: rgba(255, 255, 255, 0.09);
+  background: var(--fc-bg-hover, var(--background-modifier-hover));
 }
 body .fc-tpl-modal .fc-conflict-actions button.mod-cta {
   background: #ED2939;
@@ -7382,11 +7424,22 @@ body .fc-sync-stall-banner .fc-row-action-btn.fc-row-action-btn {
 .fc-migration-summary {
   margin: 6px 0 10px;
   padding: 8px 0;
-  border-top: 1px solid var(--fc-line);
-  border-bottom: 1px solid var(--fc-line);
+  border-top: 1px solid var(--fc-line, var(--background-modifier-border));
+  border-bottom: 1px solid var(--fc-line, var(--background-modifier-border));
   font-size: 12px;
   line-height: 1.5;
-  color: var(--fc-text);
+  color: var(--fc-text, var(--text-normal));
+}
+.fc-root-migration-modal .fc-deck-grid,
+.fc-rename-folder-modal .fc-deck-grid {
+  margin-top: 12px;
+  gap: 8px;
+}
+body .fc-root-migration-modal .fc-deck-btn.fc-deck-btn,
+body .fc-rename-folder-modal .fc-deck-btn.fc-deck-btn {
+  min-height: 36px;
+  padding: 8px 14px;
+  font-size: 13px;
 }
 body .fc-safety-gate-banner .fc-deck-btn.fc-deck-btn,
 body .fc-root-migrate-banner .fc-deck-btn.fc-deck-btn {
@@ -7395,10 +7448,14 @@ body .fc-root-migrate-banner .fc-deck-btn.fc-deck-btn {
 @media (max-width: 600px), (pointer: coarse) {
   body .fc-sync-stall-banner .fc-row-action-btn.fc-row-action-btn,
   body .fc-safety-gate-banner .fc-deck-btn.fc-deck-btn,
-  body .fc-root-migrate-banner .fc-deck-btn.fc-deck-btn {
+  body .fc-root-migrate-banner .fc-deck-btn.fc-deck-btn,
+  body .fc-root-migration-modal .fc-deck-btn.fc-deck-btn,
+  body .fc-rename-folder-modal .fc-deck-btn.fc-deck-btn {
     min-height: 44px;
   }
-  .fc-safety-gate-actions {
+  .fc-safety-gate-actions,
+  .fc-root-migration-modal .fc-deck-grid,
+  .fc-rename-folder-modal .fc-deck-grid {
     grid-template-columns: minmax(0, 1fr);
   }
 }
@@ -8478,9 +8535,9 @@ body .fc-task-row-text-btn.fc-task-row-text-btn {
   box-shadow: none;
 }
 body .fc-task-row-text-btn.fc-task-row-text-btn:hover {
-  color: #ffffff;
+  color: var(--fc-text, var(--text-normal));
   text-decoration: underline;
-  text-decoration-color: rgba(255, 255, 255, 0.28);
+  text-decoration-color: var(--fc-line-strong, var(--text-muted));
   text-underline-offset: 3px;
 }
 .fc-task-inline-select,
@@ -8555,8 +8612,8 @@ body .fc-task-project-link.fc-task-project-link {
   height: 26px;
   padding: 0 8px;
   border-radius: 2px;
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--fc-line, var(--background-modifier-border));
+  background: var(--fc-bg-surface, var(--background-secondary));
   color: var(--text-normal);
   font-size: 12px;
   box-shadow: none;
@@ -8564,7 +8621,7 @@ body .fc-task-project-link.fc-task-project-link {
 }
 body .fc-task-project-link.fc-task-project-link:hover {
   border-color: #ED2939;
-  color: #ffffff;
+  color: var(--fc-text, var(--text-normal));
 }
 /* Native-search-like task jump highlight fallback for Reading mode */
 @keyframes fcTaskJumpPulse {
@@ -8665,16 +8722,16 @@ body .fc-task-project-link.fc-task-project-link:hover {
 body .fc-task-prio-btn.fc-task-prio-btn {
   padding: 4px 10px;
   border-radius: 4px;
-  border: 1px solid rgba(255, 255, 255, 0.12);
+  border: 1px solid var(--fc-line, var(--background-modifier-border));
   background: transparent;
   color: var(--text-muted);
   font-size: 12px;
   cursor: pointer;
 }
 body .fc-task-prio-btn.is-active {
-  color: #ffffff;
-  background: rgba(255, 255, 255, 0.08);
-  border-color: rgba(255, 255, 255, 0.3);
+  color: var(--fc-text, var(--text-normal));
+  background: var(--fc-bg-hover, var(--background-modifier-hover));
+  border-color: var(--fc-line-strong, var(--text-muted));
 }
 body .fc-task-prio-btn.is-high.is-active {
   border-color: #ED2939;
@@ -8806,9 +8863,9 @@ body .fc-bases-collapse-all.fc-bases-collapse-all {
 .fc-proj-create-modal input[type="text"],
 .fc-proj-create-modal input[type="date"],
 .fc-proj-create-modal select {
-  background: var(--background-modifier-form-field, #0b0d12);
+  background: var(--background-modifier-form-field, var(--background-secondary));
   color: var(--text-normal);
-  border: 1px solid rgba(255, 255, 255, 0.14);
+  border: 1px solid var(--fc-line, var(--background-modifier-border));
   border-radius: 6px;
   padding: 6px 10px;
   font-size: 13px;
@@ -8817,9 +8874,9 @@ body .fc-bases-collapse-all.fc-bases-collapse-all {
 .fc-proj-create-modal .fc-conflict-actions button {
   padding: 8px 14px;
   border-radius: 6px;
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  background: rgba(255, 255, 255, 0.06);
-  color: var(--text-normal);
+  border: 1px solid var(--fc-line, var(--background-modifier-border));
+  background: var(--fc-bg-surface, var(--background-secondary));
+  color: var(--fc-text, var(--text-normal));
   font-size: 13px;
   font-weight: 600;
   cursor: pointer;
@@ -9538,6 +9595,147 @@ body .fc-daily-cal-day.fc-daily-cal-day:focus-visible {
   .fc-relink-actions button { min-height: 44px; flex: 1; }
 }
 
+.fc-canvas-move-modal .fc-relink-stat {
+  justify-content: space-between;
+}
+.fc-canvas-move-modal .fc-relink-actions {
+  flex-wrap: wrap;
+}
+.fc-canvas-move-modal .fc-relink-actions button {
+  border: 0;
+  white-space: nowrap;
+  padding: 0 14px;
+  font-size: 13px;
+}
+.fc-canvas-move-warn {
+  margin: 0;
+  padding: 8px 12px;
+  border-left: 2px solid var(--fc-accent);
+  background: var(--fc-accent-soft);
+  color: var(--fc-text);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.fc-canvas-move-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  border-bottom: 1px solid var(--fc-line);
+}
+.fc-canvas-move-filter {
+  min-height: 36px;
+  padding: 0 2px;
+  margin-bottom: -1px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  background: transparent;
+  color: var(--fc-muted);
+  font-size: 12px;
+  cursor: pointer;
+  box-shadow: none;
+}
+.fc-canvas-move-filter:hover {
+  color: var(--fc-text);
+  border-bottom-color: var(--fc-accent);
+  background: transparent;
+}
+.fc-canvas-move-row {
+  display: flex;
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 10px;
+  cursor: pointer;
+}
+.fc-canvas-move-row:hover {
+  background: var(--fc-bg-hover);
+}
+.fc-canvas-move-check,
+.fc-canvas-move-sync input {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  accent-color: var(--fc-accent);
+}
+.fc-canvas-move-check {
+  margin-top: 2px;
+}
+.fc-canvas-move-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+.fc-canvas-move-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.fc-canvas-move-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  line-height: 1.2;
+  color: var(--fc-muted);
+}
+.fc-canvas-move-tag.is-root::before,
+.fc-canvas-move-tag.is-shared::before {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.fc-canvas-move-tag.is-root::before {
+  background: var(--fc-ok);
+}
+.fc-canvas-move-tag.is-shared::before {
+  background: #f59e0b;
+}
+.fc-canvas-move-tag.is-shared {
+  color: var(--fc-text);
+}
+.fc-canvas-move-tag.is-muted {
+  color: var(--fc-faint);
+}
+.fc-canvas-move-details {
+  border-top: 1px solid var(--fc-line);
+  padding-top: 8px;
+}
+.fc-canvas-move-summary {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fc-muted);
+  cursor: pointer;
+  padding: 4px 0;
+}
+.fc-canvas-move-relink {
+  margin-top: 8px;
+  min-height: 36px;
+  padding: 0 12px;
+  border: 0;
+  font-size: 12px;
+}
+.fc-canvas-move-sync {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--fc-text);
+  padding-top: 4px;
+  cursor: pointer;
+}
+@media (max-width: 480px) {
+  .fc-canvas-move-filter,
+  .fc-canvas-move-relink { min-height: 44px; }
+  .fc-canvas-move-check,
+  .fc-canvas-move-sync input { width: 18px; height: 18px; }
+}
+
 /* v1.18.1 · Sync Toast + Structure Log + Canvas Archive + Gantt Colors/Legend/Periods + Explorer Letter Grouping + Team Env Sync */
 .fc-structure-toast {
   position: fixed;
@@ -9679,6 +9877,35 @@ body .fc-daily-cal-day.fc-daily-cal-day:focus-visible {
   font-size: 11px;
   color: var(--text-muted);
   white-space: nowrap;
+}
+
+.fc-canvas-move-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.fc-canvas-move-btn:hover {
+  color: var(--text-normal);
+  border-color: rgba(255, 255, 255, 0.24);
+  background: rgba(255, 255, 255, 0.05);
+}
+.fc-canvas-move-label {
+  font-size: 12px;
+  line-height: 1;
+}
+@media (max-width: 900px) {
+  .fc-canvas-move-label { display: none; }
 }
 
 .fc-canvas-archive-btn {

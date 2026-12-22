@@ -388,6 +388,293 @@ function applyCanvasMediaRelink(raw, choices) {
   return { text: JSON.stringify({ ...canvas, nodes }, null, indent) + (String(raw).endsWith("\n") ? "\n" : ""), changed };
 }
 
+// v1.20.5 Canvas folder organizer: pure extraction, planning & safe path rewrite (zero I/O).
+const EXTERNAL_OR_VIRTUAL_LINK_RE = /^(?:https?|obsidian|data|mailto|tel|user|item|event|m|drive):/i;
+const CANVAS_REF_KIND_PRIORITY = { file: 0, "group-bg": 1, embed: 2, link: 3 };
+
+function normalizeVaultPath(raw) {
+  if (typeof raw !== "string") return "";
+  let s = raw.trim().replace(/\\/g, "/");
+  while (s.startsWith("./")) s = s.slice(2);
+  s = s.replace(/^\/+|\/+$/g, "");
+  return s ? s.normalize("NFC") : "";
+}
+
+function resolveCanvasRelPath(raw, canvasDir = "") {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim().replace(/\\/g, "/");
+  if (!trimmed) return null;
+  if (!trimmed.startsWith("./") && !trimmed.startsWith("../")) {
+    const norm = normalizeVaultPath(trimmed);
+    return norm || null;
+  }
+  const baseParts = normalizeVaultPath(canvasDir).split("/").filter(Boolean);
+  const stack = [...baseParts];
+  for (const seg of trimmed.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (!stack.length) return null;
+      stack.pop();
+    } else {
+      stack.push(seg);
+    }
+  }
+  return stack.length ? stack.join("/").normalize("NFC") : null;
+}
+
+function extractCanvasFileRefs(raw) {
+  const canvas = readCanvas(raw);
+  if (!canvas) return null;
+  const refs = [];
+  for (const node of canvas.nodes) {
+    if (!node || typeof node !== "object") continue;
+    if (node.type === "file" && typeof node.file === "string" && node.file.trim()) {
+      const target = node.file.trim();
+      if (!EXTERNAL_OR_VIRTUAL_LINK_RE.test(target)) {
+        refs.push({ kind: "file", syntax: "file", nodeId: node.id, raw: target });
+      }
+    } else if (node.type === "group" && typeof node.background === "string" && node.background.trim()) {
+      const target = node.background.trim();
+      if (!EXTERNAL_OR_VIRTUAL_LINK_RE.test(target)) {
+        refs.push({ kind: "group-bg", syntax: "background", nodeId: node.id, raw: target });
+      }
+    } else if (node.type === "text" && typeof node.text === "string" && node.text) {
+      const wikiRe = /(!?\[\[)([^\]|#\n]+)([^\]\n]*\]\])/g;
+      for (const m of node.text.matchAll(wikiRe)) {
+        const target = String(m[2] || "").trim();
+        if (!target || target.startsWith("#") || EXTERNAL_OR_VIRTUAL_LINK_RE.test(target)) continue;
+        refs.push({
+          kind: m[1].startsWith("!") ? "embed" : "link",
+          syntax: "wiki",
+          nodeId: node.id,
+          raw: target,
+        });
+      }
+      const mdRe = /(!?\[[^\]]*\]\()(<[^>\n]+>|[^)\s]+)(?:[ \t]+(?:"[^"]*"|'[^']*'))?(\))/g;
+      for (const m of node.text.matchAll(mdRe)) {
+        let token = String(m[2] || "").trim();
+        if (token.startsWith("<") && token.endsWith(">")) token = token.slice(1, -1).trim();
+        const hashIdx = token.indexOf("#");
+        if (hashIdx >= 0) token = token.slice(0, hashIdx).trim();
+        if (!token || token.startsWith("#") || EXTERNAL_OR_VIRTUAL_LINK_RE.test(token)) continue;
+        let decoded = token;
+        try { decoded = decodeURIComponent(token); } catch {}
+        if (!decoded || EXTERNAL_OR_VIRTUAL_LINK_RE.test(decoded)) continue;
+        refs.push({
+          kind: m[1].startsWith("!") ? "embed" : "link",
+          syntax: "md",
+          nodeId: node.id,
+          raw: decoded,
+        });
+      }
+    }
+  }
+  return refs;
+}
+
+function planCanvasFolderCollect(raw, {
+  canvasPath = "",
+  resolveFile = () => null,
+  existingPathsInTarget = [],
+  isBlocked = () => null,
+  getRefCount = () => 0,
+} = {}) {
+  const refs = extractCanvasFileRefs(raw);
+  const cleanCanvas = normalizeVaultPath(canvasPath);
+  const targetDir = cleanCanvas.includes("/") ? cleanCanvas.slice(0, cleanCanvas.lastIndexOf("/")) : "";
+  if (!refs) {
+    return { ok: false, reason: "invalid_canvas", targetDir, movable: [], alreadyInFolder: [], blocked: [], missing: [] };
+  }
+  const canvasKey = relinkKey(cleanCanvas);
+  const targetKey = relinkKey(targetDir);
+  const resolvedByKey = new Map();
+  const missingByKey = new Map();
+
+  for (const ref of refs) {
+    const resolvedRaw = resolveFile(ref.raw, ref);
+    const resolved = normalizeVaultPath(typeof resolvedRaw === "string" ? resolvedRaw : "");
+    if (!resolved) {
+      const mKey = relinkKey(ref.raw);
+      if (mKey && !missingByKey.has(mKey)) {
+        missingByKey.set(mKey, { raw: ref.raw, name: baseName(ref.raw.replace(/\\/g, "/")) || ref.raw, kind: ref.kind });
+      }
+      continue;
+    }
+    const rKey = relinkKey(resolved);
+    if (rKey === canvasKey) continue;
+    const prev = resolvedByKey.get(rKey);
+    if (!prev || (CANVAS_REF_KIND_PRIORITY[ref.kind] ?? 9) < (CANVAS_REF_KIND_PRIORITY[prev.kind] ?? 9)) {
+      resolvedByKey.set(rKey, { from: resolved, kind: ref.kind });
+    }
+  }
+
+  const occupiedKeys = new Set();
+  for (const entry of Array.isArray(existingPathsInTarget) ? existingPathsInTarget : []) {
+    const k = relinkKey(baseName(normalizeVaultPath(entry)));
+    if (k) occupiedKeys.add(k);
+  }
+
+  const alreadyInFolder = [];
+  const blocked = [];
+  const tentative = [];
+  const batchNameCounts = new Map();
+
+  for (const item of resolvedByKey.values()) {
+    const from = item.from;
+    const name = baseName(from);
+    const srcDir = from.includes("/") ? from.slice(0, from.lastIndexOf("/")) : "";
+    const srcDirKey = relinkKey(srcDir);
+    if (srcDirKey === targetKey || (targetKey && srcDirKey.startsWith(targetKey + "/"))) {
+      alreadyInFolder.push({ from, name, kind: item.kind });
+      continue;
+    }
+    const reason = isBlocked(from, { kind: item.kind, name, srcDir, targetDir });
+    if (reason) {
+      blocked.push({ from, name, kind: item.kind, reason: String(reason) });
+      continue;
+    }
+    const nameKey = relinkKey(name);
+    if (!nameKey || occupiedKeys.has(nameKey)) {
+      blocked.push({ from, name, kind: item.kind, reason: "collision_target" });
+      continue;
+    }
+    batchNameCounts.set(nameKey, (batchNameCounts.get(nameKey) || 0) + 1);
+    tentative.push({ from, name, nameKey, srcDir, kind: item.kind });
+  }
+
+  const movable = [];
+  for (const item of tentative) {
+    if ((batchNameCounts.get(item.nameKey) || 0) > 1) {
+      blocked.push({ from: item.from, name: item.name, kind: item.kind, reason: "collision_batch" });
+      continue;
+    }
+    const refCount = Math.max(0, Number(getRefCount(item.from)) || 0);
+    const fromRoot = !item.srcDir;
+    const to = targetDir ? `${targetDir}/${item.name}` : item.name;
+    const defaultSelected = item.kind !== "link" && refCount === 0;
+    movable.push({ from: item.from, to, name: item.name, srcDir: item.srcDir, kind: item.kind, fromRoot, refCount, defaultSelected });
+  }
+
+  movable.sort((a, b) => {
+    if (a.fromRoot !== b.fromRoot) return a.fromRoot ? -1 : 1;
+    if (a.defaultSelected !== b.defaultSelected) return a.defaultSelected ? -1 : 1;
+    const pa = CANVAS_REF_KIND_PRIORITY[a.kind] ?? 9;
+    const pb = CANVAS_REF_KIND_PRIORITY[b.kind] ?? 9;
+    if (pa !== pb) return pa - pb;
+    return a.name.localeCompare(b.name, "uk");
+  });
+  alreadyInFolder.sort((a, b) => a.from.localeCompare(b.from, "uk"));
+  blocked.sort((a, b) => a.from.localeCompare(b.from, "uk"));
+  const missing = [...missingByKey.values()].sort((a, b) => a.raw.localeCompare(b.raw, "uk"));
+
+  return { ok: true, targetDir, movable, alreadyInFolder, blocked, missing };
+}
+
+function applyCanvasFileMoves(raw, movedEntries, { canvasDir = "", ambiguousBasenames = null } = {}) {
+  const canvas = readCanvas(raw);
+  if (!canvas) return { text: raw, changed: 0 };
+  const entries = movedEntries instanceof Map
+    ? [...movedEntries.entries()]
+    : Array.isArray(movedEntries)
+      ? movedEntries
+      : Object.entries(movedEntries || {});
+  const byKey = new Map();
+  const byNoExt = new Map();
+  for (const pair of entries) {
+    if (!Array.isArray(pair) || pair.length < 2) continue;
+    const from = normalizeVaultPath(pair[0]);
+    const to = normalizeVaultPath(pair[1]);
+    if (!from || !to || from === to) continue;
+    const record = { from, to, toNoExt: /\.md$/i.test(to) ? to.slice(0, -3) : to };
+    byKey.set(relinkKey(from), record);
+    if (/\.md$/i.test(from)) byNoExt.set(relinkKey(from.slice(0, -3)), record);
+  }
+  if (!byKey.size) return { text: raw, changed: 0 };
+
+  const ambig = new Set();
+  for (const item of ambiguousBasenames || []) {
+    const k = relinkKey(item);
+    if (k) ambig.add(k);
+  }
+
+  let changed = 0;
+  const nodes = canvas.nodes.map((node) => {
+    if (!node || typeof node !== "object") return node;
+    if (node.type === "file" && typeof node.file === "string") {
+      const hit = byKey.get(relinkKey(normalizeVaultPath(node.file)));
+      if (hit && hit.to !== node.file) {
+        changed++;
+        return { ...node, file: hit.to };
+      }
+      return node;
+    }
+    if (node.type === "group" && typeof node.background === "string") {
+      const hit = byKey.get(relinkKey(normalizeVaultPath(node.background)));
+      if (hit && hit.to !== node.background) {
+        changed++;
+        return { ...node, background: hit.to };
+      }
+      return node;
+    }
+    if (node.type === "text" && typeof node.text === "string" && node.text) {
+      let nodeChanged = false;
+      let nextText = node.text.replace(/(!?\[\[)([^\]|#\n]+)([^\]\n]*\]\])/g, (full, open, rawTarget, close) => {
+        const trimmed = String(rawTarget || "").trim();
+        if (!trimmed || trimmed.startsWith("#") || EXTERNAL_OR_VIRTUAL_LINK_RE.test(trimmed)) return full;
+        const hasSlash = trimmed.includes("/") || trimmed.includes("\\");
+        const key = relinkKey(normalizeVaultPath(trimmed));
+        const hit = byKey.get(key);
+        if (hit && (hasSlash || ambig.has(relinkKey(baseName(hit.to))))) {
+          if (hit.to !== trimmed) {
+            nodeChanged = true;
+            return `${open}${hit.to}${close}`;
+          }
+          return full;
+        }
+        const mdHit = byNoExt.get(key);
+        if (mdHit && (hasSlash || ambig.has(relinkKey(baseName(mdHit.to))) || ambig.has(relinkKey(baseName(mdHit.toNoExt))))) {
+          if (mdHit.toNoExt !== trimmed) {
+            nodeChanged = true;
+            return `${open}${mdHit.toNoExt}${close}`;
+          }
+        }
+        return full;
+      });
+      nextText = nextText.replace(/(!?\[[^\]]*\]\()(<[^>\n]+>|[^)\s]+)([ \t]+(?:"[^"]*"|'[^']*'))?(\))/g, (full, open, rawToken, titlePart = "", close) => {
+        const wrapped = rawToken.startsWith("<") && rawToken.endsWith(">");
+        const body = wrapped ? rawToken.slice(1, -1) : rawToken;
+        const hashIdx = body.indexOf("#");
+        const pathPart = hashIdx >= 0 ? body.slice(0, hashIdx) : body;
+        const fragment = hashIdx >= 0 ? body.slice(hashIdx) : "";
+        if (!pathPart || EXTERNAL_OR_VIRTUAL_LINK_RE.test(pathPart)) return full;
+        let decoded = pathPart;
+        try { decoded = decodeURIComponent(pathPart); } catch {}
+        const resolved = resolveCanvasRelPath(decoded, canvasDir);
+        const direct = normalizeVaultPath(decoded);
+        const hit = (resolved && byKey.get(relinkKey(resolved))) || byKey.get(relinkKey(direct));
+        if (!hit) return full;
+        const formatted = wrapped
+          ? hit.to
+          : (/[\s()]/.test(hit.to) || /%[0-9a-f]{2}/i.test(pathPart)
+            ? encodeURI(hit.to).replace(/\(/g, "%28").replace(/\)/g, "%29")
+            : hit.to);
+        if (formatted === pathPart) return full;
+        nodeChanged = true;
+        return `${open}${wrapped ? `<${formatted}${fragment}>` : `${formatted}${fragment}`}${titlePart}${close}`;
+      });
+      if (nodeChanged) {
+        changed++;
+        return { ...node, text: nextText };
+      }
+    }
+    return node;
+  });
+
+  if (!changed) return { text: raw, changed: 0 };
+  const indent = /\r?\n\t/.test(String(raw)) ? "\t" : 2;
+  return { text: JSON.stringify({ ...canvas, nodes }, null, indent) + (String(raw).endsWith("\n") ? "\n" : ""), changed };
+}
+
 module.exports = {
   readCanvas,
   sanitizeCanvasJson,
@@ -400,4 +687,8 @@ module.exports = {
   mergeCanvasBestEffort,
   planCanvasMediaRelink,
   applyCanvasMediaRelink,
+  resolveCanvasRelPath,
+  extractCanvasFileRefs,
+  planCanvasFolderCollect,
+  applyCanvasFileMoves,
 };
