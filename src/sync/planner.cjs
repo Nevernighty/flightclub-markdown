@@ -112,6 +112,17 @@ function planDriveSync({
   const partialRemote = Boolean(policy.partialRemote);
   const localRoot = canonicalizeRelPath(policy.localRoot || "");
   const remoteStatusById = policy.remoteStatusById instanceof Map ? policy.remoteStatusById : new Map();
+  const protectedAmbiguousIds = policy.protectedAmbiguousIds instanceof Set
+    ? policy.protectedAmbiguousIds
+    : new Set(Array.isArray(policy.protectedAmbiguousIds) ? policy.protectedAmbiguousIds : []);
+  const ambiguousFolderPrefixes = (Array.isArray(policy.ambiguousFolders) ? policy.ambiguousFolders : [])
+    .map((entry) => foldPath(canonicalizeRelPath(typeof entry === "string" ? entry : (entry?.path || ""))))
+    .filter(Boolean);
+  const isUnderAmbiguousFolder = (relPath) => {
+    if (!ambiguousFolderPrefixes.length) return false;
+    const f = foldPath(canonicalizeRelPath(relPath));
+    return ambiguousFolderPrefixes.some((pref) => f === pref || f.startsWith(pref + "/"));
+  };
   const confirmedFolderDeleteIds = policy.confirmedFolderDeleteIds instanceof Set
     ? policy.confirmedFolderDeleteIds
     : new Set(Array.isArray(policy.confirmedFolderDeleteIds) ? policy.confirmedFolderDeleteIds : []);
@@ -417,6 +428,10 @@ function planDriveSync({
       deferred.push({ action: "deferred", fileId: base.fileId, path: local.path, reason: "partial_remote_listing" });
       continue;
     }
+    if (protectedAmbiguousIds.has(base.fileId)) {
+      deferred.push({ action: "deferred", fileId: base.fileId, path: local.path, reason: "ambiguous_remote_folder" });
+      continue;
+    }
     const serverStatus = remoteStatusById.get(base.fileId);
     if (serverStatus === "policy_excluded" || serverStatus === "present") {
       deferred.push({ action: "deferred", fileId: base.fileId, path: local.path, reason: serverStatus });
@@ -437,6 +452,10 @@ function planDriveSync({
     if (collidedFolds.has(local.fold) || claimedLocalFolds.has(local.fold)) continue;
     if (isLegacyFlightClubSubtree(local.path, localRoot, rawRemoteList)) {
       deferred.push({ action: "deferred", fileId: null, path: local.path, reason: "legacy_flightclub_guarded" });
+      continue;
+    }
+    if (isUnderAmbiguousFolder(local.path)) {
+      deferred.push({ action: "deferred", fileId: null, path: local.path, reason: "ambiguous_remote_folder" });
       continue;
     }
     if (!isValidVaultPath(nfc(local.path))) {

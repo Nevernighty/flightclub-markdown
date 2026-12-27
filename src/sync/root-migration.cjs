@@ -13,6 +13,23 @@ const {
 const DIRECTION_DIR_RE = /^[A-ZА-ЯІЇЄ]\s*-\s*\S/u;
 const TEXT_NORM_EXT_RE = /\.(?:md|markdown|canvas|base|txt|yaml|yml|json|csv)$/i;
 const MD_EXT_RE = /\.(?:md|markdown)$/i;
+const LEGACY_PLATFORM_REL_RE = /^(?:(?:інше|інша|other)\/)?(?:(?:00\s+)?FlightClub Platform|00\s+FlightClub)(?:\/|$)/iu;
+const LEGACY_ARCHIVE_REL_RE = /^(?:(?:інше|інша|other)\/)?(?:00\s+)?FlightClub Sync Archive(?:\/|$)/iu;
+const CANONICAL_PLATFORM_BASES = [
+  "інше/00 FlightClub Platform/",
+  "00 FlightClub Platform/",
+  "FlightClub Platform/",
+  "other/00 FlightClub Platform/",
+  "інше/00 FlightClub/",
+  "00 FlightClub/",
+  "other/00 FlightClub/",
+];
+
+function extractPlatformTail(relPath) {
+  const clean = canonicalizeRelPath(String(relPath || ""));
+  const match = /^(?:(?:інше|інша|other)\/)?(?:(?:00\s+)?FlightClub Platform|00\s+FlightClub)\/(.+)$/iu.exec(clean);
+  return match ? match[1] : null;
+}
 
 function normalizeMdForCompare(rawText) {
   const norm = String(rawText || "").replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
@@ -141,6 +158,14 @@ function detectLegacyRootState({ app, TFile, localVaultRoot = "", remoteFiles = 
     const relFold = foldPath(rel);
     if (rootFileFolds.has(relFold)) overlappingRootCount++;
     if (remoteFolds.has(relFold) || DIRECTION_DIR_RE.test(rel.split("/")[0] || "")) mirrorsCanonical = true;
+    const platformTail = extractPlatformTail(rel);
+    if (platformTail) {
+      mirrorsCanonical = true;
+      if (!rootFileFolds.has(relFold)) {
+        const tailMatchedAtRoot = CANONICAL_PLATFORM_BASES.some((base) => rootFileFolds.has(foldPath(base + platformTail)));
+        if (tailMatchedAtRoot) overlappingRootCount++;
+      }
+    }
   }
 
   const appJsonFixes = getAppJsonFlightClubFixes(app, legacyClean);
@@ -241,10 +266,59 @@ async function planRootMigration({
   };
 
   for (const { fileObj, from, to } of legacyFiles) {
-    if (!to || isReservedSystemPath(to)) continue;
+    if (!to) continue;
     const toFold = foldPath(to);
     const isText = TEXT_NORM_EXT_RE.test(to);
     const isMd = MD_EXT_RE.test(to);
+
+    if (isReservedSystemPath(to)) {
+      const isLegacyPlatform = LEGACY_PLATFORM_REL_RE.test(to);
+      const isLegacyArchive = !isLegacyPlatform && LEGACY_ARCHIVE_REL_RE.test(to);
+      if (!isLegacyPlatform && !isLegacyArchive) continue;
+
+      let existingRootMatch = rootEntryByFold.get(toFold) || null;
+      if (!existingRootMatch && isLegacyPlatform) {
+        const tail = extractPlatformTail(to);
+        if (tail) {
+          for (const base of CANONICAL_PLATFORM_BASES) {
+            const candidateHit = rootEntryByFold.get(foldPath(base + tail));
+            if (candidateHit?.isFile) {
+              existingRootMatch = candidateHit;
+              break;
+            }
+          }
+        }
+      }
+
+      if (existingRootMatch?.isFile) {
+        let legacyBytes = null;
+        let rootBytes = null;
+        try {
+          legacyBytes = await app.vault.readBinary(fileObj);
+          rootBytes = await app.vault.readBinary(existingRootMatch.entry);
+        } catch {}
+        if (legacyBytes && rootBytes && bytesEqual(legacyBytes, rootBytes, isText, isMd)) {
+          duplicateRemovals.push({ path: from, rootPath: existingRootMatch.path });
+        } else {
+          conflictArchives.push({
+            from,
+            to: existingRootMatch.path,
+            keep: "root",
+            archivePath: allocateArchivePath(to),
+            reason: isLegacyPlatform ? "legacy_platform_divergent" : "legacy_archive_divergent",
+          });
+        }
+      } else {
+        conflictArchives.push({
+          from,
+          to: null,
+          keep: "root",
+          archivePath: allocateArchivePath(to),
+          reason: isLegacyPlatform ? "legacy_platform_archived" : "legacy_archive_archived",
+        });
+      }
+      continue;
+    }
 
     // Guard against moving a file into a path where an ancestor segment is already a file!
     if (hasParentFileCollision(to)) {

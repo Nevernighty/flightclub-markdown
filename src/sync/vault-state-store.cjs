@@ -225,6 +225,8 @@ function createVaultStateStore({
         bindingRevision: row.bindingRevision || null,
         canEdit: Boolean(row.canEdit),
         propsVersion: row.propsVersion || 0,
+        ...(row.committed && typeof row.committed === "object" ? { committed: row.committed } : {}),
+        ...(Number.isFinite(row.committedNodeCount) ? { committedNodeCount: row.committedNodeCount } : {}),
       });
     }
     return out;

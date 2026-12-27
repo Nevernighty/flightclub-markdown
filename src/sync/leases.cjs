@@ -1,17 +1,34 @@
 "use strict";
 
-function createFileLeaseManager({ liveGraceMs = 5_000, now = () => Date.now() } = {}) {
+// INV-4 (M3): 60-second grace after leaving a live tab so switching tabs never drops sync protection after 5 s.
+const POST_LIVE_GRACE_MS = 60_000;
+
+function createFileLeaseManager({ liveGraceMs = POST_LIVE_GRACE_MS, now = () => Date.now() } = {}) {
   const leases = new Map();
   const liveClosedAt = new Map();
+  const unflushedKeys = new Set();
   const singleFlight = new Map();
 
   function normKey(key) {
     return typeof key === "string" ? key.normalize("NFC").toLowerCase() : "";
   }
 
+  function setUnflushed(key, isUnflushed) {
+    const k = normKey(key);
+    if (!k) return;
+    if (isUnflushed) unflushedKeys.add(k);
+    else unflushedKeys.delete(k);
+  }
+
+  function isUnflushed(key) {
+    const k = normKey(key);
+    return Boolean(k && unflushedKeys.has(k));
+  }
+
   function isLiveProtected(key) {
     const k = normKey(key);
     if (!k) return false;
+    if (unflushedKeys.has(k)) return true;
     const current = leases.get(k);
     if (current && current.owner === "live") return true;
     const closedTs = liveClosedAt.get(k);
@@ -122,6 +139,8 @@ function createFileLeaseManager({ liveGraceMs = 5_000, now = () => Date.now() } 
     acquire,
     release,
     markLiveClosed,
+    setUnflushed,
+    isUnflushed,
     isLiveProtected,
     getOwner,
     waitForRelease,
@@ -227,6 +246,7 @@ function createProgressTracker({ total = 0, phase = "drive", onProgress = null, 
 }
 
 module.exports = {
+  POST_LIVE_GRACE_MS,
   createFileLeaseManager,
   createProgressTracker,
 };

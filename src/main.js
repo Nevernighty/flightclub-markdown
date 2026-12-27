@@ -9,7 +9,7 @@ const { MarkdownView, Menu, Modal, Notice, Platform, Plugin, TFile, TFolder, req
 /*__FC_PLUGIN_UPDATE__*/
 /*__FC_MARKDOWN_MEDIA__*/
 /*__FC_MARKDOWN_DIFF__*/
-const PLUGIN_VERSION = "1.20.5";
+const PLUGIN_VERSION = "1.20.6";
 
 function fcSanitizeTeamSettingsPayload({ coreConfigs = null, plugins = null } = {}) {
   const hasLegacyPrefix = (rawPath) => (
@@ -119,8 +119,8 @@ function fcFormatVaultVisitorTime(visitor, canSeeExact) {
 }
 const SHARED_FOLDER = "FlightClub Shared/";
 const SYNC_ARCHIVE_PREFIX = "FlightClub Sync Archive";
-const SYNC_ARCHIVE_PATH_RE = /^(?:(?:інше|інша|other)\/)?(?:00\s+)?FlightClub Sync Archive(?:\/|$)/iu;
-const PLATFORM_FOLDER_PATH_RE = /^(?:(?:інше|інша|other)\/)?(?:(?:00\s+)?FlightClub Platform|00\s+FlightClub)(?:\/|$)/iu;
+const SYNC_ARCHIVE_PATH_RE = /(?:^|\/)(?:(?:інше|інша|other)\/)?(?:00\s+)?FlightClub Sync Archive(?:\/|$)/iu;
+const PLATFORM_FOLDER_PATH_RE = /(?:^|\/)(?:(?:інше|інша|other)\/)?(?:(?:00\s+)?FlightClub Platform|00\s+FlightClub)(?:\/|$)/iu;
 const TEMPLATE_OR_ARCHIVE_RE = /(?:^|\/)(?:\.trash|(?:(?:інше|інша|other)\/)?(?:Templates?|Шаблони))(?:\/|$)|(?:^|\/)(?:template|шаблон)[\s_-]/iu;
 const DEFAULT_HUB_CITIES = ["Київ", "Житомир", "Луцьк", "Львів"];
 
@@ -245,6 +245,57 @@ function isTemplateOrArchivePath(filePath) {
   if (!filePath || typeof filePath !== "string") return true;
   if (isSyncArchivePath(filePath)) return true;
   return TEMPLATE_OR_ARCHIVE_RE.test(filePath);
+}
+
+function fcStripNestedFlightClubPrefix(relPath) {
+  const shared = (typeof FC_DRIVE_SYNC !== "undefined" && (FC_DRIVE_SYNC?.syncCore?.paths?.stripNestedFlightClubPrefix || FC_DRIVE_SYNC?.stripNestedFlightClubPrefix)) || null;
+  if (typeof shared === "function") {
+    try { return shared(relPath); } catch {}
+  }
+  if (typeof relPath !== "string") return "";
+  let cur = relPath.trim().normalize("NFC").replace(/\\/g, "/").replace(/\/+/g, "/").replace(/^\/+|\/+$/g, "");
+  while (/^FlightClub(?:_Vault[^/]*)?(?:\/|$)/i.test(cur)) {
+    const idx = cur.indexOf("/");
+    if (idx < 0) return "";
+    cur = cur.slice(idx + 1).replace(/^\/+/, "");
+  }
+  return cur;
+}
+
+function fcClassifyLocalVaultPath(filePath, localRoot = "", remoteFiles = null) {
+  const shared = (typeof FC_DRIVE_SYNC !== "undefined" && (FC_DRIVE_SYNC?.syncCore?.paths?.classifyLocalVaultPath || FC_DRIVE_SYNC?.classifyLocalVaultPath)) || null;
+  if (typeof shared === "function") {
+    try { return shared(filePath, localRoot, remoteFiles); } catch {}
+  }
+  const clean = typeof filePath === "string"
+    ? filePath.trim().normalize("NFC").replace(/\\/g, "/").replace(/\/+/g, "/").replace(/^\/+|\/+$/g, "")
+    : "";
+  if (!clean) return { inDriveRoot: false, outsideDriveRoot: false, isLegacyFlightClub: false, blockReason: null };
+  if (isSyncArchivePath(clean) || isPlatformFolderPath(clean) ||
+      /^FlightClub Shared(?:\/|$)/i.test(clean) ||
+      /^(?:\.obsidian|\.trash|\.git|\.makemd|\.space|_fc_conflicts)(?:\/|$)/i.test(clean)) {
+    return { inDriveRoot: false, outsideDriveRoot: false, isLegacyFlightClub: false, blockReason: null };
+  }
+  const root = String(localRoot || "").trim().normalize("NFC").replace(/\\/g, "/").replace(/\/+/g, "/").replace(/^\/+|\/+$/g, "");
+  const legacyChecker = typeof FC_DRIVE_SYNC !== "undefined" ? FC_DRIVE_SYNC?.syncCore?.paths?.isLegacyFlightClubSubtree : null;
+  let isLegacy = false;
+  if (typeof legacyChecker === "function") {
+    try { isLegacy = Boolean(legacyChecker(clean, root, remoteFiles)); } catch {}
+  } else if (!root) {
+    isLegacy = /^FlightClub(?:\/|$)/i.test(clean);
+  } else if (root.toLocaleLowerCase("uk") === "flightclub") {
+    isLegacy = /^flightclub\/flightclub(?:\/|$)/i.test(clean);
+  }
+  if (isLegacy) {
+    return { inDriveRoot: false, outsideDriveRoot: true, isLegacyFlightClub: true, blockReason: "legacy_flightclub" };
+  }
+  if (!root) {
+    return { inDriveRoot: true, outsideDriveRoot: false, isLegacyFlightClub: false, blockReason: null };
+  }
+  const cleanFold = clean.toLocaleLowerCase("uk");
+  const rootFold = root.toLocaleLowerCase("uk");
+  const inside = cleanFold === rootFold || cleanFold.startsWith(rootFold + "/");
+  return { inDriveRoot: inside, outsideDriveRoot: !inside, isLegacyFlightClub: false, blockReason: null };
 }
 
 const EQUIPMENT_STATUS_META = {
@@ -1066,12 +1117,10 @@ function fcResolveGanttBarColor(note, fallbackZoneColor, colorConfig, propColorM
   return { color: fallbackZoneColor || "#7C93A8", key: valStr, matched: false, isLight: fcIsLightHexColor(fallbackZoneColor) };
 }
 
-const GRAPH_LAYOUT_ORDER = ["gantt", "calendar", "tasks", "assignees", "zones", "obsidian", "roadmap"];
+const GRAPH_LAYOUT_ORDER = ["gantt", "calendar", "zones", "obsidian", "roadmap"];
 const GRAPH_LAYOUT_META = {
   gantt: { id: "gantt", label: "Гант", short: "Гант", desc: "Діаграма Ганта по проєктах, напрямах і датах" },
-  calendar: { id: "calendar", label: "Календар", short: "Календар", desc: "Місячний календар проєктів, подій і задач" },
-  tasks: { id: "tasks", label: "Мої задачі", short: "Мої задачі", desc: "Усі задачі у Vault, призначені на вас" },
-  assignees: { id: "assignees", label: "Команда", short: "Команда", desc: "Задачі та проєкти по команді Obsidian" },
+  calendar: { id: "calendar", label: "Календар", short: "Календар", desc: "Місячний календар проєктів і подій" },
   zones: { id: "zones", label: "Зони", short: "Зони", desc: "Структуровані кольорові зони за напрямами" },
   obsidian: { id: "obsidian", label: "Фізика", short: "Фізика", desc: "Вільний силовий граф зв’язків з фізикою Obsidian" },
   roadmap: { id: "roadmap", label: "Роадмап", short: "Роадмап", desc: "Хронологічна лінія за датами з чекпоїнтами років" },
@@ -1157,16 +1206,6 @@ function fcGraphIconSvg(kind, doc, size = 14) {
     add("line", { x1: 2.2, y1: 6.6, x2: 13.8, y2: 6.6 });
     add("line", { x1: 5.2, y1: 2, x2: 5.2, y2: 4.4 });
     add("line", { x1: 10.8, y1: 2, x2: 10.8, y2: 4.4 });
-  } else if (kind === "tasks") {
-    add("polyline", { points: "2.4 5 4 6.6 6.8 3.6" });
-    add("line", { x1: 8.6, y1: 5.2, x2: 13.6, y2: 5.2 });
-    add("rect", { x: 2.6, y: 9.4, width: 3.6, height: 3.6, rx: 0.7 });
-    add("line", { x1: 8.6, y1: 11.2, x2: 13.6, y2: 11.2 });
-  } else if (kind === "assignees") {
-    add("circle", { cx: 6, cy: 5.4, r: 2.3 });
-    add("path", { d: "M2.2 13.2c.4-2.1 1.9-3.3 3.8-3.3s3.4 1.2 3.8 3.3" });
-    add("circle", { cx: 11.3, cy: 6.2, r: 1.7 });
-    add("path", { d: "M10.4 10.1c1.6.2 2.8 1.2 3.3 3.1" });
   } else if (kind === "plus") {
     add("line", { x1: 8, y1: 3, x2: 8, y2: 13 });
     add("line", { x1: 3, y1: 8, x2: 13, y2: 8 });
@@ -3595,16 +3634,6 @@ function readVaultConfig(raw) {
           top: Math.max(6, Math.min(1200, Math.round(Number(v.liveBannerPos.top)))),
         }
       : null,
-    taskNotifyEnabled: v.taskNotifyEnabled !== false,
-    taskNotifyQuietStart: Number.isInteger(Number(v.taskNotifyQuietStart))
-      ? Math.max(0, Math.min(23, Number(v.taskNotifyQuietStart)))
-      : 22,
-    taskNotifyQuietEnd: Number.isInteger(Number(v.taskNotifyQuietEnd))
-      ? Math.max(0, Math.min(23, Number(v.taskNotifyQuietEnd)))
-      : 9,
-    taskNotifyBatchMin: Number.isFinite(Number(v.taskNotifyBatchMin))
-      ? Math.max(0, Math.min(180, Math.round(Number(v.taskNotifyBatchMin))))
-      : 15,
     templateHiddenLocal: Array.isArray(v.templateHiddenLocal)
       ? [...new Set(v.templateHiddenLocal.filter((x) => typeof x === "string" && x.trim()).map((x) => x.trim().slice(0, 140)))].slice(0, 120)
       : [],
@@ -3674,225 +3703,6 @@ class FlightClubDockView extends BaseItemView {
     });
     this.entering = false;
   }
-}
-
-const FC_MD_TASK_LINE_RE = /^(\s*(?:>\s*)*(?:[-*+]|\d+[.)])\s+)\[([ xXхХ])\](\s+)(.+)$/;
-
-// v1.17.4: one entry per person. Same id wins; an id-less «Sofiia» folds into «Sofiia Logvinova».
-function fcDedupeObsidianPeople(list) {
-  const norm = (v) => String(v || "").normalize("NFKC").replace(/\s+/g, " ").trim().toLocaleLowerCase("uk");
-  const out = [];
-  const byId = new Map();
-  for (const u of Array.isArray(list) ? list : []) {
-    if (!u || !String(u.name || "").trim()) continue;
-    const id = String(u.id || "").toLowerCase();
-    if (id && byId.has(id)) continue;
-    const name = norm(u.name);
-    const twin = out.find((o) => {
-      const on = norm(o.name);
-      if (on === name) return !id || !o.id || String(o.id).toLowerCase() === id;
-      if (id && o.id) return false;
-      const a = on.split(" "), b = name.split(" ");
-      return a[0] === b[0] && a[0].length >= 3 && (a.length === 1 || b.length === 1);
-    });
-    if (twin) {
-      if (!twin.id && id) { twin.id = u.id; byId.set(id, twin); }
-      if (norm(u.name).length > norm(twin.name).length) twin.name = u.name;
-      twin.avatarUrl ||= u.avatarUrl || null;
-      twin.displayLabel ||= u.displayLabel || "";
-      twin.subtitle ||= u.subtitle || "";
-      continue;
-    }
-    const entry = { ...u };
-    out.push(entry);
-    if (id) byId.set(id, entry);
-  }
-  return out;
-}
-
-function fcBuildMarkdownTaskLine({ prefix = "- ", done = false, text = "", assignee = "", dueDate = "", dueTime = "", priority = "medium", extraTail = "" } = {}) {
-  const cleanPrefix = prefix.endsWith(" ") ? prefix : `${prefix} `;
-  const mark = done ? "x" : " ";
-  const cleanText = String(text || "").replace(/[\r\n]+/g, " ").replace(/\s+/g, " ").trim();
-  const parts = [`${cleanPrefix}[${mark}] ${cleanText}`];
-  if (assignee && String(assignee).trim()) parts.push(`[assignee:: ${String(assignee).trim()}]`);
-  if (dueDate && /^\d{4}-\d{2}-\d{2}$/.test(dueDate)) {
-    parts.push(`[due:: ${dueDate}${dueTime && /^\d{2}:\d{2}$/.test(dueTime) ? " " + dueTime : ""}]`);
-  }
-  if (priority === "high" || priority === "low") parts.push(`[priority:: ${priority}]`);
-  if (extraTail && String(extraTail).trim()) parts.push(String(extraTail).trim());
-  return parts.join(" ");
-}
-
-function fcParseMarkdownTasks(content, filePath = "", projectTitle = "") {
-  const lines = String(content || "").replace(/\r\n?/g, "\n").split("\n");
-  const tasks = [];
-  const ancestorStack = [];
-  let inFrontmatter = lines[0]?.trim() === "---";
-  let inFence = false;
-  for (let i = 0; i < lines.length; i++) {
-    const raw = lines[i];
-    const trimmed = raw.trim();
-    if (i > 0 && inFrontmatter) {
-      if (trimmed === "---" || trimmed === "...") inFrontmatter = false;
-      continue;
-    }
-    if (inFrontmatter) continue;
-    if (/^```|^~~~/.test(trimmed)) {
-      inFence = !inFence;
-      ancestorStack.length = 0;
-      continue;
-    }
-    if (inFence) continue;
-    if (/^#{1,6}\s/.test(trimmed)) {
-      ancestorStack.length = 0;
-    }
-    const m = FC_MD_TASK_LINE_RE.exec(raw);
-    if (!m) continue;
-    const bulletHead = m[1].replace(/(?:[-*+]|\d+[.)])\s+$/, "");
-    const indentPart = bulletHead.includes(">")
-      ? bulletHead.replace(/^(?:[ ]*>[ ]?)+/, "")
-      : bulletHead;
-    let indent = 0;
-    for (let k = 0; k < indentPart.length; k++) indent += indentPart[k] === "\t" ? 4 : 1;
-    const done = /^[xXхХ]$/.test(m[2]);
-    let body = m[4].trim();
-    let assignee = "";
-    let assigneeUserId = "";
-    let dueDate = "";
-    let dueTime = "";
-    let priority = "medium";
-    let blockRefTail = "";
-    let markedByPriority = false;
-
-    const blockRefMatch = /(\s+\^[\p{L}\p{N}_-]+)\s*$/u.exec(body);
-    if (blockRefMatch) {
-      blockRefTail = blockRefMatch[1].trim();
-      body = body.slice(0, -blockRefMatch[0].length).trim();
-    }
-
-    const assigneeField = /\[assignee::\s*([^\]]+)\]/i.exec(body);
-    if (assigneeField) {
-      const rawAsg = assigneeField[1].trim();
-      const userTok = /^\[\[user:([0-9a-f-]{36})\|([^\]]+)\]\]$/i.exec(rawAsg);
-      if (userTok) {
-        assigneeUserId = userTok[1].toLowerCase();
-        assignee = userTok[2].trim();
-      } else {
-        assignee = rawAsg.replace(/^\[\[|\]\]$/g, "").split("|").pop().trim();
-      }
-      body = body.replace(assigneeField[0], " ");
-    } else {
-      const userTokenHit = /\[\[user:([0-9a-f-]{36})\|([^\]]+)\]\]/i.exec(body);
-      if (userTokenHit) {
-        assigneeUserId = userTokenHit[1].toLowerCase();
-        assignee = userTokenHit[2].trim();
-      } else {
-        const atMention = /(?:^|\s)@([\p{L}][\p{L}\p{N}._-]{1,39}(?:\s+[\p{L}][\p{L}._-]{1,39})?)/u.exec(body);
-        if (atMention) {
-          assignee = atMention[1].trim();
-        }
-      }
-    }
-
-    const dueField = /\[due::\s*(\d{4}-\d{2}-\d{2})(?:\s+(\d{2}:\d{2}))?\]/i.exec(body);
-    if (dueField) {
-      dueDate = dueField[1];
-      dueTime = dueField[2] || "";
-      body = body.replace(dueField[0], " ");
-    } else {
-      const dueUkField = /\[due::\s*(\d{2})\.(\d{2})\.(20\d{2})(?:\s+(\d{2}:\d{2}))?\]/i.exec(body);
-      if (dueUkField) {
-        dueDate = `${dueUkField[3]}-${dueUkField[2]}-${dueUkField[1]}`;
-        dueTime = dueUkField[4] || "";
-        body = body.replace(dueUkField[0], " ");
-      } else {
-        const emojiDue = /(?:📅|🗓️?)\s*(\d{4}-\d{2}-\d{2})(?:\s+(\d{2}:\d{2}))?/u.exec(body);
-        if (emojiDue) {
-          dueDate = emojiDue[1];
-          dueTime = emojiDue[2] || "";
-          body = body.replace(emojiDue[0], " ");
-        } else {
-          const plainDue = /\b(20\d{2}-\d{2}-\d{2})(?:\s+(\d{2}:\d{2}))?\b/.exec(body);
-          if (plainDue) {
-            dueDate = plainDue[1];
-            dueTime = plainDue[2] || "";
-          } else {
-            const ukPlainDue = /\b(\d{2})\.(\d{2})\.(20\d{2})(?:\s+(\d{2}:\d{2}))?\b/.exec(body);
-            if (ukPlainDue && +ukPlainDue[2] >= 1 && +ukPlainDue[2] <= 12 && +ukPlainDue[1] >= 1 && +ukPlainDue[1] <= 31) {
-              dueDate = `${ukPlainDue[3]}-${ukPlainDue[2]}-${ukPlainDue[1]}`;
-              dueTime = ukPlainDue[4] || "";
-            }
-          }
-        }
-      }
-    }
-
-    const prioField = /\[priority::\s*(high|medium|low|високий|середній|низький)\]/i.exec(body);
-    if (prioField) {
-      const pRaw = prioField[1].toLowerCase();
-      priority = (pRaw === "high" || pRaw === "високий") ? "high" : (pRaw === "low" || pRaw === "низький") ? "low" : "medium";
-      body = body.replace(prioField[0], " ");
-      markedByPriority = true;
-    } else if (/[🔺⏫🔴]/u.test(body)) {
-      priority = "high";
-      body = body.replace(/[🔺⏫🔴]/gu, " ");
-      markedByPriority = true;
-    } else if (/[🔽🟢]/u.test(body)) {
-      priority = "low";
-      body = body.replace(/[🔽🟢]/gu, " ");
-      markedByPriority = true;
-    } else if (/[🔼🟡]/u.test(body)) {
-      priority = "medium";
-      body = body.replace(/[🔼🟡]/gu, " ");
-      markedByPriority = true;
-    }
-    // v1.17.4: a real task carries metadata (assignee, due, priority or #task).
-    // Plain SOP checklists stay out of «Виконавці» and «Мої задачі» unless the user asks for them.
-    const taskTagged = /(?:^|\s)#(?:task|tasks|задача|задачі)(?=$|[\s,.;:!?])/iu.test(body);
-
-    // Strip completion date marker (e.g. ✅ 2026-12-02) from display text
-    body = body.replace(/✅\s*\d{4}-\d{2}-\d{2}/gu, " ").replace(/\s+/g, " ").trim();
-    const dueMs = dueDate ? Date.parse(`${dueDate}T12:00:00Z`) : null;
-    while (ancestorStack.length > 0 && ancestorStack[ancestorStack.length - 1].indent >= indent) {
-      ancestorStack.pop();
-    }
-    const parentEntry = ancestorStack.length > 0 ? ancestorStack[ancestorStack.length - 1] : null;
-    const depth = parentEntry ? parentEntry.task.depth + 1 : 0;
-    const parentId = parentEntry ? parentEntry.task.id : null;
-    const taskObj = {
-      id: `${filePath}:${i}`,
-      filePath,
-      projectTitle,
-      line: i,
-      prefix: m[1],
-      indent,
-      depth,
-      parentId,
-      subtaskIds: [],
-      descendantCount: 0,
-      done,
-      text: body || m[4].trim(),
-      raw: raw,
-      assignee,
-      assigneeUserId,
-      dueDate,
-      dueTime,
-      dueMs: Number.isFinite(dueMs) ? dueMs : null,
-      priority,
-      blockRefTail,
-      isMarked: Boolean(assignee || assigneeUserId || dueDate || markedByPriority || taskTagged),
-    };
-    if (parentEntry) {
-      parentEntry.task.subtaskIds.push(taskObj.id);
-      for (let a = 0; a < ancestorStack.length; a++) {
-        ancestorStack[a].task.descendantCount += 1;
-      }
-    }
-    ancestorStack.push({ task: taskObj, indent });
-    tasks.push(taskObj);
-  }
-  return tasks;
 }
 
 function fcParseBaseFileViews(rawYaml) {
@@ -4120,161 +3930,6 @@ class FlightClubDailyCalendarView extends BaseItemView {
   }
 }
 
-// v1.17.4 · Inline task menu: type «- [ ] » (or «/» and «@» inside a task) to add due date, assignee, priority.
-const FcEditorSuggestBase = typeof obsidian.EditorSuggest === "function" ? obsidian.EditorSuggest : null;
-const FC_TASK_PREFIX_RE = /^(\s*(?:>\s*)*(?:[-*+]|\d+[.)])\s+\[[ xXхХ]\]\s)/;
-const FC_TASK_FIELD_RE = /\s*\[(due|assignee|priority)::\s*((?:\[\[[^\]]*\]\]|[^\]])*)\]/gi;
-function fcTaskFieldsPresent(line) {
-  const s = String(line || "");
-  return {
-    due: /\[due::/i.test(s) || /(?:📅|🗓️?)\s*\d{4}-\d{2}-\d{2}/u.test(s),
-    assignee: /\[assignee::/i.test(s),
-    priority: /\[priority::/i.test(s),
-  };
-}
-function fcApplyTaskField(editor, start, end, key, value) {
-  if (!editor?.getLine || !value) return;
-  const lineNo = start.line;
-  const line = String(editor.getLine(lineNo) || "");
-  const prefix = FC_TASK_PREFIX_RE.exec(line);
-  if (!prefix) return;
-  const withoutToken = line.slice(0, start.ch) + line.slice(end.ch);
-  const fields = [];
-  const content = withoutToken.slice(prefix[1].length).replace(FC_TASK_FIELD_RE, (_m, k, v) => {
-    if (String(k).toLowerCase() !== key) fields.push(`[${String(k).toLowerCase()}:: ${String(v).trim()}]`);
-    return " ";
-  }).replace(/\s+/g, " ").trim();
-  fields.push(`[${key}:: ${value}]`);
-  const order = { assignee: 0, due: 1, priority: 2 };
-  fields.sort((a, b) => (order[/^\[(\w+)/.exec(a)?.[1]] ?? 3) - (order[/^\[(\w+)/.exec(b)?.[1]] ?? 3));
-  const next = prefix[1] + content + " " + fields.join(" ");
-  editor.replaceRange(next, { line: lineNo, ch: 0 }, { line: lineNo, ch: line.length });
-  editor.setCursor?.({ line: lineNo, ch: prefix[1].length + content.length });
-}
-function fcCreateTaskSuggest(app, plugin) {
-  return FlightClubTaskSuggest ? new FlightClubTaskSuggest(app, plugin) : null;
-}
-function fcDueChipText(val) {
-  const m = /^(\d{4})-(\d{2})-(\d{2})(?:\s+(\d{2}:\d{2}))?$/.exec(String(val || "").trim());
-  return m ? `до ${m[3]}.${m[2]}${m[4] ? " " + m[4] : ""}` : `до ${String(val || "").trim()}`;
-}
-function fcDecorateTaskMetadata(root) {
-  if (!root?.querySelectorAll) return;
-  for (const li of root.querySelectorAll("li.task-list-item, li[data-task]")) {
-    const doc = li.ownerDocument;
-    if (!doc?.createTreeWalker) continue;
-    const walker = doc.createTreeWalker(li, 4);
-    const nodes = [];
-    let node;
-    while ((node = walker.nextNode())) {
-      if (/\[(?:due|assignee|priority)::/i.test(node.nodeValue || "") && node.parentElement?.closest?.("li") === li) nodes.push(node);
-    }
-    for (const textNode of nodes) {
-      const text = textNode.nodeValue || "";
-      const frag = doc.createDocumentFragment();
-      const re = /\[(due|assignee|priority)::\s*([^\]]+)\]/gi;
-      let last = 0;
-      let m;
-      while ((m = re.exec(text))) {
-        frag.append(doc.createTextNode(text.slice(last, m.index)));
-        const key = m[1].toLowerCase();
-        const val = m[2].trim();
-        const chip = doc.createElement("span");
-        chip.className = `fc-task-meta-inline is-${key}${key === "priority" && /^(high|високий)$/i.test(val) ? " is-high" : ""}`;
-        chip.setAttribute("data-fc-task-meta", key);
-        chip.textContent = key === "due"
-          ? fcDueChipText(val)
-          : key === "priority"
-            ? (/^(high|високий)$/i.test(val) ? "Високий" : /^(low|низький)$/i.test(val) ? "Низький" : "Середній")
-            : val.replace(/^\[\[|\]\]$/g, "").split("|").pop().trim();
-        frag.append(chip);
-        last = m.index + m[0].length;
-      }
-      frag.append(doc.createTextNode(text.slice(last)));
-      textNode.parentNode?.replaceChild(frag, textNode);
-    }
-  }
-}
-const FlightClubTaskSuggest = FcEditorSuggestBase ? class extends FcEditorSuggestBase {
-  constructor(app, plugin) {
-    super(app);
-    this.plugin = plugin;
-    this.limit = 14;
-  }
-  onTrigger(cursor, editor) {
-    if (this.plugin?.vaultConfig?.taskInlineMenu === false) return null;
-    const line = String(editor?.getLine?.(cursor.line) || "");
-    const prefix = FC_TASK_PREFIX_RE.exec(line);
-    if (!prefix || cursor.ch < prefix[1].length) return null;
-    const has = fcTaskFieldsPresent(line);
-    const rest = line.slice(prefix[1].length, cursor.ch);
-    const after = line.slice(cursor.ch).replace(FC_TASK_FIELD_RE, "").trim();
-    if (!rest.trim()) {
-      if (after || (has.due && has.assignee && has.priority)) return null;
-      return { start: { line: cursor.line, ch: cursor.ch }, end: cursor, query: "" };
-    }
-    const at = /(?:^|\s)@([\p{L}\p{N}._-]*)$/u.exec(rest);
-    if (at) return { start: { line: cursor.line, ch: cursor.ch - at[1].length - 1 }, end: cursor, query: "@" + at[1] };
-    const slash = /(?:^|\s)\/([\p{L}\p{N}]*)$/u.exec(rest);
-    if (slash) return { start: { line: cursor.line, ch: cursor.ch - slash[1].length - 1 }, end: cursor, query: "/" + slash[1] };
-    return null;
-  }
-  getSuggestions(ctx) {
-    const q = String(ctx?.query || "");
-    const line = String(ctx?.editor?.getLine?.(ctx.start.line) || "");
-    const has = fcTaskFieldsPresent(line);
-    const people = fcDedupeObsidianPeople(this.plugin?.obsidianActiveUsers || []);
-    const personItem = (u) => ({ kind: "assignee", group: "Виконавець", label: u.displayLabel || u.name, hint: u.subtitle || u.roleLabel || "", value: u.name });
-    if (q.startsWith("@")) {
-      const needle = q.slice(1).toLocaleLowerCase("uk");
-      return people
-        .filter((u) => !needle || `${u.displayLabel || ""} ${u.name}`.toLocaleLowerCase("uk").includes(needle))
-        .slice(0, this.limit)
-        .map(personItem);
-    }
-    const needle = q.replace(/^\//, "").toLocaleLowerCase("uk");
-    const t = new Date();
-    const plus = (n) => new Date(t.getFullYear(), t.getMonth(), t.getDate() + n);
-    const nextWeekday = (wd) => {
-      let diff = (wd - ((t.getDay() + 6) % 7) + 7) % 7;
-      if (diff === 0) diff = 7;
-      return plus(diff);
-    };
-    const items = [];
-    if (!has.due) {
-      for (const [label, d] of [["Сьогодні", plus(0)], ["Завтра", plus(1)], ["П’ятниця", nextWeekday(4)], ["Понеділок", nextWeekday(0)], ["Через тиждень", plus(7)]]) {
-        items.push({ kind: "due", group: "Дедлайн", label, hint: fcFmtUkShort(d), value: fcIsoLocal(d) });
-      }
-      items.push({ kind: "due-pick", group: "Дедлайн", label: "Інша дата…", hint: "" });
-    }
-    if (!has.assignee) for (const u of people.slice(0, needle ? 40 : 5)) items.push(personItem(u));
-    if (!has.priority) {
-      items.push({ kind: "priority", group: "Пріоритет", label: "Високий", hint: "", value: "high" });
-      items.push({ kind: "priority", group: "Пріоритет", label: "Низький", hint: "", value: "low" });
-    }
-    const shown = needle ? items.filter((it) => `${it.group} ${it.label}`.toLocaleLowerCase("uk").includes(needle)) : items;
-    return shown.map((it, i) => ({ ...it, firstInGroup: i === 0 || shown[i - 1].group !== it.group }));
-  }
-  renderSuggestion(item, el) {
-    el.classList?.add?.("fc-task-suggest-item");
-    const row = el.createDiv({ cls: "fc-task-suggest-row", attr: { "data-fc-task-suggest": item.kind } });
-    row.createSpan({ text: item.firstInGroup === false ? "" : (item.group || ""), cls: "fc-task-suggest-group" });
-    row.createSpan({ text: item.label, cls: "fc-task-suggest-label" });
-    if (item.hint) row.createSpan({ text: item.hint, cls: "fc-task-suggest-hint" + (item.kind === "due" ? " is-date" : "") });
-  }
-  selectSuggestion(item) {
-    const ctx = this.context;
-    if (!ctx?.editor) return;
-    const { editor, start, end } = ctx;
-    if (item.kind === "due-pick") {
-      this.close?.();
-      this.plugin?.openTaskDatePicker?.((iso) => fcApplyTaskField(editor, start, end, "due", iso));
-      return;
-    }
-    fcApplyTaskField(editor, start, end, item.kind, item.value);
-  }
-} : null;
-
 class FlightClubSettingTab extends BasePluginSettingTab {
   constructor(app, plugin) {
     super(app, plugin);
@@ -4391,9 +4046,45 @@ module.exports = class FlightClubMarkdown extends Plugin {
     this._mentionCache = new Map();
     this.ensureSyncArchiveIgnored();
     this.ensureAttachmentSameFolder();
+    const postLiveGraceMs = FC_DRIVE_SYNC?.syncCore?.leases?.POST_LIVE_GRACE_MS || 60_000;
     this.fileLeaseManager = typeof FC_DRIVE_SYNC?.createFileLeaseManager === "function"
-      ? FC_DRIVE_SYNC.createFileLeaseManager({ liveGraceMs: 5_000 })
+      ? FC_DRIVE_SYNC.createFileLeaseManager({ liveGraceMs: postLiveGraceMs })
       : null;
+    this.ephemeralLiveState = new Map();
+    this.lastCanvasInteractionAt = new Map();
+    this._canvasViewSyncedVersion = new WeakMap();
+    this._canvasCasTimers = new Map();
+    this._canvasBoundContainers = new WeakSet();
+    this.lastAmbiguousFolders = [];
+    this.safeVaultIo = typeof FC_SAFE_VAULT_IO?.createSafeVaultIo === "function"
+      ? FC_SAFE_VAULT_IO.createSafeVaultIo({
+        app: this.app,
+        TFile,
+        TFolder,
+        markInternalPath: (p) => this.markInternalSyncWrite?.(p),
+      })
+      : (typeof FC_DRIVE_SYNC?.createSafeVaultIo === "function"
+        ? FC_DRIVE_SYNC.createSafeVaultIo({
+          app: this.app,
+          TFile,
+          TFolder,
+          markInternalPath: (p) => this.markInternalSyncWrite?.(p),
+        })
+        : null);
+    // INV-5 (M7): Auto-pin userPinnedLocalRoot on upgrade if user already has a populated localVaultRoot on disk.
+    if (this.vaultConfig.localVaultRoot && !this.vaultConfig.userPinnedLocalRoot) {
+      const curRoot = String(this.vaultConfig.localVaultRoot).trim().replace(/^\/+|\/+$/g, "");
+      const curFold = curRoot.normalize("NFC").toLowerCase();
+      const populatedOnDisk = Boolean(
+        curRoot && (
+          this.app?.vault?.getAbstractFileByPath?.(curRoot) ||
+          [...(this.driveFiles?.keys?.() || [])].some((p) => String(p || "").normalize("NFC").toLowerCase().startsWith(curFold + "/"))
+        ),
+      );
+      if (populatedOnDisk) {
+        this.vaultConfig.userPinnedLocalRoot = true;
+      }
+    }
     this._vaultStateStoreRootId = null;
     this._vaultStateStoreNeedsInit = false;
     this.vaultStateStore = this.ensureVaultStateStoreForRoot();
@@ -4402,11 +4093,21 @@ module.exports = class FlightClubMarkdown extends Plugin {
       app: this.app, TFile, TFolder, requestUrl:options=>this.timedSiteRequest(options), origin: SITE,
       getIdentity: () => this.alive && this.vaultConfig.deviceToken && this.vaultConfig.pairedUserId
         ? { token: this.vaultConfig.deviceToken, userId: this.vaultConfig.pairedUserId } : null,
-      remember: (path, baseline) => this.driveFiles.set(path, baseline),
+      remember: (path, baseline) => {
+        this.driveFiles.set(path, baseline);
+        this.invalidateDriveStructureCaches?.();
+      },
       parseYaml: obsidian.parseYaml,
       getLocalRoot: () => this.vaultConfig.localVaultRoot || "",
       ...(this.fileLeaseManager ? { leaseManager: this.fileLeaseManager } : {}),
       ...(this.vaultStateStore ? { stateStore: this.vaultStateStore } : {}),
+      ...(this.safeVaultIo ? { safeVaultIo: this.safeVaultIo } : {}),
+      onCanvasDiskUpdated: (localPath, canvasText, meta) => {
+        this.refreshOpenCanvasViews?.(localPath, canvasText, meta);
+      },
+      isStaleCanvasPush: (fileObj, outgoingText, baseline) => (
+        Boolean(this.isStaleCanvasRamPush?.(fileObj, outgoingText, baseline))
+      ),
     });
     this.treeSync = FC_TREE_SYNC.createObsidianSync({
       app: this.app, TFile, TFolder, requestUrl:options=>this.timedSiteRequest(options), origin: SITE,
@@ -4485,9 +4186,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
         });
       } catch {}
     }
-    this._noteTasksCache = new Map();
     this._recentRemoteCommitPulls = new Map();
-    this.obsidianActiveUsers = [];
 
     if (typeof this.addSettingTab === "function") {
       try {
@@ -4581,6 +4280,9 @@ module.exports = class FlightClubMarkdown extends Plugin {
       this.app.workspace.on("file-open", (file) => {
         if (file instanceof TFile && ["md", "canvas", "base"].includes(file.extension.toLowerCase())) this.lastMarkdownFile = file;
         if (file?.path) this.markNoteReviewed(file.path);
+        if (file?.path && /\.canvas$/i.test(file.path)) {
+          this.bindCanvasInteractionTrackers?.(file);
+        }
         if (file?.path && /\.md$/i.test(file.path) && !isTemplateOrArchivePath(file.path)) {
           this.eventPublishFlagState?.set(file.path, this.readPublishCheckboxFlag(file));
           void this.refreshEventPublishAnalysis?.(file);
@@ -4635,11 +4337,20 @@ module.exports = class FlightClubMarkdown extends Plugin {
 
     this.registerEvent(this.app.metadataCache.on("changed", file => {
       if (file?.path && /\.md$/i.test(file.path)) {
-        this._personFunnelIndexCache = null;
-        this._noteTasksCache?.delete?.(file.path);
-        this.notifyGraphViewsVaultChanged?.();
+        this.notifyGraphViewsVaultChanged?.(file);
         this.handleEventMetadataChanged?.(file);
-        if (isPlatformItemPath(file.path) || isPlatformPersonPath(file.path) || this.personStatusForPath?.(file.path)) {
+        const fm = this.app?.metadataCache?.getFileCache?.(file)?.frontmatter || null;
+        const isItem = isPlatformItemPath(file.path);
+        const isPersonCandidate = this.isPersonMetadataCandidate?.(file, fm) || false;
+        if (isPersonCandidate) {
+          if (this._personIndexRefreshTimer) clearTimeout(this._personIndexRefreshTimer);
+          this._personIndexRefreshTimer = setTimeout(() => {
+            this._personIndexRefreshTimer = null;
+            if (!this.alive) return;
+            this._personFunnelIndexCache = null;
+            this.renderFileExplorerBadges();
+          }, 1_000);
+        } else if (isItem) {
           if (this._badgeRefreshTimer) clearTimeout(this._badgeRefreshTimer);
           this._badgeRefreshTimer = setTimeout(() => {
             this._badgeRefreshTimer = null;
@@ -4770,6 +4481,11 @@ module.exports = class FlightClubMarkdown extends Plugin {
       hotkeys: [{ modifiers: ["Alt", "Shift"], key: "G" }],
       callback: () => void this.startVaultDownload(message => new Notice(message)),
     });
+    this.addCommand({
+      id: "open-time-machine-recovery",
+      name: "FlightClub Time Machine / Відновлення локальних версій (WAL)",
+      callback: () => void this.openTimeMachineModal(),
+    });
     // Clear, intuitive commands with default hotkeys
     this.addCommand({
       id: "open-command-deck",
@@ -4883,55 +4599,6 @@ module.exports = class FlightClubMarkdown extends Plugin {
       name: "Календар дейлі в бічній панелі",
       callback: () => void this.activateDailyCalendarView(),
     });
-    if (FlightClubTaskSuggest && typeof this.registerEditorSuggest === "function") {
-      try { this.registerEditorSuggest(fcCreateTaskSuggest(this.app, this)); } catch {}
-    }
-    if (typeof this.registerMarkdownPostProcessor === "function") {
-      try { this.registerMarkdownPostProcessor((element) => fcDecorateTaskMetadata(element)); } catch {}
-    }
-    this.addCommand({
-      id: "add-markdown-task",
-      name: "Додати задачу [ ] у нотатку Markdown",
-      hotkeys: [{ modifiers: ["Alt", "Shift"], key: "T" }],
-      callback: () => {
-        const view = typeof MarkdownView === "function" ? this.app?.workspace?.getActiveViewOfType?.(MarkdownView) : null;
-        const file = view?.file || this.activeNote?.() || null;
-        const sel = view?.editor?.getSelection?.()?.trim?.() || "";
-        this.openQuickTaskModal({
-          defaultProjectPath: file?.path || "",
-          initialText: sel,
-          editor: view?.editor || null,
-        });
-      },
-    });
-    this.addCommand({
-      id: "open-my-tasks-view",
-      name: "Відкрити задачі FlightClub ([ ] у Markdown)",
-      callback: () => void this.activateZoneGraphView("domains", { layout: "tasks" }),
-    });
-    if (typeof this.app?.workspace?.on === "function") {
-      try {
-        this.registerEvent(
-          this.app.workspace.on("editor-menu", (menu, editor, info) => {
-            const file = info?.file ?? this.activeNote?.();
-            if (!file || !/\.md$/i.test(file.path || "")) return;
-            const sel = editor?.getSelection?.()?.trim?.() || "";
-            menu.addItem((item) =>
-              item
-                .setTitle("Додати задачу [ ]")
-                .setIcon("check-square")
-                .onClick(() =>
-                  this.openQuickTaskModal({
-                    defaultProjectPath: file.path,
-                    initialText: sel,
-                    editor,
-                  }),
-                ),
-            );
-          }),
-        );
-      } catch {}
-    }
     this.addCommand({
       id: "manage-team-plugins",
       name: "ADMAX: Налаштувати спільні плагіни команди",
@@ -5218,6 +4885,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
         if (!this.alive) return;
         registerVaultWatchers();
         this.pruneStaleDriveTrackers?.();
+        this.syncOpenCanvasLeafVersions?.();
         this.versionPromptReady=true;void this.checkPluginVersion(false,true);
         void this.activateDockView(false);
         void this.syncIndexFromSite(false);
@@ -5232,6 +4900,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       });
     } else {
       registerVaultWatchers();
+      this.syncOpenCanvasLeafVersions?.();
       this.setupFileExplorerObserver();
       this.renderFileExplorerBadges();
       this.enhanceNativeObsidianGraphLeaves();
@@ -5312,12 +4981,14 @@ module.exports = class FlightClubMarkdown extends Plugin {
     this.pendingPair = null;
     if (this.pairTimer) clearTimeout(this.pairTimer);
     clearTimeout(this._graphAutoRefreshTimer);
+    clearTimeout(this._personIndexRefreshTimer);
+    clearTimeout(this._collabThrottleTimer);
     clearTimeout(this.publishCheckTimer);
     clearTimeout(this.folderSyncTimer);
     for (const timer of this.priorityCanvasJobs?.values() ?? []) clearTimeout(timer);
     clearTimeout(this.treeBadgeExpiryTimer);
     this.treeBadgeExpiryTimer = null;
-    if (this.baselineTimer) { clearTimeout(this.baselineTimer); void this.persist().catch(() => {}); }
+    if (this.baselineTimer) { clearTimeout(this.baselineTimer); this.baselineTimer = null; void this.persist().catch(() => {}); }
     this.clearJoinToasts?.();
     this.stopLiveSession();
     this.closeUpdateDetails?.();
@@ -5512,12 +5183,17 @@ module.exports = class FlightClubMarkdown extends Plugin {
       const current = vault.getConfig("userIgnoreFilters");
       const list = Array.isArray(current) ? current.filter(v => typeof v === "string") : [];
       const toAdd = [];
-      if (!list.some(p => p === "FlightClub Sync Archive/" || p === "^FlightClub Sync Archive/" || p === "FlightClub Sync Archive")) {
-        toAdd.push("FlightClub Sync Archive/");
+      const localRoot = String(this.vaultConfig?.localVaultRoot || "").trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+      const rootPrefix = localRoot ? `${localRoot}/` : "";
+      const archiveDirs = localRoot
+        ? [`${rootPrefix}FlightClub Sync Archive/`, `${rootPrefix}інше/00 FlightClub Sync Archive/`]
+        : ["FlightClub Sync Archive/", "інше/00 FlightClub Sync Archive/"];
+      if (!list.some(p => p === archiveDirs[0] || p === "^" + archiveDirs[0] || p === archiveDirs[0].slice(0, -1))) {
+        toAdd.push(archiveDirs[0]);
       }
-      if ((vault.getAbstractFileByPath?.("інше") || vault.getAbstractFileByPath?.("інше/00 FlightClub Sync Archive")) &&
+      if ((vault.getAbstractFileByPath?.(`${rootPrefix}інше`) || vault.getAbstractFileByPath?.(`${rootPrefix}інше/00 FlightClub Sync Archive`)) &&
           !list.some(p => p.includes("00 FlightClub Sync Archive"))) {
-        toAdd.push("інше/00 FlightClub Sync Archive/");
+        toAdd.push(archiveDirs[1]);
       }
       if (!toAdd.length) return false;
       vault.setConfig("userIgnoreFilters", [...list, ...toAdd]);
@@ -5525,6 +5201,440 @@ module.exports = class FlightClubMarkdown extends Plugin {
     } catch {
       return false;
     }
+  }
+
+  async openTimeMachineModal(initialPathFilter = "") {
+    this.dialog?.close();
+    const modal = new Modal(this.app);
+    this.dialog = modal;
+    modal.onOpen = () => {
+      modal.modalEl?.addClass?.("fc-modal");
+      modal.titleEl.setText("FlightClub Time Machine · Відновлення (WAL)");
+      const wrap = modal.contentEl.createDiv({ cls: "fc-modal fc-time-machine-modal", attr: { "data-fc-time-machine-modal": "1" } });
+      wrap.createEl("p", {
+        cls: "fc-deck-row-meta",
+        text: "Локальний журнал попередніх версій перед кожним перезаписом або видаленням синхронізації.",
+      });
+      const filterRow = wrap.createDiv({ cls: "fc-tm-filter-row" });
+      const searchInput = filterRow.createEl("input", {
+        cls: "fc-tm-filter-input",
+        attr: { type: "search", placeholder: "Фільтр за назвою або шляхом…", value: initialPathFilter || "", "data-fc-tm-filter": "1" },
+      });
+      const statusEl = wrap.createEl("p", { cls: "fc-sync-status", attr: { role: "status" } });
+      const listEl = wrap.createDiv({ cls: "fc-tm-list", attr: { "data-fc-tm-list": "1" } });
+
+      const renderSnapshots = async () => {
+        listEl.empty();
+        if (!this.safeVaultIo || typeof this.safeVaultIo.listSnapshots !== "function") {
+          listEl.createEl("p", { cls: "fc-deck-row-meta", text: "Локальний журнал WAL ще не ініціалізовано." });
+          return;
+        }
+        const entries = await this.safeVaultIo.listSnapshots({ pathFilter: searchInput.value || "", limit: 80 });
+        if (!entries.length) {
+          listEl.createEl("p", { cls: "fc-deck-row-meta", text: "Збережених WAL-знімків поки немає." });
+          return;
+        }
+        for (const entry of entries) {
+          const row = listEl.createDiv({ cls: "fc-tm-row", attr: { "data-fc-tm-entry": entry.walFile } });
+          const info = row.createDiv({ cls: "fc-tm-meta" });
+          info.createEl("strong", { cls: "fc-tm-path", text: entry.path || entry.walFile });
+          const when = new Date(Number(entry.ts) || 0).toISOString().replace("T", " ").slice(0, 19);
+          const kb = Math.max(1, Math.round((Number(entry.prevBytes) || 0) / 1024));
+          const nodesPart = Number.isFinite(entry.prevNodes)
+            ? ` · ${entry.prevNodes} карток${Number.isFinite(entry.nextNodes) ? ` → ${entry.nextNodes}` : ""}`
+            : "";
+          info.createEl("div", {
+            cls: "fc-tm-sub",
+            text: `${when} UTC · ${entry.op || "write"}${entry.reason ? ` (${entry.reason})` : ""} · ${kb} KB${nodesPart}`,
+          });
+          const restoreBtn = row.createEl("button", {
+            cls: "mod-cta fc-tm-restore-btn",
+            text: "Відновити",
+            attr: { type: "button", "data-fc-tm-restore": entry.walFile },
+          });
+          restoreBtn.addEventListener("click", async () => {
+            restoreBtn.disabled = true;
+            statusEl.textContent = `Відновлюємо ${entry.path}…`;
+            try {
+              await this.safeVaultIo.restoreSnapshot(entry);
+              this.dirtyDriveFiles ??= new Set();
+              if (entry.path) this.dirtyDriveFiles.add(entry.path);
+              statusEl.textContent = `Відновлено: ${entry.path}`;
+              new Notice(`Відновлено попередню версію: ${entry.path}`);
+              await renderSnapshots();
+            } catch (err) {
+              statusEl.textContent = err?.message || "Не вдалося відновити знімок.";
+              restoreBtn.disabled = false;
+            }
+          });
+        }
+      };
+
+      searchInput.addEventListener("input", () => void renderSnapshots());
+      void renderSnapshots();
+    };
+    modal.onClose = () => {
+      if (this.dialog === modal) this.dialog = null;
+      modal.contentEl.empty();
+    };
+    modal.open();
+  }
+
+  auditCanvasLeafVersion(leaf, file = null) {
+    const view = leaf?.view;
+    const targetFile = file || view?.file;
+    if (!leaf || !targetFile || !/\.canvas$/i.test(String(targetFile.path || ""))) return null;
+    this._canvasViewSyncedVersion ??= new WeakMap();
+    const existingVer = this._canvasViewSyncedVersion.get(leaf);
+    if (existingVer) return existingVer;
+    const baseline = this.driveBaselineFor?.(targetFile) || this.driveFiles?.get?.(targetFile.path);
+    if (!baseline?.version) return null;
+    const cachedBase = baseline.fileId ? this.getCachedCanvasBase?.(baseline.fileId) : null;
+    const committedNodeCount = Number.isFinite(baseline.committedNodeCount)
+      ? baseline.committedNodeCount
+      : (cachedBase ? (FC_DRIVE_SYNC?.readCanvas?.(cachedBase)?.nodes?.length ?? null) : null);
+    let ramData = null;
+    try {
+      ramData = typeof view?.canvas?.getData === "function" ? view.canvas.getData() : null;
+    } catch {}
+    if (ramData && typeof ramData === "object") {
+      const ramRaw = JSON.stringify(ramData);
+      const ramNodes = Array.isArray(ramData.nodes) ? ramData.nodes.length : null;
+      if (cachedBase && typeof FC_DRIVE_SYNC?.canvasContentEquals === "function") {
+        if (FC_DRIVE_SYNC.canvasContentEquals(ramRaw, cachedBase, { stripMediaUrl: true, ignoreOrder: true })) {
+          this._canvasViewSyncedVersion.set(leaf, String(baseline.version));
+          return String(baseline.version);
+        }
+        const mono = typeof FC_DRIVE_SYNC?.checkCanvasMonotonicity === "function"
+          ? FC_DRIVE_SYNC.checkCanvasMonotonicity(cachedBase, ramRaw)
+          : null;
+        if ((mono && mono.shrunk) || (Number.isFinite(committedNodeCount) && ramNodes !== null && ramNodes < committedNodeCount)) {
+          // Stale background CanvasView RAM drops committed nodes -> mark explicitly stale ("0"), NEVER baseline.version!
+          this._canvasViewSyncedVersion.set(leaf, "0");
+          return "0";
+        }
+      } else if (Number.isFinite(committedNodeCount) && ramNodes !== null && ramNodes < committedNodeCount) {
+        this._canvasViewSyncedVersion.set(leaf, "0");
+        return "0";
+      }
+      this._canvasViewSyncedVersion.set(leaf, String(baseline.version));
+      return String(baseline.version);
+    }
+    return null;
+  }
+
+  syncOpenCanvasLeafVersions() {
+    const leaves = this.app?.workspace?.getLeavesOfType?.("canvas") || [];
+    for (const leaf of leaves) {
+      const f = leaf?.view?.file;
+      if (f?.path && /\.canvas$/i.test(f.path)) {
+        this.bindCanvasInteractionTrackers?.(f);
+      }
+    }
+  }
+
+  bindCanvasInteractionTrackers(file) {
+    if (!file || !/\.canvas$/i.test(String(file.path || ""))) return;
+    this.lastCanvasInteractionAt ??= new Map();
+    this._canvasBoundContainers ??= new WeakSet();
+    const leaves = this.app?.workspace?.getLeavesOfType?.("canvas") || [];
+    for (const leaf of leaves) {
+      const view = leaf?.view;
+      if (view?.file?.path !== file.path) continue;
+      // Audit RAM vs committed baseline BEFORE binding interaction handlers (never blindly stamp baseline.version!).
+      this.auditCanvasLeafVersion(leaf, file);
+      const container = view.containerEl;
+      if (!container || typeof container.addEventListener !== "function" || this._canvasBoundContainers.has(container)) continue;
+      this._canvasBoundContainers.add(container);
+      const recordTouch = () => {
+        const curFile = view.file || file;
+        if (curFile?.path) this.lastCanvasInteractionAt.set(curFile.path, Date.now());
+      };
+      for (const evName of ["pointerdown", "pointerup", "keydown"]) {
+        try {
+          if (typeof this.registerDomEvent === "function") this.registerDomEvent(container, evName, recordTouch);
+          else container.addEventListener(evName, recordTouch);
+        } catch {}
+      }
+    }
+  }
+
+  isCanvasViewHoldingUnsavedRam(file) {
+    if (!file || !/\.canvas$/i.test(String(file.path || ""))) return false;
+    const leaves = this.app?.workspace?.getLeavesOfType?.("canvas") || [];
+    for (const leaf of leaves) {
+      const view = leaf?.view;
+      if (view?.file?.path !== file.path || !view?.canvas) continue;
+      if (this.isCanvasActivelyEditing?.(file, view)) return true;
+      try {
+        const data = view.canvas.getData?.();
+        if (!data || typeof data !== "object") continue;
+        const ramRaw = JSON.stringify(data);
+        const baseline = this.driveBaselineFor?.(file) || this.driveFiles?.get?.(file.path);
+        const cachedBase = baseline?.fileId ? this.getCachedCanvasBase?.(baseline.fileId) : null;
+        if (cachedBase && typeof FC_DRIVE_SYNC?.canvasContentEquals === "function") {
+          if (!FC_DRIVE_SYNC.canvasContentEquals(ramRaw, cachedBase, { stripMediaUrl: true, ignoreOrder: true })) {
+            const loadedVer = this._canvasViewSyncedVersion?.get?.(leaf) || null;
+            // If RAM differs from committed base AND the tab was synced to the current baseline version, those are unsaved local edits!
+            if (!loadedVer || !baseline?.version || String(loadedVer) === String(baseline.version)) {
+              return true;
+            }
+          }
+        }
+      } catch {}
+    }
+    return false;
+  }
+
+  /**
+   * M0 FIX (Roman's 24 Dec incident): When Drive sync writes a newer .canvas to disk,
+   * refresh any clean open background CanvasView leaves via importData(parsed, true)
+   * so stale RAM can NEVER overwrite newer committed Drive state when the tab later autosaves!
+   */
+  refreshOpenCanvasViews(localPath, canvasText, meta = {}) {
+    if (!localPath || typeof canvasText !== "string" || !/\.canvas$/i.test(localPath)) return 0;
+    const parsed = FC_DRIVE_SYNC?.readCanvas?.(canvasText);
+    if (!parsed) return 0;
+    const leaves = this.app?.workspace?.getLeavesOfType?.("canvas") || [];
+    let refreshed = 0;
+    this._canvasViewSyncedVersion ??= new WeakMap();
+    for (const leaf of leaves) {
+      const view = leaf?.view;
+      const canvas = view?.canvas;
+      if (!canvas || view?.file?.path !== localPath) continue;
+      if (canvas.isDragging || this.isCanvasActivelyEditing?.(view.file, view) || this.isCanvasViewHoldingUnsavedRam?.(view.file)) continue;
+      const savedTx = canvas.tx;
+      const savedTy = canvas.ty;
+      const savedZoom = canvas.tZoom;
+      const prevApplying = this.liveApplyingRemote;
+      this.liveApplyingRemote = true;
+      try {
+        if (typeof canvas.importData === "function") {
+          canvas.importData(parsed, true);
+        } else if (typeof view.setViewData === "function") {
+          view.setViewData(canvasText, false);
+        } else if (typeof canvas.setData === "function") {
+          canvas.setData(parsed);
+        }
+        if ("data" in view) {
+          try { view.data = canvasText; } catch {}
+        }
+        if (Number.isFinite(savedTx) && Number.isFinite(savedTy) && Number.isFinite(savedZoom)) {
+          if (typeof canvas.setViewport === "function") canvas.setViewport(savedTx, savedTy, savedZoom);
+          else { canvas.tx = savedTx; canvas.ty = savedTy; canvas.tZoom = savedZoom; }
+        }
+        canvas.markViewportChanged?.();
+        canvas.requestFrame?.();
+        if (meta?.version) this._canvasViewSyncedVersion.set(leaf, String(meta.version));
+        refreshed++;
+      } catch {}
+      finally {
+        this.liveApplyingRemote = prevApplying;
+      }
+    }
+    if (this.liveSession?.file?.path === localPath && refreshed > 0) {
+      this.liveSession.lastRawCanvasSerialized = null;
+      this.liveSession.lastObservedCanvasText = this.observeCanvasViewSnapshot?.(this.liveSession.file, canvasText) || canvasText;
+    }
+    return refreshed;
+  }
+
+  /**
+   * M0 FIX (Layer 2): Refuse pushing stale background CanvasView RAM over a newer committed Drive version!
+   * Detects when an open CanvasView leaf still holds an older loaded version (< baseline.version) OR when
+   * outgoing Canvas drops committed nodes without recent interactive Canvas editing.
+   */
+  isStaleCanvasRamPush(file, outgoingText, baseline) {
+    if (!file || typeof outgoingText !== "string" || !baseline?.fileId || !/\.canvas$/i.test(String(file.path || ""))) return false;
+    const leaves = this.app?.workspace?.getLeavesOfType?.("canvas") || [];
+    const baseVer = String(baseline.version || "");
+    const cachedBase = this.getCachedCanvasBase?.(baseline.fileId);
+    const mono = cachedBase && typeof FC_DRIVE_SYNC?.checkCanvasMonotonicity === "function"
+      ? FC_DRIVE_SYNC.checkCanvasMonotonicity(cachedBase, outgoingText)
+      : null;
+    const parsedOut = FC_DRIVE_SYNC?.readCanvas?.(outgoingText);
+    const committedNodeCount = Number.isFinite(baseline.committedNodeCount)
+      ? baseline.committedNodeCount
+      : (mono ? mono.currentNodeCount : null);
+    let hasStaleLoadedLeaf = false;
+    for (const leaf of leaves) {
+      if (leaf?.view?.file?.path !== file.path) continue;
+      const loadedVer = this._canvasViewSyncedVersion?.get?.(leaf) || this.auditCanvasLeafVersion?.(leaf, file);
+      if (loadedVer && /^\d+$/.test(loadedVer) && /^\d+$/.test(baseVer) && BigInt(loadedVer) < BigInt(baseVer)) {
+        hasStaleLoadedLeaf = true;
+        break;
+      }
+    }
+    const shrunkAgainstCommitted = Boolean(
+      (mono && mono.shrunk) ||
+      (Number.isFinite(committedNodeCount) && parsedOut && parsedOut.nodes.length < committedNodeCount),
+    );
+    if (hasStaleLoadedLeaf && shrunkAgainstCommitted) {
+      if (typeof Notice === "function") {
+        new Notice(`Заблоковано відправку застарілої вкладки Canvas «${file.basename}» поверх новішої версії Drive.`, 7000);
+      }
+      return true;
+    }
+    // Also block massive unprompted shrinkage (>25% nodes dropped & >=5 nodes) when user did NOT interact with Canvas recently.
+    const lastTouch = this.lastCanvasInteractionAt?.get?.(file.path) || 0;
+    const interactedRecently = lastTouch > 0 && Date.now() - lastTouch < 60_000;
+    if (
+      shrunkAgainstCommitted &&
+      !interactedRecently &&
+      Number.isFinite(committedNodeCount) &&
+      committedNodeCount >= 5 &&
+      parsedOut &&
+      (committedNodeCount - parsedOut.nodes.length) >= Math.max(5, Math.floor(committedNodeCount * 0.25))
+    ) {
+      if (typeof Notice === "function") {
+        new Notice(`Заблоковано несподіване зменшення Canvas «${file.basename}» (${committedNodeCount} → ${parsedOut.nodes.length} карток). Перевірте файл перед синхронізацією.`, 8000);
+      }
+      return true;
+    }
+    return false;
+  }
+
+  getEphemeralLiveState(file, fileId = null) {
+    if (!this.ephemeralLiveState) return null;
+    return (file?.path ? this.ephemeralLiveState.get(file.path) : null) ||
+      (fileId ? this.ephemeralLiveState.get(`id:${fileId}`) : null) ||
+      null;
+  }
+
+  recordEphemeralLiveFlushState(file, fileId, response) {
+    if (!response || typeof response !== "object") return;
+    this.ephemeralLiveState ??= new Map();
+    const hasExplicitFlag = typeof response.driveCommitted === "boolean" || typeof response.flushState === "string";
+    if (!hasExplicitFlag) return;
+    const flushState = typeof response.flushState === "string"
+      ? response.flushState
+      : (response.driveCommitted === false ? "pending" : "committed");
+    const driveCommitted = response.driveCommitted === true || flushState === "committed";
+    const filePath = file?.path || "";
+    const prev = this.getEphemeralLiveState(file, fileId);
+
+    if (driveCommitted) {
+      const hasPendingLiveHash = Boolean(prev && prev.flushState && prev.flushState !== "committed" && prev.liveSha256);
+      const incomingCommittedSha = response.committedDriveSha256 || response.sha256 || null;
+      const matchesUnflushed = response.forceClearUnflushed === true ||
+        !hasPendingLiveHash ||
+        Boolean(incomingCommittedSha && incomingCommittedSha === prev.liveSha256);
+      if (!matchesUnflushed) {
+        // INV-2 (M1 SERVER-RESTART GUARD): Server rehydrated a committed Drive snapshot whose SHA does NOT match
+        // our unflushed live edits (e.g. server restarted before asyncFlush persisted to Drive!).
+        // NEVER clear ephemeralLiveState or release fileLeaseManager.unflushed!
+        const nowMs = Date.now();
+        const lostEntry = {
+          ...prev,
+          fileId: fileId || prev.fileId || null,
+          committedDriveVersion: response.committedDriveVersion ?? response.version ?? prev.committedDriveVersion ?? null,
+          committedDriveSha256: incomingCommittedSha ?? prev.committedDriveSha256 ?? null,
+          flushState: "permanent_error",
+          flushErrorCode: "SERVER_RESTART_UNFLUSHED",
+          flushErrorMessage: "Сервер перезапустився до збереження змін у Google Drive — локальна версія захищена.",
+          lastUpdatedAt: nowMs,
+        };
+        if (filePath) this.ephemeralLiveState.set(filePath, lostEntry);
+        if (fileId) this.ephemeralLiveState.set(`id:${fileId}`, lostEntry);
+        if (filePath) {
+          this.dirtyDriveFiles ??= new Set();
+          this.dirtyDriveFiles.add(filePath);
+        }
+        if (fileId) this.fileLeaseManager?.setUnflushed?.(fileId, true);
+        if (filePath) this.fileLeaseManager?.setUnflushed?.(filePath, true);
+        if (prev?.flushErrorCode !== "SERVER_RESTART_UNFLUSHED") {
+          if (typeof Notice === "function") {
+            new Notice("Зміни ще НЕ збережено у Google Drive (перезапуск сервера) — локальна копія захищена.", 9000);
+          }
+          if (file && typeof this.scheduleDriveSync === "function") {
+            this.scheduleDriveSync(file.path);
+          }
+        }
+        this.renderLiveBanner?.();
+        return;
+      }
+      if (filePath) this.ephemeralLiveState.delete(filePath);
+      if (fileId) this.ephemeralLiveState.delete(`id:${fileId}`);
+      if (fileId) this.fileLeaseManager?.setUnflushed?.(fileId, false);
+      if (filePath) this.fileLeaseManager?.setUnflushed?.(filePath, false);
+      return;
+    }
+
+    const nowMs = Date.now();
+    const entry = {
+      fileId: fileId || prev?.fileId || null,
+      roomRev: typeof response.rev === "number" ? response.rev : (prev?.roomRev ?? null),
+      liveSha256: response.sha256 || prev?.liveSha256 || null,
+      committedDriveVersion: response.committedDriveVersion ?? response.version ?? prev?.committedDriveVersion ?? null,
+      committedDriveSha256: response.committedDriveSha256 ?? prev?.committedDriveSha256 ?? null,
+      flushState,
+      flushErrorCode: response.flushErrorCode || null,
+      flushErrorMessage: response.flushErrorMessage || null,
+      flushRetries: Number(response.flushRetries) || 0,
+      pendingSinceAt: prev?.pendingSinceAt || nowMs,
+      lastUpdatedAt: nowMs,
+    };
+    if (filePath) this.ephemeralLiveState.set(filePath, entry);
+    if (fileId) this.ephemeralLiveState.set(`id:${fileId}`, entry);
+    if (filePath) {
+      this.dirtyDriveFiles ??= new Set();
+      this.dirtyDriveFiles.add(filePath);
+    }
+    if (fileId) this.fileLeaseManager?.setUnflushed?.(fileId, true);
+    if (filePath) this.fileLeaseManager?.setUnflushed?.(filePath, true);
+
+    if (flushState === "permanent_error" && prev?.flushState !== "permanent_error") {
+      if (typeof Notice === "function") {
+        const codePart = entry.flushErrorCode ? ` (${entry.flushErrorCode})` : "";
+        new Notice(`Зміни ще НЕ збережено у Google Drive${codePart} — локальна копія захищена.`, 9000);
+      }
+      if (file && entry.flushErrorCode !== "CONTENT_LIMIT" && typeof this.scheduleDriveSync === "function") {
+        this.scheduleDriveSync(file.path);
+      }
+    }
+    if (flushState === "permanent_error" || nowMs - entry.pendingSinceAt > 15_000) {
+      this.renderLiveBanner?.();
+    }
+  }
+
+  scheduleCanvasCasSave(file, delayMs = 3_000) {
+    if (!file || !file.path || !/\.canvas$/i.test(file.path)) return;
+    this._canvasCasTimers ??= new Map();
+    const prevTimer = this._canvasCasTimers.get(file.path);
+    if (prevTimer) clearTimeout(prevTimer);
+    this.dirtyDriveFiles ??= new Set();
+    this.dirtyDriveFiles.add(file.path);
+    const timer = setTimeout(() => {
+      this._canvasCasTimers.delete(file.path);
+      if (!this.alive || !this.accountVerified || !this.vaultConfig?.deviceToken) return;
+      if (this.isCanvasActivelyEditing?.(file)) {
+        this.scheduleCanvasCasSave(file, 2_000);
+        return;
+      }
+      const baseline = this.driveBaselineFor?.(file) || this.driveFiles?.get?.(file.path) || null;
+      if (typeof this.driveClient?.pushSingleFile === "function" && baseline?.fileId) {
+        void this.driveClient.pushSingleFile({
+          file,
+          baseline,
+          getShareMeta: (lp, fid) => this.shareMetaForSync?.(lp, fid),
+          markInternalPath: (p) => this.markInternalSyncWrite?.(p),
+        }).then((res) => {
+          if (res?.ok && (res.status === "uploaded" || res.status === "merged" || res.status === "unchanged")) {
+            this.dirtyDriveFiles?.delete?.(file.path);
+            if (this.liveSession?.file === file && res.version) {
+              this.liveSession.revision = res.version;
+              if (res.sha256) this.liveSession.sha256 = res.sha256;
+            }
+            void this.persist?.().catch(() => {});
+          }
+        }).catch(() => {
+          this.scheduleDriveSync?.(file.path);
+        });
+      } else {
+        this.scheduleDriveSync?.(file.path);
+      }
+    }, Math.max(250, delayMs));
+    this._canvasCasTimers.set(file.path, timer);
   }
 
   ensureAttachmentSameFolder({ force = false } = {}) {
@@ -5644,6 +5754,25 @@ module.exports = class FlightClubMarkdown extends Plugin {
     }
   }
 
+  isPersonMetadataCandidate(file, fm = null) {
+    if (!file?.path || !/\.md$/i.test(file.path) || isTemplateOrArchivePath(file.path)) return false;
+    if (isPlatformPersonPath(file.path)) return true;
+    if (this._personFunnelIndexCache?.indexedPaths?.has?.(file.path)) return true;
+    const base = this.driveFiles?.get?.(file.path);
+    if (base?.kind === "platform" && base?.entity === "user") return true;
+    const meta = fm !== null ? fm : (this.app?.metadataCache?.getFileCache?.(file)?.frontmatter || null);
+    if (!meta || typeof meta !== "object") return false;
+    if (meta["fc-kind"] === "user") return true;
+    if (meta["status-profile"] || meta["profile-status"] || meta["status-lead"] || meta["user-funnel-status"] || meta["status-team"] || meta["user-roles"]) {
+      return true;
+    }
+    const stem = String(file.basename || file.path.split("/").pop()?.replace(/\.md$/i, "") || "");
+    if (stem.includes(" - ") && Array.isArray(meta.tags) && meta.tags.some(t => String(t).includes("профіль"))) {
+      return true;
+    }
+    return false;
+  }
+
   buildPersonFunnelIndex() {
     const now = Date.now();
     if (this._personFunnelIndexCache && (now - this._personFunnelIndexCache.at) < 4000) {
@@ -5652,6 +5781,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
     const map = new Map();
     const platformByPerson = new Map();
     const formsByPerson = new Map();
+    const indexedPaths = new Set();
     try {
       const files = typeof this.app?.vault?.getMarkdownFiles === "function" ? this.app.vault.getMarkdownFiles() : [];
       for (const f of files) {
@@ -5660,6 +5790,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
         if (/^(?:Профіль курсантів|SOP\b|Шаблон|Template)/i.test(String(f.basename || "").trim())) continue;
         const fm = this.app?.metadataCache?.getFileCache?.(f)?.frontmatter;
         if (isPlatformPersonPath(f.path)) {
+          indexedPaths.add(f.path);
           const names = [f.basename, extractFrontmatterString(fm?.["user-name"])].filter(Boolean);
           for (const n of names) {
             for (const k of personLookupKeys(n)) {
@@ -5674,6 +5805,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
         const team = normalizeTeamStatus(fm["status-team"]);
         const city = extractFrontmatterString(fm["місто"] ?? fm["event-city"] ?? fm["user-hub"]);
         if (isDashedForm && (funnel || team || (Array.isArray(fm.tags) && fm.tags.some(t => String(t).includes("профіль"))))) {
+          indexedPaths.add(f.path);
           const baseName = String(f.basename).split(" - ")[0].trim();
           const formNames = [baseName, extractFrontmatterString(fm["Імʼя та прізвище"]), extractFrontmatterString(fm["Ім'я та прізвище"])].filter(Boolean);
           for (const n of formNames) {
@@ -5686,6 +5818,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
           continue;
         }
         if (!funnel && !team) continue;
+        indexedPaths.add(f.path);
         const entry = { funnel, team, city, path: f.path, file: f };
         const names = [
           f.basename,
@@ -5704,7 +5837,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
         }
       }
     } catch {}
-    this._personFunnelIndexCache = { at: now, map, platformByPerson, formsByPerson };
+    this._personFunnelIndexCache = { at: now, map, platformByPerson, formsByPerson, indexedPaths };
     return this._personFunnelIndexCache;
   }
 
@@ -7414,7 +7547,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
     const target = this.findLiveDriveFile(fileId, remotePath || opts?.remoteTitle || null);
     if (target) {
       let syncedLatest = false;
-      if (opts?.forceSync && !opts?.skipRemotePull && this.accountVerified && this.vaultConfig?.deviceToken && !this.isActivelyTyping?.(target)) {
+      if (opts?.forceSync && !opts?.skipRemotePull && this.accountVerified && this.vaultConfig?.deviceToken &&
+          !this.isActivelyTyping?.(target) && !this.isEditorDirty?.(target) && !this.isCanvasActivelyEditing?.(target)) {
         const baseline = this.driveBaselineFor?.(target);
         if (baseline && typeof this.driveClient?.pullSingleFile === "function") {
           try {
@@ -7422,6 +7556,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
               file: target,
               baseline,
               archiveLocal: true,
+              skipIfLocalModified: true,
               getShareMeta: (lp, fid) => this.shareMetaForSync(lp, fid),
               markInternalPath: (p) => this.markInternalSyncWrite(p),
             });
@@ -7432,13 +7567,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
                 const view = this.noteView?.(target);
                 if (target.extension?.toLowerCase?.() === "canvas") {
                   await this.hydrateCanvasRemoteImages?.(res.content);
-                  try {
-                    const parsed = JSON.parse(res.content.replace(/^\uFEFF/, ""));
-                    if (typeof view?.canvas?.setData === "function") {
-                      this.liveApplyingRemote = true;
-                      try { view.canvas.setData(parsed); view.canvas.requestFrame?.(); } finally { this.liveApplyingRemote = false; }
-                    }
-                  } catch {}
+                  this.refreshOpenCanvasViews?.(target.path, res.content, { fileId: baseline.fileId, version: res.version });
                 } else if (view?.editor && view.getMode?.() !== "preview" && view.editor.getValue() !== res.content) {
                   this.applyEditorHunksPreservingCursor(view.editor, view.editor.getValue(), res.content, 0);
                 }
@@ -7676,7 +7805,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
       trigger.setAttribute("aria-expanded", "true");
       trigger.setAttribute("aria-controls", panel.id);
       trigger.setAttribute("aria-describedby", panel.id);
-      observer.observe(doc.body, { childList: true, subtree: true });
+      const observeTarget = row.closest?.(".fc-hub-wrap") || trigger.parentElement || doc.body;
+      if (observeTarget) observer.observe(observeTarget, { childList: true, subtree: true });
       panel.addEventListener("pointerenter", () => win.clearTimeout(active?.leaveTimer), options);
       panel.addEventListener("pointerleave", delayClose, options);
       win.addEventListener("resize", position, options);
@@ -7780,8 +7910,18 @@ module.exports = class FlightClubMarkdown extends Plugin {
         } catch {}
       }
     }
+    const hasUnsyncedCanvasEdit = Boolean(
+      session?.isCanvas && (
+        session.retryDelay > 0 ||
+        !this.liveConnected ||
+        (typeof session.base === "string" && typeof session.lastObservedCanvasText === "string" &&
+          !(typeof FC_DRIVE_SYNC?.canvasContentEquals === "function"
+            ? FC_DRIVE_SYNC.canvasContentEquals(session.lastObservedCanvasText, session.base, { stripMediaUrl: true, ignoreOrder: true })
+            : FC_DRIVE_SYNC.canvasTextEquals(session.lastObservedCanvasText, session.base)))
+      ),
+    );
     if (session?.kind === "drive" && session.mode === "live" && !session.conflict &&
-        (session.batch || session.canvasPendingEdit || Date.now() - session.lastTypedAt < 2_500) &&
+        (session.batch || session.canvasPendingEdit || hasUnsyncedCanvasEdit || Date.now() - session.lastTypedAt < 2_500) &&
         this.presenceSessionAuthorized(session)) {
       this.dirtyDriveFiles ??= new Set();
       this.dirtyDriveFiles.add(session.file.path);
@@ -7794,10 +7934,18 @@ module.exports = class FlightClubMarkdown extends Plugin {
     this.selfLivePeer = null;
     if (session?.timer) clearTimeout(session.timer);
     if (session?.canvasWatcher) clearInterval(session.canvasWatcher);
+    if (this.baselineTimer) {
+      clearTimeout(this.baselineTimer);
+      this.baselineTimer = null;
+      if (this.alive) void this.persist().catch(() => {});
+    }
     this.liveBannerEl?.remove();
     this.liveRadarEl?.remove();
     this.liveBannerEl = null;
     this.liveRadarEl = null;
+    this.liveBannerSignature = null;
+    this._liveBannerHovered = false;
+    this._deferredLiveBannerRefresh = false;
     this.refreshCursorDecorations?.();
     if (session?.joined && this.vaultConfig?.deviceToken) {
       if (session.kind === "drive" && session.fileId) {
@@ -8334,6 +8482,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       retryDelay: 0,
       pendingRemotePage: null,
       pendingRemoteRetries: 0,
+      lastRawCanvasSerialized: null,
       lastObservedCanvasText: null,
       lastObservedCanvasSelectionSig: null,
       lastChangedCanvasNodeId: null,
@@ -8363,7 +8512,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
             this.syncLocalCanvasPresence?.(session.file, { view, presenceCtx: directSel });
             this.refreshDockViews?.(true);
             this.renderLiveBanner?.();
-            if (!session.busy && !session.conflict) this.queueLiveCheck(session, 120);
+            if (!session.busy && !session.conflict) this.queueLiveCheck(session, 250);
           }
           if (session.conflict) return;
           const canWriteNow = Boolean(this.vaultConfig?.liveEnabled && this.liveSessionAuthorized(session));
@@ -8371,6 +8520,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
           const data = canvas.getData();
           if (!data || typeof data !== "object") return;
           const rawSerialized = JSON.stringify(data, null, 2) + "\n";
+          if (rawSerialized === session.lastRawCanvasSerialized) return;
+          session.lastRawCanvasSerialized = rawSerialized;
           const sanitized = typeof FC_DRIVE_SYNC?.sanitizeCanvasJson === "function"
             ? FC_DRIVE_SYNC.sanitizeCanvasJson(rawSerialized)
             : (FC_DRIVE_SYNC.readCanvas(rawSerialized) ? { text: rawSerialized, prunedEdges: 0 } : null);
@@ -8396,10 +8547,10 @@ module.exports = class FlightClubMarkdown extends Plugin {
               session.lastChangedCanvasNodeAt = Date.now();
             }
             this.syncLocalCanvasPresence?.(session.file, { view, editing: true });
-            if (!session.busy) this.queueLiveCheck(session, 140);
+            if (!session.busy) this.queueLiveCheck(session, 250);
           }
         } catch {}
-      }, 200);
+      }, 500);
     }
     this.liveSession = session;
     if (session.kind === "drive" && this.fileLeaseManager) {
@@ -8564,39 +8715,154 @@ module.exports = class FlightClubMarkdown extends Plugin {
       .finally(() => { session.canvasAttachmentsBusy = false; });
   }
 
-  async hydrateCanvasRemoteImages(canvasText) {
+  async hydrateCanvasRemoteImages(canvasText, canvasFile = null) {
     if (typeof canvasText !== "string" || !canvasText.trim() || !this.app?.vault) return;
     let parsed;
     try { parsed = JSON.parse(canvasText.replace(/^\uFEFF/, "")); } catch { return; }
     if (!parsed || !Array.isArray(parsed.nodes)) return;
     const SAFE_SITE_MEDIA = /^https:\/\/flightclub\.com\.ua\/m\/[A-Za-z0-9]{12,32}\.(?:png|jpe?g|webp|gif)$/i;
     this.hydratingMediaUrls ??= new Set();
+    const fold = (s) => String(s || "").normalize("NFC").toLowerCase();
+    const localRoot = String(this.vaultConfig?.localVaultRoot || "").trim().normalize("NFC").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+    const loadedEntries = typeof this.app.vault.getAllLoadedFiles === "function" ? this.app.vault.getAllLoadedFiles() : [];
+    const existingFilesByFold = new Map();
+    const existingFoldersByFold = new Map();
+    const existingFilesByName = new Map();
+    const existingTopDirs = new Set();
+    const stripRoot = (p) => {
+      const n = String(p || "").normalize("NFC").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+      if (!localRoot) return n;
+      if (fold(n) === fold(localRoot)) return "";
+      if (fold(n).startsWith(fold(localRoot) + "/")) return n.slice(localRoot.length + 1);
+      return null;
+    };
+    const recordTopDir = (set, relPath) => {
+      if (!relPath || !relPath.includes("/")) return;
+      const top = relPath.split("/")[0];
+      if (top && !top.startsWith(".") && !isSyncArchivePath(top) && !isPlatformFolderPath(top)) {
+        set.add(fold(top));
+      }
+    };
+    for (const entry of loadedEntries) {
+      const ep = typeof entry?.path === "string" ? entry.path : "";
+      if (!ep) continue;
+      const isFolder = (typeof TFolder === "function" && entry instanceof TFolder) || Array.isArray(entry.children);
+      if (isFolder) {
+        if (!existingFoldersByFold.has(fold(ep))) existingFoldersByFold.set(fold(ep), ep);
+        const rel = stripRoot(ep);
+        if (rel && !rel.includes("/") && !rel.startsWith(".") && !isSyncArchivePath(rel) && !isPlatformFolderPath(rel)) {
+          existingTopDirs.add(fold(rel));
+        } else if (rel) {
+          recordTopDir(existingTopDirs, rel);
+        }
+      } else {
+        if (!existingFilesByFold.has(fold(ep))) existingFilesByFold.set(fold(ep), ep);
+        const baseName = fold(ep.split("/").pop() || "");
+        if (baseName) {
+          if (!existingFilesByName.has(baseName)) existingFilesByName.set(baseName, []);
+          existingFilesByName.get(baseName).push(ep);
+        }
+        const rel = stripRoot(ep);
+        if (rel) recordTopDir(existingTopDirs, rel);
+      }
+    }
+    const knownDriveTopDirs = new Set();
+    for (const folderPath of (this.driveFolders?.keys?.() || [])) {
+      const rel = stripRoot(folderPath);
+      if (rel) {
+        const top = rel.split("/")[0];
+        if (top && !top.startsWith(".")) knownDriveTopDirs.add(fold(top));
+      }
+    }
+    for (const mf of (Array.isArray(this._lastManifestFiles) ? this._lastManifestFiles : [])) {
+      const mp = typeof mf?.path === "string" ? mf.path.replace(/^\/+/, "") : "";
+      if (mp && mp.includes("/")) {
+        const top = mp.split("/")[0];
+        if (top && !top.startsWith(".")) knownDriveTopDirs.add(fold(top));
+      }
+    }
+    const hasSyncedVaultStructure = existingTopDirs.size > 0 || knownDriveTopDirs.size > 0;
+    const canvasDirFold = canvasFile?.path && canvasFile.path.includes("/")
+      ? fold(canvasFile.path.slice(0, canvasFile.path.lastIndexOf("/")))
+      : "";
+
     for (const node of parsed.nodes) {
       if (!node || node.type !== "file" || typeof node.file !== "string" || typeof node.fc_media_url !== "string") continue;
       if (!SAFE_SITE_MEDIA.test(node.fc_media_url)) continue;
-      if (this.app.vault.getAbstractFileByPath(node.file)) continue;
-      const targetPath = node.file.replace(/\\/g, "/").replace(/^\/+/, "");
-      if (!targetPath || targetPath.includes("..") || targetPath.startsWith(".obsidian/")) continue;
-      if (this.hydratingMediaUrls.has(targetPath)) continue;
-      this.hydratingMediaUrls.add(targetPath);
+      const rawPath = node.file.normalize("NFC").replace(/\\/g, "/").replace(/^\/+/, "");
+      if (!rawPath || rawPath.includes("..") || rawPath.startsWith(".obsidian/") ||
+          isSyncArchivePath(rawPath) || isPlatformFolderPath(rawPath) || /^FlightClub Shared(?:\/|$)/i.test(rawPath)) {
+        continue;
+      }
+      if (this.app.vault.getAbstractFileByPath(rawPath) || existingFilesByFold.has(fold(rawPath))) continue;
+      let targetPath = rawPath;
+      // INV-5 / L-OBS-04 FIX: When on canonical root "" and a Canvas image carries a legacy "FlightClub/" prefix,
+      // strip the legacy prefix instead of re-hydrating images into a leftover "FlightClub/R - R&D/..." folder!
+      if (!localRoot && /^FlightClub\//i.test(targetPath) && !knownDriveTopDirs.has("flightclub")) {
+        const strippedLegacy = targetPath.replace(/^(?:FlightClub\/)+/i, "");
+        if (strippedLegacy) {
+          if (this.app.vault.getAbstractFileByPath(strippedLegacy) || existingFilesByFold.has(fold(strippedLegacy))) continue;
+          targetPath = strippedLegacy;
+        }
+      }
+      if (localRoot && !fold(targetPath).startsWith(fold(localRoot) + "/")) {
+        targetPath = `${localRoot}/${targetPath}`;
+      }
+      if (this.app.vault.getAbstractFileByPath(targetPath) || existingFilesByFold.has(fold(targetPath))) continue;
+
+      const relInsideRoot = stripRoot(targetPath);
+      if (relInsideRoot === null) continue;
+      const relSegs = relInsideRoot.split("/").filter(Boolean);
+      if (relSegs.length > 1) {
+        const topDirKey = fold(relSegs[0]);
+        // Never spawn a zombie phantom top-level folder (e.g. legacy "rnd/") from a stale Canvas image node after a wipe & resync!
+        if (hasSyncedVaultStructure && !existingTopDirs.has(topDirKey) && !knownDriveTopDirs.has(topDirKey)) {
+          continue;
+        }
+      }
+      const leafNameKey = fold(relSegs[relSegs.length - 1] || "");
+      const parentDirPath = targetPath.includes("/") ? targetPath.slice(0, targetPath.lastIndexOf("/")) : "";
+      if (parentDirPath && !existingFoldersByFold.has(fold(parentDirPath)) && leafNameKey) {
+        const sameNameHits = existingFilesByName.get(leafNameKey) || [];
+        const inCanvasFolder = canvasDirFold && sameNameHits.some((p) => p.includes("/") && fold(p.slice(0, p.lastIndexOf("/"))) === canvasDirFold);
+        if (inCanvasFolder || sameNameHits.length === 1) continue;
+      }
+
+      // Resolve existing ancestor folders case/NFC-insensitively so we reuse e.g. "RND" instead of creating duplicate "rnd".
+      if (targetPath.includes("/")) {
+        const segs = targetPath.split("/");
+        const leaf = segs.pop();
+        let resolvedDir = "";
+        for (const seg of segs) {
+          const candidate = resolvedDir ? `${resolvedDir}/${seg}` : seg;
+          resolvedDir = existingFoldersByFold.get(fold(candidate)) || candidate;
+        }
+        targetPath = resolvedDir ? `${resolvedDir}/${leaf}` : leaf;
+      }
+      if (this.app.vault.getAbstractFileByPath(targetPath) || existingFilesByFold.has(fold(targetPath))) continue;
+      const inflightKey = fold(targetPath);
+      if (this.hydratingMediaUrls.has(inflightKey)) continue;
+      this.hydratingMediaUrls.add(inflightKey);
       try {
         const res = await this.siteRequest({ url: node.fc_media_url, method: "GET", throw: false });
         if (res.status === 200 && res.arrayBuffer && res.arrayBuffer.byteLength > 0 && res.arrayBuffer.byteLength <= 8_388_608) {
           const parts = targetPath.split("/").slice(0, -1);
           for (let i = 1; i <= parts.length; i++) {
             const dir = parts.slice(0, i).join("/");
-            if (!this.app.vault.getAbstractFileByPath(dir)) {
+            if (!this.app.vault.getAbstractFileByPath(dir) && !existingFoldersByFold.has(fold(dir))) {
               this.markInternalSyncWrite?.(dir);
               await this.app.vault.createFolder(dir);
+              existingFoldersByFold.set(fold(dir), dir);
             }
           }
-          if (!this.app.vault.getAbstractFileByPath(targetPath)) {
+          if (!this.app.vault.getAbstractFileByPath(targetPath) && !existingFilesByFold.has(fold(targetPath))) {
             this.markInternalSyncWrite?.(targetPath);
             await this.app.vault.createBinary(targetPath, res.arrayBuffer);
+            existingFilesByFold.set(fold(targetPath), targetPath);
           }
         }
       } catch {}
-      finally { this.hydratingMediaUrls.delete(targetPath); }
+      finally { this.hydratingMediaUrls.delete(inflightKey); }
     }
   }
 
@@ -8621,8 +8887,72 @@ module.exports = class FlightClubMarkdown extends Plugin {
   }
 
   applyEditorHunksPreservingCursor(editor, sourceText, targetText, offsetPrefix = 0) {
-    const hunks = diffToHunks(sourceText, targetText);
+    const normSource = String(sourceText ?? "").replace(/\r\n?/g, "\n");
+    const normTarget = String(targetText ?? "").replace(/\r\n?/g, "\n");
+    const hunks = diffToHunks(normSource, normTarget);
     if (!hunks.length) return true;
+    const mapSelectionOffsets = (aOff, hOff) => {
+      if (aOff === hOff) {
+        const mapped = offsetPrefix + clampOffset(transformOffsetThroughHunks(aOff, hunks, 1), normTarget.length);
+        return { nextAnchor: mapped, nextHead: mapped };
+      }
+      return {
+        nextAnchor: offsetPrefix + clampOffset(transformOffsetThroughHunks(aOff, hunks, -1), normTarget.length),
+        nextHead: offsetPrefix + clampOffset(transformOffsetThroughHunks(hOff, hunks, 1), normTarget.length),
+      };
+    };
+    const cm = editor?.cm;
+    const cmDocLen = cm?.state?.doc?.length;
+    const canAtomicCm = Boolean(
+      cm &&
+      typeof cm.dispatch === "function" &&
+      Number.isFinite(cmDocLen) &&
+      hunks.every((h) => offsetPrefix + h.from >= 0 && offsetPrefix + h.to <= cmDocLen),
+    );
+    if (canAtomicCm) {
+      const cmSel = cm.state?.selection?.main;
+      const hasCursorApi = typeof editor.getCursor === "function" && typeof editor.posToOffset === "function";
+      const anchorOff = cmSel && Number.isFinite(cmSel.anchor)
+        ? Math.max(0, cmSel.anchor - offsetPrefix)
+        : (hasCursorApi ? Math.max(0, editor.posToOffset(editor.getCursor("anchor")) - offsetPrefix) : null);
+      const headOff = cmSel && Number.isFinite(cmSel.head)
+        ? Math.max(0, cmSel.head - offsetPrefix)
+        : (hasCursorApi ? Math.max(0, editor.posToOffset(editor.getCursor("head")) - offsetPrefix) : null);
+      const changes = hunks.map((h) => ({
+        from: offsetPrefix + h.from,
+        to: offsetPrefix + h.to,
+        insert: h.insert,
+      }));
+      let annotations;
+      try {
+        const cmState = require("@codemirror/state");
+        if (cmState?.Transaction?.remote?.of) {
+          annotations = cmState.Transaction.remote.of(true);
+        }
+      } catch {}
+      const maxOut = offsetPrefix + normTarget.length;
+      const selection = anchorOff !== null && headOff !== null
+        ? (() => {
+            const { nextAnchor, nextHead } = mapSelectionOffsets(anchorOff, headOff);
+            return {
+              anchor: clampOffset(nextAnchor, maxOut),
+              head: clampOffset(nextHead, maxOut),
+            };
+          })()
+        : undefined;
+      this.liveApplyingRemote = true;
+      try {
+        cm.dispatch({
+          changes,
+          ...(selection ? { selection } : {}),
+          scrollIntoView: false,
+          ...(annotations !== undefined ? { annotations } : {}),
+        });
+        return true;
+      } finally {
+        this.liveApplyingRemote = false;
+      }
+    }
     const scroll = typeof editor.getScrollInfo === "function" ? editor.getScrollInfo() : null;
     const hasCursorApi = typeof editor.getCursor === "function" && typeof editor.posToOffset === "function" && typeof editor.setSelection === "function";
     const anchorOff = hasCursorApi ? Math.max(0, editor.posToOffset(editor.getCursor("anchor")) - offsetPrefix) : null;
@@ -8638,8 +8968,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
         );
       }
       if (hasCursorApi && anchorOff !== null && headOff !== null) {
-        const nextAnchor = offsetPrefix + clampOffset(transformOffsetThroughHunks(anchorOff, hunks, -1), targetText.length);
-        const nextHead = offsetPrefix + clampOffset(transformOffsetThroughHunks(headOff, hunks, 1), targetText.length);
+        const { nextAnchor, nextHead } = mapSelectionOffsets(anchorOff, headOff);
         editor.setSelection(editor.offsetToPos(nextAnchor), editor.offsetToPos(nextHead));
       }
       if (scroll && typeof editor.scrollTo === "function" && (Number.isFinite(scroll.left) || Number.isFinite(scroll.top))) {
@@ -8665,13 +8994,68 @@ module.exports = class FlightClubMarkdown extends Plugin {
     }
     let applied = false;
     if (typeof this.app.vault.process !== "function") return false;
+    const nextFull = local.frontmatterBlock + content;
+    if (this.safeVaultIo && typeof this.safeVaultIo.safeVaultWrite === "function") {
+      const wr = await this.safeVaultIo.safeVaultWrite(file, nextFull, {
+        op: "live_note_apply",
+        reason: "applyNoteContent",
+        textFile: true,
+        allowShrink: true,
+        processFn: (raw) => {
+          const view = this.noteView(file);
+          if (!stillCurrent() || (view?.editor && view.getMode?.() !== "preview") || raw !== local.raw) return raw;
+          applied = true;
+          return nextFull;
+        },
+      });
+      return Boolean(applied && wr?.ok);
+    }
     await this.app.vault.process(file, (raw) => {
       const view = this.noteView(file);
       if (!stillCurrent() || (view?.editor && view.getMode?.() !== "preview") || raw !== local.raw) return raw;
       applied = true;
-      return local.frontmatterBlock + content;
+      return nextFull;
     });
     return applied;
+  }
+
+  isCanvasActivelyEditing(file, view = null) {
+    const v = view || (file ? this.noteView?.(file) : null);
+    const canvas = v?.canvas;
+    if (!canvas) return false;
+    if (canvas.isDragging) return true;
+    try {
+      const nodes = canvas.nodes;
+      if (nodes) {
+        const iter = typeof nodes.values === "function" ? nodes.values() : Object.values(nodes);
+        for (const node of iter) {
+          if (node && node.isEditing === true) return true;
+        }
+      }
+      const sel = canvas.selection;
+      if (sel && typeof sel[Symbol.iterator] === "function") {
+        for (const item of sel) {
+          if (item && item.isEditing === true) return true;
+        }
+      }
+    } catch {}
+    try {
+      const container = v?.containerEl;
+      const doc = container?.ownerDocument || (typeof document !== "undefined" ? document : null);
+      const active = doc?.activeElement;
+      if (active && (!container || typeof container.contains !== "function" || container.contains(active))) {
+        const tag = String(active.tagName || "").toUpperCase();
+        if (tag === "INPUT" || tag === "TEXTAREA" || active.isContentEditable === true) return true;
+        if (typeof active.closest === "function" && (
+          active.closest(".canvas-group-label") ||
+          active.closest(".cm-editor") ||
+          active.closest(".canvas-node.is-editing")
+        )) {
+          return true;
+        }
+      }
+    } catch {}
+    return false;
   }
 
   async applyRawDriveContent(file, local, content, stillCurrent = () => true, options = {}) {
@@ -8685,11 +9069,12 @@ module.exports = class FlightClubMarkdown extends Plugin {
       if (!parsed || typeof this.app.vault.process !== "function") return false;
       const liveViewBefore = this.noteView(file);
       const liveCanvasBefore = liveViewBefore?.canvas;
-      if (liveCanvasBefore?.isDragging) return false;
+      if (liveCanvasBefore?.isDragging || (!options?.ignoreEditingGuard && this.isCanvasActivelyEditing(file, liveViewBefore))) return false;
       const sameViewSnapshot = () => {
-        const canvas = this.noteView(file)?.canvas;
+        const viewNow = this.noteView(file);
+        const canvas = viewNow?.canvas;
         if (canvas !== local.canvasView || !stillCurrent()) return false;
-        if (canvas?.isDragging) return false;
+        if (canvas?.isDragging || (!options?.ignoreEditingGuard && this.isCanvasActivelyEditing(file, viewNow))) return false;
         const viewData = canvas?.getData?.();
         if (!viewData) return true;
         const viewRaw = JSON.stringify(viewData);
@@ -8709,28 +9094,41 @@ module.exports = class FlightClubMarkdown extends Plugin {
       this.markInternalSyncWrite?.(file.path);
       this.liveApplyingRemote = true;
       try {
-        await this.app.vault.process(file, (disk) => {
-          if (!stillCurrent()) return disk;
-          if (local.canvasView && !sameViewSnapshot()) return disk;
-          const expectedDisk = local.diskRaw ?? local.raw;
-          const diskSemanticallySame =
-            disk === expectedDisk ||
-            disk === localNorm ||
-            (typeof FC_DRIVE_SYNC?.canvasContentEquals === "function" && (
-              FC_DRIVE_SYNC.canvasContentEquals(disk, expectedDisk, { stripMediaUrl: true, ignoreOrder: true }) ||
-              FC_DRIVE_SYNC.canvasContentEquals(disk, localNorm, { stripMediaUrl: true, ignoreOrder: true })
-            )) ||
-            (
-              (String(expectedDisk || "").includes("fc_media_url") || String(disk || "").includes("fc_media_url")) &&
-              FC_DRIVE_SYNC.canvasTextEquals(
-                FC_DRIVE_SYNC.retainCanvasMedia(disk, expectedDisk, localNorm),
-                FC_DRIVE_SYNC.retainCanvasMedia(expectedDisk, disk, localNorm),
-              )
-            );
-          if (!diskSemanticallySame) return disk;
-          written = true;
-          return targetNorm;
-        });
+        const canvasWriteMeta = {
+          op: "live_canvas_apply",
+          reason: "applyRawDriveContent",
+          fileId: this.liveSession?.file === file ? this.liveSession.fileId : (this.driveFiles?.get?.(file.path)?.fileId || null),
+          textFile: true,
+          allowShrink: Boolean(options?.allowShrink),
+          processFn: (disk) => {
+            if (!stillCurrent()) return disk;
+            if (local.canvasView && !sameViewSnapshot()) return disk;
+            const expectedDisk = local.diskRaw ?? local.raw;
+            const diskSemanticallySame =
+              disk === expectedDisk ||
+              disk === localNorm ||
+              (typeof FC_DRIVE_SYNC?.canvasContentEquals === "function" && (
+                FC_DRIVE_SYNC.canvasContentEquals(disk, expectedDisk, { stripMediaUrl: true, ignoreOrder: true }) ||
+                FC_DRIVE_SYNC.canvasContentEquals(disk, localNorm, { stripMediaUrl: true, ignoreOrder: true })
+              )) ||
+              (
+                (String(expectedDisk || "").includes("fc_media_url") || String(disk || "").includes("fc_media_url")) &&
+                FC_DRIVE_SYNC.canvasTextEquals(
+                  FC_DRIVE_SYNC.retainCanvasMedia(disk, expectedDisk, localNorm),
+                  FC_DRIVE_SYNC.retainCanvasMedia(expectedDisk, disk, localNorm),
+                )
+              );
+            if (!diskSemanticallySame) return disk;
+            written = true;
+            return targetNorm;
+          },
+        };
+        if (this.safeVaultIo && typeof this.safeVaultIo.safeVaultWrite === "function") {
+          const wr = await this.safeVaultIo.safeVaultWrite(file, targetNorm, canvasWriteMeta);
+          if (wr?.blocked) return false;
+        } else {
+          await this.app.vault.process(file, canvasWriteMeta.processFn);
+        }
         if (!written) return false;
         const liveView = this.noteView(file);
         const liveCanvas = liveView?.canvas || local.canvasView;
@@ -8789,6 +9187,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
           liveCanvas.requestFrame?.();
         }
         if (this.liveSession?.file === file) {
+          this.liveSession.lastRawCanvasSerialized = null;
           this.liveSession.lastObservedCanvasText = this.observeCanvasViewSnapshot(file, targetNorm);
           this.syncLocalCanvasPresence?.(file, { view: liveView });
         }
@@ -8796,7 +9195,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
         this.dirtyDriveFiles?.delete?.(file.path);
       } finally { this.liveApplyingRemote = false; }
       // Apply the snapshot immediately. Image transfers refresh the same surface later.
-      void this.hydrateCanvasRemoteImages(targetNorm).then(() => {
+      void this.hydrateCanvasRemoteImages(targetNorm, file).then(() => {
         if (stillCurrent() && this.noteView(file)?.canvas === local.canvasView) local.canvasView?.requestFrame?.();
       }).catch(() => {});
       return true;
@@ -8833,7 +9232,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
         const overlapsActiveLine = hunks.some(h => h.from <= lineEnd && h.to >= lineStart);
         if (overlapsActiveLine) return false;
       }
-      const ok = this.applyEditorHunksPreservingCursor(local.editor, currentEditorVal, effectiveTarget, 0);
+      const ok = this.applyEditorHunksPreservingCursor(local.editor, currentEditorNorm, effectiveTarget, 0);
       if (ok) {
         this.dirtyDriveFiles?.delete?.(file.path);
         this.refreshCursorDecorations?.();
@@ -8844,13 +9243,25 @@ module.exports = class FlightClubMarkdown extends Plugin {
     if (typeof this.app.vault.process === "function") {
       this.liveApplyingRemote = true;
       try {
-        await this.app.vault.process(file, (raw) => {
+        const mdProcessFn = (raw) => {
           const view = this.noteView(file);
           const rawNorm = String(raw ?? "").replace(/\r\n?/g, "\n");
           if (!stillCurrent() || (view?.editor && view.getMode?.() !== "preview") || rawNorm !== localNorm) return raw;
           applied = true;
           return targetNorm;
-        });
+        };
+        if (this.safeVaultIo && typeof this.safeVaultIo.safeVaultWrite === "function") {
+          await this.safeVaultIo.safeVaultWrite(file, targetNorm, {
+            op: "live_md_apply",
+            reason: "applyRawDriveContent",
+            fileId: this.liveSession?.file === file ? this.liveSession.fileId : null,
+            textFile: true,
+            allowShrink: true,
+            processFn: mdProcessFn,
+          });
+        } else {
+          await this.app.vault.process(file, mdProcessFn);
+        }
       } finally {
         this.liveApplyingRemote = false;
       }
@@ -8886,20 +9297,31 @@ module.exports = class FlightClubMarkdown extends Plugin {
   }
 
   async rememberDriveLiveBaseline(file, meta, contentText) {
-    if (!file || isSyncArchivePath(file.path) || !meta?.fileId || !this.driveFiles) return;
+    if (!file || isSyncArchivePath(file.path) || !meta?.fileId || !this.driveFiles) return false;
+    // INV-2 (M1 HARD GUARD): NEVER mutate durable driveFiles, canvasBaseCache, or clear dirtyDriveFiles
+    // for an unconfirmed asyncFlush RAM response! Only verified committed Google Drive writes advance baselines.
+    if (meta.driveCommitted === false || (typeof meta.flushState === "string" && meta.flushState !== "committed")) {
+      this.recordEphemeralLiveFlushState?.(file, meta.fileId, meta);
+      return false;
+    }
     const existing = this.driveFiles.get(file.path);
-    if (existing?.kind === "platform") return;
+    if (existing?.kind === "platform") return false;
     const normText = String(contentText ?? "").replace(/\r\n?/g, "\n");
-    const sha = meta.sha256 || await contentHash(normText);
-    const localSha = await contentHash(normText);
+    const committedVer = meta.committedDriveVersion ?? meta.version ?? existing?.version ?? "1";
+    const committedSha = meta.committedDriveSha256 ?? meta.sha256 ?? await contentHash(normText);
+    const sha = committedSha;
+    const localSha = sha;
     const isCanvas = file.extension?.toLowerCase?.() === "canvas" || existing?.kind === "canvas";
     let canvasCanonicalSha256 = existing?.canvasCanonicalSha256;
+    let committedNodeCount = existing?.committedNodeCount;
     if (isCanvas) {
       this.cacheCanvasBase(meta.fileId, normText);
       const canon = typeof FC_DRIVE_SYNC?.canonicalCanvasJson === "function"
         ? FC_DRIVE_SYNC.canonicalCanvasJson(normText, { stripMediaUrl: true, ignoreOrder: true })
         : null;
       if (canon) canvasCanonicalSha256 = await contentHash(canon);
+      const parsedDoc = FC_DRIVE_SYNC?.readCanvas?.(normText);
+      if (parsedDoc) committedNodeCount = parsedDoc.nodes.length;
     }
     const liveFile = this.app?.vault?.getAbstractFileByPath?.(file.path) || file;
     const sm = Number.isFinite(liveFile?.stat?.mtime) && Number.isFinite(liveFile?.stat?.size)
@@ -8909,21 +9331,43 @@ module.exports = class FlightClubMarkdown extends Plugin {
       userId: existing?.userId || this.vaultConfig.pairedUserId,
       fileId: meta.fileId,
       bindingRevision: existing?.bindingRevision || this.vaultConfig.revision,
-      version: meta.version ?? existing?.version ?? "1",
+      version: committedVer,
       sha256: localSha,
       remoteSha256: sha,
       ...(canvasCanonicalSha256 ? { canvasCanonicalSha256 } : {}),
+      ...(Number.isFinite(committedNodeCount) ? { committedNodeCount } : {}),
+      committed: {
+        fileId: meta.fileId,
+        version: committedVer,
+        sha256: localSha,
+        remoteSha256: sha,
+        ...(canvasCanonicalSha256 ? { canonicalSha256: canvasCanonicalSha256 } : {}),
+        ...(Number.isFinite(committedNodeCount) ? { nodeCount: committedNodeCount } : {}),
+        committedAt: Date.now(),
+      },
       kind: existing?.kind || (isCanvas ? "canvas" : "markdown"),
       canEdit: true,
       sourcePath: existing?.sourcePath || file.path,
       ...sm,
     });
+    this.invalidateDriveStructureCaches?.();
     this.dirtyDriveFiles?.delete?.(file.path);
+    this.recordEphemeralLiveFlushState?.(file, meta.fileId, {
+      driveCommitted: true,
+      flushState: "committed",
+      committedDriveSha256: sha,
+      forceClearUnflushed: true,
+    });
+    if (this.liveSession?.file === file) {
+      this.liveSession.lastCommittedBase = normText;
+      this.liveSession.hasUncommittedLiveEdits = false;
+    }
     if (this.baselineTimer) clearTimeout(this.baselineTimer);
     this.baselineTimer = setTimeout(() => {
       this.baselineTimer = null;
       if (this.alive) void this.persist().catch(() => {});
-    }, 1_200);
+    }, 8_000);
+    return true;
   }
 
   async rememberBaseline(file, page, stillCurrent = () => true) {
@@ -8938,7 +9382,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
     this.baselineTimer = setTimeout(() => {
       this.baselineTimer = null;
       void this.persist().catch(() => new Notice("Не вдалося зберегти стан синхронізації."));
-    }, 1_200);
+    }, 8_000);
   }
 
   async receiveLivePage(session, page, acknowledgedText, preRequestLocal = null) {
@@ -8946,8 +9390,11 @@ module.exports = class FlightClubMarkdown extends Plugin {
       if (!this.liveSessionAuthorized(session) || isSyncArchivePath(session.file?.path) || page?.fileId !== session.fileId || typeof page.content !== "string") return;
       const remoteText = page.content.replace(/\r\n?/g, "\n");
       const hasNewerLiveRev = typeof page.rev === "number" && (session.liveRev === null || page.rev > session.liveRev);
-      if (session.isCanvas && !hasNewerLiveRev && /^\d+$/.test(String(page.version ?? "")) &&
-          /^\d+$/.test(String(session.revision ?? "")) && BigInt(page.version) < BigInt(session.revision)) {
+      const revRegressed = typeof page.rev === "number" && session.liveRev !== null && page.rev < session.liveRev;
+      const hasNumericVersions = /^\d+$/.test(String(page.version ?? "")) && /^\d+$/.test(String(session.revision ?? ""));
+      const pageVersionOlder = hasNumericVersions && BigInt(page.version) < BigInt(session.revision);
+      const pageVersionNewer = hasNumericVersions && BigInt(page.version) > BigInt(session.revision);
+      if (session.isCanvas && !hasNewerLiveRev && pageVersionOlder) {
         if (session.pendingCanvasPage === page) session.pendingCanvasPage = null;
         return;
       }
@@ -8957,16 +9404,25 @@ module.exports = class FlightClubMarkdown extends Plugin {
           : FC_DRIVE_SYNC.canvasTextEquals(a, b)
       );
       const ackNorm = typeof acknowledgedText === "string" ? acknowledgedText.replace(/\r\n?/g, "\n") : undefined;
+      this.recordEphemeralLiveFlushState?.(session.file, session.fileId, page);
+      const pageDriveCommitted = page.driveCommitted !== false && (!page.flushState || page.flushState === "committed");
       if (ackNorm !== undefined && (remoteText === ackNorm || (session.isCanvas && canvasEq(remoteText, ackNorm)))) {
+        if (!pageDriveCommitted && !session.hasUncommittedLiveEdits && session.lastCommittedBase === undefined && typeof session.base === "string") {
+          session.lastCommittedBase = session.base;
+        }
         session.base = remoteText;
         session.liveRev = page.rev ?? session.liveRev;
         session.revision = page.version ?? session.revision;
         session.sha256 = page.sha256 ?? await contentHash(remoteText);
         session.conflict = null;
         session.pendingCanvasPage = null;
-        if (session.isCanvas) this.cacheCanvasBase?.(session.fileId, remoteText);
+        if (session.isCanvas && pageDriveCommitted) this.cacheCanvasBase?.(session.fileId, remoteText);
         this.refreshCursorDecorations?.();
-        await this.rememberDriveLiveBaseline(session.file, { fileId: session.fileId, version: session.revision, sha256: session.sha256 }, remoteText);
+        if (pageDriveCommitted) {
+          await this.rememberDriveLiveBaseline(session.file, { fileId: session.fileId, version: session.revision, sha256: session.sha256, driveCommitted: true, flushState: "committed", committedDriveVersion: page.committedDriveVersion, committedDriveSha256: page.committedDriveSha256 }, remoteText);
+        } else {
+          session.hasUncommittedLiveEdits = true;
+        }
         return;
       }
       const local = await this.localNote(session.file);
@@ -8978,12 +9434,67 @@ module.exports = class FlightClubMarkdown extends Plugin {
         ? (FC_DRIVE_SYNC.sanitizeCanvasJson(normalized)?.text ?? normalized)
         : normalized;
       const localNorm = isCanvas ? FC_DRIVE_SYNC.retainCanvasMedia(cleanCanvasLocal, local.diskRaw, session.base, session.canvasAttachments) : normalized;
+      if (revRegressed && !pageVersionNewer) {
+        // Server live room restarted or rehydrated from an older Drive snapshot: NEVER downgrade/wipe local work!
+        // Re-anchor session to the freshly hydrated room and push local forward if it differs.
+        session.base = remoteText;
+        session.liveRev = page.rev;
+        session.revision = page.version ?? session.revision;
+        session.sha256 = page.sha256 ?? await contentHash(remoteText);
+        session.conflict = null;
+        session.pendingCanvasPage = null;
+        session.pendingRemotePage = null;
+        session.pendingRemoteAck = undefined;
+        session.pendingRemoteRetries = 0;
+        this.refreshCursorDecorations?.();
+        const sameAsRemote = localNorm === remoteText || (isCanvas && canvasEq(localNorm, remoteText, { stripMediaUrl: false, ignoreOrder: true }));
+        if (!sameAsRemote) {
+          this.queueLiveCheck(session, 140);
+        }
+        return true;
+      }
       let base = ackNorm ?? session.base;
+      let baseForceNulled = false;
+      const ephLive = this.getEphemeralLiveState?.(session.file, session.fileId);
+      const hasUnflushedLocal = Boolean(
+        session.hasUncommittedLiveEdits ||
+        (ephLive && ephLive.flushState && ephLive.flushState !== "committed") ||
+        page.driveCommitted === false ||
+        (typeof page.flushState === "string" && page.flushState !== "committed"),
+      );
+      const serverLostUnflushed = Boolean(
+        ephLive?.flushErrorCode === "SERVER_RESTART_UNFLUSHED" ||
+        ephLive?.flushState === "permanent_error" ||
+        (hasUnflushedLocal && pageDriveCommitted && ackNorm === undefined),
+      );
+      if (hasUnflushedLocal && isCanvas) {
+        // INV-2 (M1): Local Canvas has unconfirmed / failed async flush — LOCK local against remote-wins overwrite!
+        base = null;
+        baseForceNulled = true;
+      } else if (!isCanvas && (serverLostUnflushed || (revRegressed && pageVersionNewer && ackNorm === undefined))) {
+        // INV-2 (M1 .md GUARD): Server restarted or Drive jumped ahead while .md had unflushed asyncFlush edits!
+        // session.base may equal our 8h local edits (NOT a Drive-committed ancestor). Fall back to verified
+        // lastCommittedBase (0h) for safe 3-way merge, or force base=null -> conflict modal (NEVER wipe local!).
+        if (typeof session.lastCommittedBase === "string" && session.lastCommittedBase !== localNorm) {
+          base = session.lastCommittedBase;
+        } else {
+          base = null;
+          baseForceNulled = true;
+        }
+      }
+      if (revRegressed && pageVersionNewer && ackNorm === undefined && isCanvas) {
+        // Server restarted AND Drive advanced externally: our old session.base / cacheCanvasBase / driveFiles
+        // baseline may reflect unflushed server-RAM edits from before the restart (matching localNorm), NOT a
+        // Drive-committed common ancestor with remoteText. Force base = null and skip untouched-detection so
+        // local edits are NEVER overwritten by remoteText.
+        base = null;
+        baseForceNulled = true;
+      }
       let canvasLocalUntouched = false;
       if (base === null) {
         if (localNorm === remoteText || (isCanvas && canvasEq(localNorm, remoteText))) {
           base = localNorm;
-        } else {
+        } else if (!baseForceNulled) {
           const linked = this.driveBaselineFor?.(session.file);
           const baseline = !isCanvas || linked?.fileId === session.fileId ? linked : null;
           const cachedCanvasBase = isCanvas ? this.getCachedCanvasBase?.(session.fileId) : null;
@@ -9028,9 +9539,17 @@ module.exports = class FlightClubMarkdown extends Plugin {
                 (remoteCanvasCanonSha && baseline.canvasCanonicalSha256 === remoteCanvasCanonSha)
               ),
             );
+            const canvasViewMatchesDisk = !isCanvas || typeof local.diskRaw !== "string" ||
+              canvasEq(localNorm, local.diskRaw, { stripMediaUrl: true, ignoreOrder: true });
+            const canonProvedLocalModified = Boolean(
+              isCanvas && localCanvasCanonSha && baseline?.canvasCanonicalSha256 &&
+              localCanvasCanonSha !== baseline.canvasCanonicalSha256,
+            );
             const statMatchesBaseline = Boolean(
               isCanvas &&
               baseline &&
+              canvasViewMatchesDisk &&
+              !canonProvedLocalModified &&
               Number.isFinite(baseline.localMtime) &&
               Number.isFinite(baseline.localSize) &&
               session.file?.stat?.mtime === baseline.localMtime &&
@@ -9065,10 +9584,21 @@ module.exports = class FlightClubMarkdown extends Plugin {
             if (isCanvas ? matchesBaseline : (matchesBaseline || localBodyNorm === remoteBodyNorm || (!dirty && !baseline && !localNorm.trim()))) {
               base = localNorm;
               if (isCanvas) canvasLocalUntouched = true;
-            } else if (isCanvas && !this.dirtyDriveFiles?.has?.(session.file.path) && !session.canvasPendingEdit && Date.now() - (session.lastTypedAt || 0) > 10_000) {
+            } else if (
+              isCanvas &&
+              baseline &&
+              !baseline.canvasCanonicalSha256 &&
+              canvasViewMatchesDisk &&
+              !this.dirtyDriveFiles?.has?.(session.file.path) &&
+              !session.canvasPendingEdit &&
+              Date.now() - (session.lastTypedAt || 0) > 10_000
+            ) {
               // Fresh join / reopen of an untouched Canvas whose legacy baseline lacks canonical sha:
-              // adopt remote verbatim instead of running null-base union merge (which resurrects deleted cards).
-              const diskNotNewerThanBaseline = !baseline?.localMtime || !session.file?.stat?.mtime || session.file.stat.mtime <= baseline.localMtime;
+              // adopt remote verbatim ONLY when disk stat proves untouched and in-RAM view matches disk.
+              const diskNotNewerThanBaseline = Number.isFinite(baseline.localMtime) &&
+                Number.isFinite(session.file?.stat?.mtime) &&
+                session.file.stat.mtime <= baseline.localMtime &&
+                (!Number.isFinite(baseline.localSize) || !Number.isFinite(session.file?.stat?.size) || session.file.stat.size === baseline.localSize);
               if (diskNotNewerThanBaseline) {
                 base = localNorm;
                 canvasLocalUntouched = true;
@@ -9097,7 +9627,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       if (!stillCurrent()) return;
       let merged;
       if (isCanvas) {
-        if (canvasLocalUntouched) {
+        if (canvasLocalUntouched && !hasUnflushedLocal) {
           merged = remoteText;
         } else {
           merged = FC_DRIVE_SYNC.mergeCanvasJsonText(base, localNorm, remoteText);
@@ -9109,8 +9639,19 @@ module.exports = class FlightClubMarkdown extends Plugin {
               const overlaps = base !== null || !parsedLocal.nodes.length || !parsedRemote.nodes.length ||
                 parsedRemote.nodes.some((n) => localIds.has(n.id));
               if (overlaps) {
-                merged = FC_DRIVE_SYNC.mergeCanvasBestEffort(base, localNorm, remoteText, { prefer: base !== null ? "local" : "remote" });
+                // Untouched local Canvases already took the canvasLocalUntouched branch above; reaching here means
+                // local has real edits (e.g. renamed group label or edited card) which MUST win over stale remote fields!
+                merged = FC_DRIVE_SYNC.mergeCanvasBestEffort(base, localNorm, remoteText, { prefer: "local" });
               }
+            }
+          }
+          // INV-3 Monotonicity Guard: NEVER shrink local Canvas when base is unverified or local has unflushed edits!
+          if (merged !== null && typeof FC_DRIVE_SYNC?.checkCanvasMonotonicity === "function") {
+            const mono = FC_DRIVE_SYNC.checkCanvasMonotonicity(localNorm, merged);
+            if ((mono.shrunk || mono.parseError) && (hasUnflushedLocal || base === null)) {
+              merged = typeof FC_DRIVE_SYNC?.mergeCanvasUnion === "function"
+                ? FC_DRIVE_SYNC.mergeCanvasUnion(localNorm, remoteText)
+                : null;
             }
           }
         }
@@ -9119,21 +9660,25 @@ module.exports = class FlightClubMarkdown extends Plugin {
           merged = null;
         } else {
           merged = mergeMarkdownText(base, localNorm, remoteText);
-          if (merged === null) {
+          if (merged === null && !serverLostUnflushed && !(revRegressed && pageVersionNewer)) {
             merged = mergeMarkdownLiveFallback(base, localNorm, remoteText, true);
           }
         }
       }
       if (merged === null) {
-        if (stillCurrent()) { session.conflict = page; session.pendingCanvasPage = null; session.pendingRemotePage = null; }
+        if (stillCurrent()) { session.conflict = page; session.pendingCanvasPage = null; session.pendingRemotePage = null; session.canvasPendingEdit = false; }
         this.refreshCursorDecorations?.();
         return false;
       }
       if (merged !== localNorm && (!isCanvas || !canvasEq(merged, localNorm, { stripMediaUrl: false, ignoreOrder: true }))) {
-        if (!await this.applyRawDriveContent(session.file, local, merged, stillCurrent)) {
+        const allowCanvasLiveShrink = Boolean(isCanvas && canvasLocalUntouched && !hasUnflushedLocal && pageDriveCommitted);
+        if (!await this.applyRawDriveContent(session.file, local, merged, stillCurrent, { allowShrink: allowCanvasLiveShrink })) {
           if (stillCurrent() && isCanvas) {
             session.pendingCanvasPage = page;
-            session.pendingRemoteRetries = (session.pendingRemoteRetries || 0) + 1;
+            if (ackNorm !== undefined) session.pendingRemoteAck = ackNorm;
+            if (!this.isCanvasActivelyEditing?.(session.file)) {
+              session.pendingRemoteRetries = (session.pendingRemoteRetries || 0) + 1;
+            }
           } else if (stillCurrent()) {
             session.pendingRemotePage = page;
             if (ackNorm !== undefined) session.pendingRemoteAck = ackNorm;
@@ -9142,10 +9687,11 @@ module.exports = class FlightClubMarkdown extends Plugin {
           return false;
         }
       } else if (isCanvas) {
-        void this.hydrateCanvasRemoteImages(merged);
+        void this.hydrateCanvasRemoteImages(merged, session.file);
       }
       if (!stillCurrent()) return false;
       session.base = remoteText;
+      if (pageDriveCommitted) session.lastCommittedBase = remoteText;
       session.liveRev = page.rev ?? session.liveRev;
       session.revision = page.version ?? session.revision;
       session.sha256 = page.sha256 ?? await contentHash(remoteText);
@@ -9155,12 +9701,14 @@ module.exports = class FlightClubMarkdown extends Plugin {
       session.pendingRemoteAck = undefined;
       session.pendingRemoteRetries = 0;
       if (isCanvas) {
-        this.cacheCanvasBase?.(session.fileId, remoteText);
+        if (pageDriveCommitted) this.cacheCanvasBase?.(session.fileId, remoteText);
         session.lastObservedCanvasText = this.observeCanvasViewSnapshot(session.file, merged);
       }
       this.refreshCursorDecorations?.();
       if (merged === remoteText || (isCanvas && canvasEq(merged, remoteText, { stripMediaUrl: false, ignoreOrder: true }))) {
-        await this.rememberDriveLiveBaseline(session.file, { fileId: session.fileId, version: session.revision, sha256: session.sha256 }, remoteText);
+        if (pageDriveCommitted) {
+          await this.rememberDriveLiveBaseline(session.file, { fileId: session.fileId, version: session.revision, sha256: session.sha256, driveCommitted: true, flushState: "committed", committedDriveVersion: page.committedDriveVersion, committedDriveSha256: page.committedDriveSha256 }, remoteText);
+        }
       } else {
         this.queueLiveCheck(session, 140);
       }
@@ -9235,24 +9783,28 @@ module.exports = class FlightClubMarkdown extends Plugin {
       return;
     }
     session.busy = true;
-    session.canvasPendingEdit = false;
+    const hadCanvasPendingEdit = Boolean(session.canvasPendingEdit);
     let delay = 2_500;
+    let liveWriting = false;
     try {
       const isDrive = session.kind === "drive";
       const canWrite = isDrive
         ? Boolean(this.vaultConfig.pairedCanSyncWrite ?? this.vaultConfig.pairedCanEdit ?? this.accountIsAdmax)
         : Boolean(this.vaultConfig.pairedCanEdit);
-      const liveWriting = Boolean(this.vaultConfig.liveEnabled && canWrite);
+      liveWriting = Boolean(this.vaultConfig.liveEnabled && canWrite);
+      if (!liveWriting || session.conflict) {
+        session.canvasPendingEdit = false;
+      }
       const local = await this.localNote(session.file);
       if (!this.presenceSessionAuthorized(session)) return;
       let current = local;
       const queuedPage = session.pendingCanvasPage || session.pendingRemotePage;
-      const queuedAck = session.pendingRemotePage ? session.pendingRemoteAck : undefined;
+      const queuedAck = (session.pendingCanvasPage || session.pendingRemotePage) ? session.pendingRemoteAck : undefined;
       if (queuedPage && liveWriting) {
         await this.receiveLivePage(session, queuedPage, queuedAck);
         if (session.pendingCanvasPage || session.pendingRemotePage) {
-          if ((session.pendingRemoteRetries || 0) <= 10) {
-            delay = 180;
+          if ((session.pendingCanvasPage && this.isCanvasActivelyEditing?.(session.file)) || (session.pendingRemoteRetries || 0) <= 10) {
+            delay = session.pendingCanvasPage && this.isCanvasActivelyEditing?.(session.file) ? 250 : 180;
             return;
           }
           // Avoid deadlocking the poll loop forever if editor stayed busy; force a clean refresh on this tick.
@@ -9272,6 +9824,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
       }
       if (liveWriting && !session.conflict && session.base !== null && !session.batch) {
         if (isDrive && session.isCanvas) {
+          // INV-3 (M0+M4): .canvas uses Presence-Only Live Awareness + debounced synchronous CAS Drive PUT
+          // (NEVER asyncFlush Live Edit auto-overwrite).
           const isDraggingCanvas = Boolean(this.noteView?.(session.file)?.canvas?.isDragging);
           let sendableCanvas = localComparable;
           if (!FC_DRIVE_SYNC.readCanvas(sendableCanvas)) {
@@ -9291,10 +9845,10 @@ module.exports = class FlightClubMarkdown extends Plugin {
               : FC_DRIVE_SYNC.canvasTextEquals(sendableCanvas, session.base)
           );
           if (!session.forceRefresh && typeof sendableCanvas === "string" && !matchesBase && canvasByteLen <= MAX_CANVAS) {
-            session.batch = {
-              opId: fcRandomUuid(), baseRev: session.liveRev, revision: session.revision,
-              baseContent: session.base, baseSha256: session.sha256, content: sendableCanvas, isCanvas: true,
-            };
+            this.scheduleCanvasCasSave?.(session.file, 3_000);
+            if (hadCanvasPendingEdit) session.canvasPendingEdit = false;
+          } else if (hadCanvasPendingEdit && (matchesBase || canvasByteLen > MAX_CANVAS)) {
+            session.canvasPendingEdit = false;
           }
         } else {
           const hunks = diffToHunks(session.base, localComparable);
@@ -9388,6 +9942,11 @@ module.exports = class FlightClubMarkdown extends Plugin {
         if (batch) session.batch = null;
         const oldConflict = isDrive ? (session.conflict?.sha256 || session.conflict?.version) : session.conflict?.updated_at;
         if (isDrive) {
+          const liveFlushMeta = (batch && !response.sha256 && typeof batch.content === "string")
+            ? { ...response, sha256: await contentHash(batch.content) }
+            : response;
+          this.recordEphemeralLiveFlushState?.(session.file, session.fileId, liveFlushMeta);
+          const responseDriveCommitted = response.driveCommitted !== false && (!response.flushState || response.flushState === "committed");
           if (typeof response.content !== "string") {
             session.revision = response.version ?? session.revision;
             session.sha256 = response.sha256 ?? session.sha256;
@@ -9403,22 +9962,56 @@ module.exports = class FlightClubMarkdown extends Plugin {
             if (remoteCanvasChanged) {
               session.canvasRemoteChangedAt = Date.now();
             }
-            const pagePayload = { fileId: response.fileId, rev: response.rev, version: response.version, sha256: response.sha256, content: response.content };
+            const pagePayload = {
+              fileId: response.fileId, rev: response.rev, version: response.version, sha256: response.sha256, content: response.content,
+              driveCommitted: response.driveCommitted, flushState: response.flushState, flushErrorCode: response.flushErrorCode,
+              flushErrorMessage: response.flushErrorMessage, flushRetries: response.flushRetries,
+              committedDriveVersion: response.committedDriveVersion, committedDriveSha256: response.committedDriveSha256,
+            };
             const replayed = session.pendingCanvasAck && FC_DRIVE_SYNC.canvasTextEquals(pagePayload.content, session.pendingCanvasAck);
             const acknowledgement = batch?.content ?? (replayed ? session.pendingCanvasAck : undefined);
             session.pendingCanvasAck = null;
             if (session.conflict) session.conflict = pagePayload;
-            else if (liveWriting) await this.receiveLivePage(session, pagePayload, acknowledgement, preRequestLocal);
-            else {
+            else if (liveWriting && !session.isCanvas) await this.receiveLivePage(session, pagePayload, acknowledgement, preRequestLocal);
+            else if (liveWriting && session.isCanvas) {
+              // INV-3 (M0+M4): Presence-Only on .canvas — NEVER auto-overwrite a locally modified or active Canvas from a live poll!
+              const hasLocalDirtyCanvas = Boolean(this.dirtyDriveFiles?.has?.(session.file.path) || this.isCanvasActivelyEditing?.(session.file));
+              if (!hasLocalDirtyCanvas && responseDriveCommitted) {
+                await this.receiveLivePage(session, pagePayload, acknowledgement, preRequestLocal);
+              } else {
+                session.liveRev = response.rev ?? session.liveRev;
+                session.revision = response.version ?? session.revision;
+                session.sha256 = response.sha256 ?? session.sha256;
+                this.refreshCursorDecorations?.();
+              }
+            } else {
               session.base = pagePayload.content.replace(/\r\n?/g, "\n");
+              if (responseDriveCommitted && !session.hasUncommittedLiveEdits) {
+                session.lastCommittedBase = session.base;
+              }
               session.liveRev = response.rev ?? session.liveRev;
               session.revision = response.version ?? session.revision;
               session.sha256 = response.sha256 ?? session.sha256;
               this.refreshCursorDecorations?.();
             }
           } else if (batch) {
+            if (!session.hasUncommittedLiveEdits && session.lastCommittedBase === undefined && typeof session.base === "string") {
+              session.lastCommittedBase = session.base;
+            }
             session.base = batch.content;
-            await this.rememberDriveLiveBaseline(session.file, { fileId: session.fileId, version: response.version, sha256: response.sha256 }, batch.content);
+            if (responseDriveCommitted) {
+              session.lastCommittedBase = batch.content;
+              session.hasUncommittedLiveEdits = false;
+              await this.rememberDriveLiveBaseline(session.file, {
+                fileId: session.fileId, version: response.version, sha256: response.sha256,
+                driveCommitted: true, flushState: "committed",
+                committedDriveVersion: response.committedDriveVersion, committedDriveSha256: response.committedDriveSha256,
+              }, batch.content);
+            } else {
+              session.hasUncommittedLiveEdits = true;
+              this.dirtyDriveFiles ??= new Set();
+              if (session.file?.path) this.dirtyDriveFiles.add(session.file.path);
+            }
           }
         } else if (liveWriting && response.page) {
           if (session.conflict) session.conflict = response.page;
@@ -9457,6 +10050,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
         if (hasTwoPlusInDoc && !this.vaultConfig.liveEnabled && !this.vaultConfig.livePausedByUser && canWrite && this.liveManualPauseSlug !== session.key) {
           this.vaultConfig.liveEnabled = true;
           this.vaultConfig.livePausedByUser = false;
+          liveWriting = true;
           session.mode = "live";
           void this.persist().catch(() => {});
           if (isDrive && typeof response.content === "string") {
@@ -9478,8 +10072,13 @@ module.exports = class FlightClubMarkdown extends Plugin {
             this.liveManualPauseSlug = null;
           }
           const newConflict = isDrive ? (session.conflict?.sha256 || session.conflict?.version) : session.conflict?.updated_at;
-          if (connectionChanged || peersChanged || selfChanged || oldConflict !== newConflict || batch) {
-            this.renderLiveBanner(); this.updateStatusBar(); this.refreshDockViews(true);
+          const bannerOrStatusChanged = Boolean(connectionChanged || peersChanged || oldConflict !== newConflict);
+          if (bannerOrStatusChanged) {
+            this.renderLiveBanner();
+            this.updateStatusBar();
+          }
+          if (bannerOrStatusChanged || (selfChanged && this.isCollabViewVisible?.())) {
+            this.refreshDockViews(true);
           }
           if (session.isCanvas) {
             const now = Date.now();
@@ -9491,14 +10090,14 @@ module.exports = class FlightClubMarkdown extends Plugin {
             const peerEditing = next.some(p => p.editing || p.action === "typing" || p.action === "editing" || p.action === "selecting");
             const recentlyTyped = Date.now() - session.lastTypedAt < 5_000;
             delay = session.pendingRemotePage
-              ? 180
+              ? 250
               : batch
-                ? 120
+                ? 250
                 : next.length
-                  ? (peerEditing || recentlyTyped ? 250 : 450)
+                  ? (peerEditing || recentlyTyped ? 750 : 1_500)
                   : recentlyTyped
-                    ? 500
-                    : 1_500;
+                    ? 1_500
+                    : 4_000;
           }
         }
       } else if (isDrive && session.isCanvas && result.status === 422 && response?.code === "INVALID_CANVAS") {
@@ -9582,7 +10181,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
       }
     } finally {
       session.busy = false;
-      this.queueLiveCheck(session, session.canvasPendingEdit && !session.retryDelay ? 150 : delay);
+      if (session.conflict || !liveWriting) session.canvasPendingEdit = false;
+      this.queueLiveCheck(session, session.canvasPendingEdit && !session.retryDelay && !session.conflict && liveWriting ? 150 : delay);
     }
   }
 
@@ -9592,24 +10192,50 @@ module.exports = class FlightClubMarkdown extends Plugin {
     if (!session || session.file !== file || key !== slug || session.conflict) return;
     session.lastTypedAt = Date.now();
     if (session.isCanvas) session.canvasPendingEdit = true;
-    if (!session.busy) this.queueLiveCheck(session, session.isCanvas ? 120 : 90);
+    if (!session.busy) this.queueLiveCheck(session, 250);
   }
 
   resolveSyncArchiveRoot() {
-    if (typeof FC_DRIVE_SYNC?.resolveArchiveBase === "function") {
+    const localRoot = String(this.vaultConfig?.localVaultRoot || "").trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+    const resolver = (typeof FC_DRIVE_SYNC !== "undefined" && (FC_DRIVE_SYNC?.syncCore?.paths?.resolveArchiveBase || FC_DRIVE_SYNC?.resolveArchiveBase)) || null;
+    if (typeof resolver === "function") {
       try {
-        const resolved = FC_DRIVE_SYNC.resolveArchiveBase(this.app);
-        if (typeof resolved === "string" && resolved.trim()) return resolved.trim();
+        const resolved = resolver(this.app, localRoot);
+        if (typeof resolved === "string" && resolved.trim()) {
+          const cleanRes = resolved.trim();
+          if (!localRoot || cleanRes.toLocaleLowerCase("uk").startsWith(localRoot.toLocaleLowerCase("uk") + "/")) {
+            return cleanRes;
+          }
+          const v = this.app?.vault;
+          if (v?.getAbstractFileByPath?.(`${localRoot}/інше/00 FlightClub Sync Archive`) ||
+              v?.getAbstractFileByPath?.(`${localRoot}/інше`)) {
+            return `${localRoot}/інше/00 FlightClub Sync Archive`;
+          }
+          if (v?.getAbstractFileByPath?.(`${localRoot}/FlightClub Sync Archive`)) {
+            return `${localRoot}/FlightClub Sync Archive`;
+          }
+          return cleanRes;
+        }
       } catch {}
     }
     try {
-      if (this.app?.vault?.getAbstractFileByPath?.("інше/00 FlightClub Sync Archive") ||
-          this.app?.vault?.getAbstractFileByPath?.("інше")) {
+      const v = this.app?.vault;
+      if (localRoot) {
+        if (v?.getAbstractFileByPath?.(`${localRoot}/інше/00 FlightClub Sync Archive`) ||
+            v?.getAbstractFileByPath?.(`${localRoot}/інше`)) {
+          return `${localRoot}/інше/00 FlightClub Sync Archive`;
+        }
+        if (v?.getAbstractFileByPath?.(`${localRoot}/FlightClub Sync Archive`)) {
+          return `${localRoot}/FlightClub Sync Archive`;
+        }
+      }
+      if (v?.getAbstractFileByPath?.("інше/00 FlightClub Sync Archive") ||
+          v?.getAbstractFileByPath?.("інше")) {
         return "інше/00 FlightClub Sync Archive";
       }
-      if (this.app?.vault?.getAbstractFileByPath?.("FlightClub Sync Archive")) return "FlightClub Sync Archive";
+      if (v?.getAbstractFileByPath?.("FlightClub Sync Archive")) return "FlightClub Sync Archive";
     } catch {}
-    return "FlightClub Sync Archive";
+    return localRoot ? `${localRoot}/FlightClub Sync Archive` : "FlightClub Sync Archive";
   }
 
   async resolveLiveConflict(choice = "compare") {
@@ -9663,7 +10289,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       const actions = wrap.createDiv({ cls: "fc-conflict-actions fc-conflict-actions-top" });
       const backupLabel = wrap.createEl("label", { cls: "fc-conflict-backup-opt" });
       const backupCheckbox = backupLabel.createEl("input", { attr: { type: "checkbox", "data-fc-conflict-backup": "" } });
-      backupCheckbox.checked = false;
+      backupCheckbox.checked = true;
       backupLabel.createSpan({ text: `Зберегти архівну копію попередньої версії у ${this.resolveSyncArchiveRoot()}` });
       const status = wrap.createEl("p", { cls: "fc-sync-status", attr: { role: "status" } });
 
@@ -9814,13 +10440,16 @@ module.exports = class FlightClubMarkdown extends Plugin {
 
           const maybeArchivePrevious = async () => {
             if (!backupCheckbox.checked) return null;
+            if (typeof this.app?.vault?.create !== "function") return null;
             const folder = `${this.resolveSyncArchiveRoot()}/live-conflicts`;
-            const parts = folder.split("/");
-            for (let i = 1; i <= parts.length; i++) {
-              const p = parts.slice(0, i).join("/");
-              if (!this.app.vault.getAbstractFileByPath(p)) {
-                this.markInternalSyncWrite?.(p);
-                await this.app.vault.createFolder(p);
+            if (typeof this.app?.vault?.createFolder === "function") {
+              const parts = folder.split("/");
+              for (let i = 1; i <= parts.length; i++) {
+                const p = parts.slice(0, i).join("/");
+                if (!this.app.vault.getAbstractFileByPath?.(p)) {
+                  this.markInternalSyncWrite?.(p);
+                  await this.app.vault.createFolder(p);
+                }
               }
             }
             const ext = isCanvas ? ".canvas" : ".md";
@@ -10535,7 +11164,11 @@ module.exports = class FlightClubMarkdown extends Plugin {
         if (room.slug && room.slug === this.liveSlug) target.slug = room.slug;
         if (room.outsideDriveRoot && !target.fileId) target.outsideDriveRoot = true;
         if (room.peerDriveRoot && !target.peerDriveRoot) target.peerDriveRoot = room.peerDriveRoot;
-        if (target.fileId) delete target.outsideDriveRoot;
+        if (room.syncBlockReason && !target.fileId) target.syncBlockReason = room.syncBlockReason;
+        if (target.fileId) {
+          delete target.outsideDriveRoot;
+          delete target.syncBlockReason;
+        }
       }
       if (target.fileId) mergedByKey.set("fid:" + String(target.fileId), target);
       const np = normPath(target.path || room.path || "");
@@ -11059,17 +11692,25 @@ module.exports = class FlightClubMarkdown extends Plugin {
         ),
       );
       let targetFile = isCurrent ? active : null;
-      if (!targetFile && room.kind === "drive" && !room.fileId && (room.outsideDriveRoot || peer?.outsideDriveRoot)) {
+      let latestBlockReason = room.syncBlockReason || peer?.syncBlockReason || null;
+      let latestOutsideRoot = Boolean(room.outsideDriveRoot || peer?.outsideDriveRoot);
+      let latestPeerDriveRoot = room.peerDriveRoot || null;
+      if (!targetFile && room.kind === "drive" && !room.fileId && latestOutsideRoot) {
         const localFound = this.findLiveDriveFile?.(null, room.path || room.title || null) || null;
         if (localFound instanceof TFile) {
           await this.openFileInMainWorkspace(localFound);
           targetFile = localFound;
+        } else if (latestBlockReason === "legacy_flightclub") {
+          const docLabel = room.title || room.path || "Файл";
+          const peerLabel = peer?.name || "автор";
+          new Notice(`«${docLabel}» знаходиться у старій підпапці «FlightClub/» у ${peerLabel}. Попросіть учасника натиснути «Перенести на корінь Vault».`, 7500);
+          return false;
         } else {
           this.showDeduplicatedOutsideRootNotice({
             peerId: peer?.userId || peer?.clientId || "",
             peerName: peer?.name || "автор",
             docLabel: room.title || room.path || "Файл",
-            peerDriveRoot: room.peerDriveRoot || null,
+            peerDriveRoot: latestPeerDriveRoot,
           });
           return false;
         }
@@ -11077,10 +11718,10 @@ module.exports = class FlightClubMarkdown extends Plugin {
       if (!targetFile) {
         if (room.kind === "drive" && (room.fileId || room.path || (room.title && room.title !== "Obsidian Vault" && !room.isGantt))) {
           targetFile = await this.openDriveFileInObsidian(room.fileId, room.path, { noWebFallback: true, forceSync: true, priority: true, remoteTitle: room.title || null });
-          // If the colleague just created this note and their fast upload is finishing, poll fresh presence up to 2 short retries.
+          // If the colleague just created this note/canvas and their upload is finishing, poll fresh presence up to 3 retries (4.3s total).
           if (!targetFile && !room.fileId && this._lastOpenDriveFileStatus === "not_on_drive" && typeof this.fetchWorkspaceActivity === "function" && (peer?.clientId || peer?.userId)) {
-            const waitNotice = new Notice(`Чекаємо появу «${room.title || room.path || "файлу"}» на Drive…`, 3500);
-            for (const waitMs of [700, 1400]) {
+            const waitNotice = new Notice(`Чекаємо появу «${room.title || room.path || "файлу"}» на Drive…`, 4800);
+            for (const waitMs of [700, 1400, 2200]) {
               await new Promise((resolve) => setTimeout(resolve, waitMs));
               if (!this.alive) break;
               await this.fetchWorkspaceActivity(true).catch(() => {});
@@ -11089,6 +11730,17 @@ module.exports = class FlightClubMarkdown extends Plugin {
                   (peer?.clientId && p.clientId === peer.clientId) || (peer?.userId && p.userId === peer.userId),
                 ),
               );
+              const refreshedPeer = refreshedRoom?.peers?.find((p) =>
+                (peer?.clientId && p.clientId === peer.clientId) || (peer?.userId && p.userId === peer.userId),
+              ) || null;
+              if (refreshedRoom?.syncBlockReason || refreshedPeer?.syncBlockReason) {
+                latestBlockReason = refreshedRoom?.syncBlockReason || refreshedPeer?.syncBlockReason;
+              }
+              if (refreshedRoom?.outsideDriveRoot || refreshedPeer?.outsideDriveRoot) {
+                latestOutsideRoot = true;
+                latestPeerDriveRoot = refreshedRoom?.peerDriveRoot || latestPeerDriveRoot;
+                break;
+              }
               if (refreshedRoom && (refreshedRoom.fileId || (refreshedRoom.path && refreshedRoom.path !== room.path))) {
                 targetFile = await this.openDriveFileInObsidian(
                   refreshedRoom.fileId || null,
@@ -11135,6 +11787,35 @@ module.exports = class FlightClubMarkdown extends Plugin {
         if (room.kind === "drive" && (this._lastOpenDriveFileStatus === "not_on_drive" || !room.fileId)) {
           const docLabel = room.title || room.path || "Файл";
           const peerLabel = peer?.name || "автор";
+          if (latestBlockReason === "legacy_flightclub") {
+            new Notice(`«${docLabel}» знаходиться у старій підпапці «FlightClub/» у ${peerLabel}. Попросіть учасника натиснути «Перенести на корінь Vault».`, 7500);
+            return false;
+          }
+          if (latestBlockReason === "autosync_paused") {
+            new Notice(`«${docLabel}» ще не на Google Drive: у ${peerLabel} вимкнено автосинхронізацію Drive. Попросіть увімкнути автосинхронізацію або Live Edit.`, 7500);
+            return false;
+          }
+          if (latestBlockReason === "invalid_canvas") {
+            new Notice(`«${docLabel}» не вдалося завантажити на Google Drive через некоректний формат Canvas JSON у ${peerLabel}.`, 7500);
+            return false;
+          }
+          if (latestBlockReason === "already_exists") {
+            new Notice(`«${docLabel}» очікує звірки існуючої копії на Google Drive у ${peerLabel}. Попросіть натиснути «Оновити з Drive».`, 7500);
+            return false;
+          }
+          if (latestBlockReason === "upload_failed") {
+            new Notice(`Не вдалося завантажити «${docLabel}» на Google Drive з клієнта ${peerLabel}. Перевірте доступ і підключення учасника.`, 7500);
+            return false;
+          }
+          if (latestOutsideRoot) {
+            this.showDeduplicatedOutsideRootNotice({
+              peerId: peer?.userId || peer?.clientId || "",
+              peerName: peerLabel,
+              docLabel,
+              peerDriveRoot: latestPeerDriveRoot,
+            });
+            return false;
+          }
           new Notice(`«${docLabel}» ще не завантажено на Google Drive (${peerLabel}). Перевірте Live Edit або автосинхронізацію Drive в учасника.`, 7000);
           return false;
         }
@@ -11165,13 +11846,14 @@ module.exports = class FlightClubMarkdown extends Plugin {
   }
 
   renderLiveBanner() {
-    this.refreshCursorDecorations?.();
     const view = this.app?.workspace && this.activeNote ? this.noteView?.(this.activeNote()) : null;
     const container = view?.containerEl?.querySelector?.(".view-content");
     if (!container || typeof container.ownerDocument?.createElement !== "function") {
       this.liveBannerEl?.remove?.();
       this.liveBannerEl = null;
       this.liveBannerSignature = null;
+      this._liveBannerHovered = false;
+      this._deferredLiveBannerRefresh = false;
       return;
     }
     const file = view.file;
@@ -11241,6 +11923,14 @@ module.exports = class FlightClubMarkdown extends Plugin {
       }
     }
     const dockEntries = [...dockByKey.values()];
+    const ephFlush = this.getEphemeralLiveState?.(file, driveId);
+    const flushWarningActive = Boolean(
+      ephFlush && (
+        ephFlush.flushState === "permanent_error" ||
+        ((ephFlush.flushState === "pending" || ephFlush.flushState === "retrying") &&
+          Date.now() - (ephFlush.pendingSinceAt || Date.now()) > 15_000)
+      ),
+    );
     const bannerSig = JSON.stringify([
       file.path,
       target?.key || "",
@@ -11251,14 +11941,40 @@ module.exports = class FlightClubMarkdown extends Plugin {
       this.vaultConfig.liveBannerCollapsed !== false,
       showAllDock,
       sharedPath || "",
+      flushWarningActive ? `${ephFlush?.flushState || ""}:${ephFlush?.flushErrorCode || ""}` : "",
       peers.map(p => [p.clientId || p.userId, p.name, p.line, p.editing, p.actionDetail, p.color, p.canvasNodeId, p.canvasNodeLabel, p.avatarUrl]),
       dockEntries.map(d => [d.peer.clientId || d.peer.userId, d.peer.name, d.peer.line, d.peer.editing, d.peer.actionDetail, d.room?.title, d.peer.canvasNodeId, d.peer.canvasNodeLabel, d.peer.avatarUrl, d.isHere]),
     ]);
     if (this.liveBannerEl && this.liveBannerEl.parentElement === container && this.liveBannerSignature === bannerSig) {
       return;
     }
-    this.liveBannerSignature = bannerSig;
     const doc = container.ownerDocument;
+    const bannerCollapsed = this.vaultConfig.liveBannerCollapsed !== false;
+    const sameBannerHost = Boolean(
+      this.liveBannerEl &&
+      this.liveBannerEl.parentElement === container &&
+      this._liveBannerFilePath === file.path &&
+      this._liveBannerCollapsedState === bannerCollapsed,
+    );
+    if (sameBannerHost) {
+      let avatarInteractive = Boolean(this._liveBannerHovered);
+      if (!avatarInteractive) {
+        try {
+          avatarInteractive = Boolean(this.liveBannerEl.querySelector?.(".fc-live-avatar-btn:hover, .fc-live-avatar-btn:focus, .fc-live-avatar-btn:focus-within"));
+        } catch {}
+      }
+      if (!avatarInteractive && doc?.activeElement && typeof this.liveBannerEl.contains === "function" && this.liveBannerEl.contains(doc.activeElement)) {
+        avatarInteractive = Boolean(doc.activeElement.closest?.(".fc-live-avatar-btn"));
+      }
+      if (avatarInteractive) {
+        this._deferredLiveBannerRefresh = true;
+        return;
+      }
+    }
+    this._deferredLiveBannerRefresh = false;
+    this._liveBannerFilePath = file.path;
+    this._liveBannerCollapsedState = bannerCollapsed;
+    this.liveBannerSignature = bannerSig;
     if (!this.liveBannerEl || this.liveBannerEl.parentElement !== container) {
       this.liveBannerEl?.remove?.();
       this.liveBannerEl = doc.createElement("div");
@@ -11267,7 +11983,6 @@ module.exports = class FlightClubMarkdown extends Plugin {
     const banner = this.liveBannerEl;
     const paused = Boolean(mode && !this.vaultConfig.liveEnabled);
     const unpaired = Boolean(mode && mode.state === "account");
-    const bannerCollapsed = this.vaultConfig.liveBannerCollapsed !== false;
     banner.className = "fc-live-banner"
       + (paused ? " fc-live-banner-paused" : "")
       + (unpaired ? " fc-live-banner-unpaired" : "")
@@ -11351,6 +12066,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
       if (bannerDragged) { bannerDragged = false; return; }
       this.vaultConfig.liveBannerCollapsed = !bannerCollapsed;
       void this.persist().catch(() => {});
+      this._liveBannerHovered = false;
+      this._deferredLiveBannerRefresh = false;
       this.liveBannerSignature = null;
       this.renderLiveBanner();
       this.refreshDockViews(true);
@@ -11360,6 +12077,16 @@ module.exports = class FlightClubMarkdown extends Plugin {
     dockWrap.className = "fc-live-dock";
     dockWrap.setAttribute("data-fc-live-dock", "true");
     attachLiveBannerDrag(dockWrap);
+
+    if (flushWarningActive) {
+      const warnChip = doc.createElement("div");
+      warnChip.className = "fc-live-flush-warning";
+      warnChip.setAttribute("data-fc-flush-warning", "true");
+      warnChip.setAttribute("role", "alert");
+      const errSuffix = ephFlush?.flushErrorCode ? ` (${ephFlush.flushErrorCode})` : "";
+      warnChip.textContent = `Зміни ще НЕ збережено у Google Drive${errSuffix} — локальна копія захищена`;
+      dockWrap.append(warnChip);
+    }
 
     if (dockEntries.length > 0) {
       const stack = doc.createElement("div");
@@ -11433,8 +12160,22 @@ module.exports = class FlightClubMarkdown extends Plugin {
         popover.append(popTop, popDoc, popAct, popHint);
         avBtn.append(popover);
 
+        const flushDeferredBanner = () => {
+          this._liveBannerHovered = false;
+          if (this._deferredLiveBannerRefresh && this.alive) {
+            this._deferredLiveBannerRefresh = false;
+            this.renderLiveBanner();
+          }
+        };
+        avBtn.addEventListener("pointerenter", () => { this._liveBannerHovered = true; });
+        avBtn.addEventListener("mouseenter", () => { this._liveBannerHovered = true; });
+        avBtn.addEventListener("focus", () => { this._liveBannerHovered = true; });
+        avBtn.addEventListener("pointerleave", flushDeferredBanner);
+        avBtn.addEventListener("mouseleave", flushDeferredBanner);
+        avBtn.addEventListener("blur", flushDeferredBanner);
         avBtn.addEventListener("click", (e) => {
           e.stopPropagation();
+          this._liveBannerHovered = false;
           if (entry.isHere) {
             void this.jumpToPeerCursor(p, file);
           } else {
@@ -11629,10 +12370,18 @@ module.exports = class FlightClubMarkdown extends Plugin {
       ignoreEvent() { return true; }
     }
 
+    function hasVisibleMentionToken(view) {
+      const { state, visibleRanges } = view;
+      for (const range of visibleRanges || []) {
+        if (state.doc.sliceString(range.from, range.to).includes("[[")) return true;
+      }
+      return false;
+    }
+
     function decorate(view) {
       const { state, visibleRanges } = view;
       if (!isPreview(state)) return Decoration.none;
-      const tree = syntaxTree(state);
+      let tree = null;
       const seen = new Set();
       const marks = [];
       for (const range of visibleRanges) {
@@ -11640,15 +12389,18 @@ module.exports = class FlightClubMarkdown extends Plugin {
           if (seen.has(number)) continue;
           seen.add(number);
           const line = state.doc.line(number);
+          if (!line.text.includes("[[")) continue;
           for (const mention of mentionsIn(line.text)) {
             const from = line.from + mention.from, to = line.from + mention.to;
             const editing = state.selection.ranges.some((selection) => selection.from <= to && selection.to >= from);
-            if (editing || mentionInCode(tree, from, to)) continue;
+            if (editing) continue;
+            if (!tree) tree = syntaxTree(state);
+            if (mentionInCode(tree, from, to)) continue;
             marks.push(Decoration.replace({ widget: new MentionWidget(mention) }).range(from, to));
           }
         }
       }
-      return Decoration.set(marks, true);
+      return marks.length ? Decoration.set(marks, true) : Decoration.none;
     }
 
     const extension = ViewPlugin.fromClass(class {
@@ -11659,9 +12411,23 @@ module.exports = class FlightClubMarkdown extends Plugin {
         view.dom.addEventListener("keydown", this.openSourceMention, true);
       }
       update(update) {
-        if (update.docChanged || update.selectionSet || update.viewportChanged ||
-            isPreview(update.startState) !== isPreview(update.state) ||
-            syntaxTree(update.startState) !== syntaxTree(update.state)) this.decorations = decorate(update.view);
+        const prevPreview = isPreview(update.startState);
+        const nextPreview = isPreview(update.state);
+        if (!nextPreview) {
+          if (this.decorations && this.decorations !== Decoration.none && this.decorations.size > 0) {
+            this.decorations = Decoration.none;
+          }
+          return;
+        }
+        const isEmpty = !this.decorations || this.decorations === Decoration.none || this.decorations.size === 0;
+        const treeChanged = !isEmpty && syntaxTree(update.startState) !== syntaxTree(update.state);
+        if (!update.docChanged && !update.selectionSet && !update.viewportChanged && prevPreview === nextPreview && !treeChanged) {
+          return;
+        }
+        if (isEmpty && !hasVisibleMentionToken(update.view)) {
+          return;
+        }
+        this.decorations = decorate(update.view);
       }
       openSourceMention = (event) => {
         const keyboard = event.type === "keydown";
@@ -11692,12 +12458,13 @@ module.exports = class FlightClubMarkdown extends Plugin {
     try {
       const { StateEffect } = require("@codemirror/state");
       const { ViewPlugin, Decoration, WidgetType } = require("@codemirror/view");
-      const owner = this, editors = new Set(), refresh = StateEffect.define();
+      const owner = this, editors = new Set(), viewHasDecorations = new WeakMap(), refresh = StateEffect.define();
       class PeerCaret extends WidgetType {
         constructor(peer) { super(); this.peer = peer; }
         eq(other) {
           return this.peer.clientId === other.peer.clientId && this.peer.avatarUrl === other.peer.avatarUrl
-            && this.peer.name === other.peer.name && this.peer.color === other.peer.color;
+            && this.peer.name === other.peer.name && this.peer.color === other.peer.color
+            && this.peer.action === other.peer.action && Boolean(this.peer.editing) === Boolean(other.peer.editing);
         }
         toDOM(view) {
           const doc = view.dom.ownerDocument;
@@ -11719,13 +12486,14 @@ module.exports = class FlightClubMarkdown extends Plugin {
             photo.addEventListener("error", () => photo.remove(), { once: true });
             label.append(photo);
           }
-          label.append(doc.createTextNode(
-            (this.peer.action === "typing" || this.peer.editing)
-              ? `${this.peer.name} · друкує`
-              : this.peer.action === "selecting"
-                ? `${this.peer.name} · виділяє`
-                : this.peer.name,
-          ));
+          const textSpan = doc.createElement("span");
+          textSpan.className = "fc-inline-caret-text";
+          textSpan.textContent = (this.peer.action === "typing" || this.peer.editing)
+            ? `${this.peer.name} · друкує`
+            : this.peer.action === "selecting"
+              ? `${this.peer.name} · виділяє`
+              : this.peer.name;
+          label.append(textSpan);
           caret.append(label);
           return caret;
         }
@@ -11734,7 +12502,10 @@ module.exports = class FlightClubMarkdown extends Plugin {
       function decorate(view) {
         const note = view.state.field(obsidian.editorInfoField, false);
         const session = owner.liveSession;
-        if (!session || note?.file !== session.file || !owner.livePeers.length) return Decoration.none;
+        if (!session || note?.file !== session.file || !owner.livePeers.length) {
+          viewHasDecorations.set(view, false);
+          return Decoration.none;
+        }
         const doc = view.state.doc, length = doc.length;
         const prefix = doc.sliceString(0, Math.min(length, 16_384));
         const header = splitFrontmatter(prefix).frontmatterBlock;
@@ -11789,34 +12560,55 @@ module.exports = class FlightClubMarkdown extends Plugin {
           }
           if (visible(head, head)) decorations.push(Decoration.widget({ widget: new PeerCaret(peer), side: 1 }).range(head));
         }
-        return Decoration.set(decorations, true);
+        const set = decorations.length ? Decoration.set(decorations, true) : Decoration.none;
+        viewHasDecorations.set(view, decorations.length > 0);
+        return set;
       }
       const extension = ViewPlugin.fromClass(class {
         constructor(view) { this.view = view; editors.add(view); this.decorations = decorate(view); }
         update(update) {
-          if (update.docChanged || update.viewportChanged || update.transactions.some((transaction) => transaction.effects.some((effect) => effect.is(refresh)))) {
+          const hasRefresh = update.transactions.some((transaction) => transaction.effects.some((effect) => effect.is(refresh)));
+          if (hasRefresh || update.viewportChanged) {
             this.decorations = decorate(update.view);
+          } else if (update.docChanged) {
+            if (this.decorations && this.decorations !== Decoration.none && typeof this.decorations.map === "function") {
+              this.decorations = this.decorations.map(update.changes);
+              const size = typeof this.decorations.size === "number" ? this.decorations.size : (this.decorations !== Decoration.none ? 1 : 0);
+              viewHasDecorations.set(update.view, size > 0);
+            }
           }
           if (update.selectionSet && !update.docChanged && !owner.liveApplyingRemote && owner.livePeers.length > 0) {
             const note = update.view.state.field(obsidian.editorInfoField, false);
             const session = owner.liveSession;
             if (session && note?.file === session.file && !session.isCanvas && !session.busy) {
               const now = Date.now();
-              if (now - (session.lastSelectionPingAt || 0) >= 260) {
+              if (now - (session.lastSelectionPingAt || 0) >= 800) {
                 session.lastSelectionPingAt = now;
-                owner.queueLiveCheck(session, 260);
+                owner.queueLiveCheck(session, 800);
               }
             }
           }
         }
-        destroy() { editors.delete(this.view); }
+        destroy() {
+          editors.delete(this.view);
+          viewHasDecorations.delete(this.view);
+        }
       }, { decorations: (plugin) => plugin.decorations });
       this.registerEditorExtension(extension);
       this.refreshCursorDecorations = () => {
         if (this.cursorRefresh) return;
         this.cursorRefresh = setTimeout(() => {
           this.cursorRefresh = null;
-          for (const editor of editors) editor.dispatch({ effects: refresh.of(null) });
+          const sessionFile = owner.liveSession?.file || null;
+          const hasPeers = Array.isArray(owner.livePeers) && owner.livePeers.length > 0;
+          for (const editor of editors) {
+            const had = Boolean(viewHasDecorations.get(editor));
+            const note = editor.state?.field?.(obsidian.editorInfoField, false);
+            const isTarget = Boolean(sessionFile && note?.file === sessionFile);
+            if ((hasPeers && isTarget) || had) {
+              editor.dispatch({ effects: refresh.of(null) });
+            }
+          }
         }, 0);
       };
     } catch { /* The participant panel is also available in reading mode. */ }
@@ -11889,19 +12681,44 @@ module.exports = class FlightClubMarkdown extends Plugin {
       const activeLeafType = this.app?.workspace?.getActiveViewOfType?.(obsidian.ItemView)?.getViewType?.()
         || this.app?.workspace?.activeLeaf?.view?.getViewType?.()
         || "";
-      const localRoot = String(this.vaultConfig?.localVaultRoot || "").trim().replace(/^\/+|\/+$/g, "");
+      const localRoot = String(this.vaultConfig?.localVaultRoot || "").trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
       const nfcRoot = localRoot ? localRoot.normalize("NFC") : "";
-      let activePath = active?.path ? active.path.normalize("NFC") : (activeLeafType === ZONE_GRAPH_VIEW_TYPE ? "Gantt / Граф проєктів" : "");
-      if (nfcRoot && activePath.startsWith(nfcRoot + "/")) {
-        activePath = activePath.slice(nfcRoot.length + 1);
+      const rawActivePath = active?.path ? active.path.normalize("NFC").replace(/\\/g, "/").replace(/^\/+/, "") : "";
+      let activePath = rawActivePath || (activeLeafType === ZONE_GRAPH_VIEW_TYPE ? "Gantt / Граф проєктів" : "");
+      if (nfcRoot && activePath) {
+        const pathFold = activePath.toLocaleLowerCase("uk");
+        const rootFold = nfcRoot.toLocaleLowerCase("uk");
+        if (pathFold.startsWith(rootFold + "/")) {
+          activePath = activePath.slice(nfcRoot.length + 1);
+        }
+      }
+      if (activePath && active?.path) {
+        activePath = fcStripNestedFlightClubPrefix(activePath) || activePath;
       }
       const isCanvasActive = Boolean(active && (active.extension?.toLowerCase?.() === "canvas" || /\.canvas$/i.test(String(active.path || ""))));
       const activeTitle = active?.basename
         ? (isCanvasActive ? (active.name ? active.name.normalize("NFC") : `${active.basename.normalize("NFC")}.canvas`) : active.basename.normalize("NFC"))
         : (activeLeafType === ZONE_GRAPH_VIEW_TYPE ? "Gantt View" : "Obsidian Vault");
       const fileId = active ? (this.resolveDriveIdForFile?.(active) || this.driveFilesLookup?.(active.path)?.fileId || null) : null;
+      const pathClass = rawActivePath
+        ? fcClassifyLocalVaultPath(rawActivePath, localRoot, this._lastManifestFiles || this.drivePreview?._listing?.files || null)
+        : null;
       const outsideDriveRoot = !fileId && this.isOutsideLocalDriveRoot(active);
       const uploadingToDrive = Boolean(active && !fileId && !outsideDriveRoot && (this.isDrivePushInFlight?.(active.path) || this.priorityCanvasJobs?.has?.(active.path)));
+      let syncBlockReason = null;
+      if (active && !fileId && /\.(?:md|markdown|canvas|base)$/i.test(String(active.path || ""))) {
+        if (pathClass?.isLegacyFlightClub || pathClass?.blockReason === "legacy_flightclub") {
+          syncBlockReason = "legacy_flightclub";
+        } else {
+          const errCode = this._canvasBootstrapErrors?.get?.(active.path) || null;
+          if (errCode === "INVALID_CANVAS") syncBlockReason = "invalid_canvas";
+          else if (errCode === "FILE_ALREADY_EXISTS") syncBlockReason = "already_exists";
+          else if (errCode) syncBlockReason = "upload_failed";
+          else if (this.vaultConfig?.driveAutoSync === false && !(isCanvasActive && this.vaultConfig?.liveEnabled === true)) {
+            syncBlockReason = "autosync_paused";
+          }
+        }
+      }
       const isBase = /\.base$/i.test(String(active?.path || ""));
       const pausedSuffix = (!this.vaultConfig?.liveEnabled && this.vaultConfig?.livePausedByUser) ? " · Live-синхрон на паузі" : "";
       const actionDetail = (activeLeafType === ZONE_GRAPH_VIEW_TYPE
@@ -11926,6 +12743,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
           fileId,
           outsideDriveRoot,
           localVaultRoot: localRoot,
+          syncBlockReason,
           actionDetail,
         }),
         throw: false,
@@ -11982,11 +12800,11 @@ module.exports = class FlightClubMarkdown extends Plugin {
         const stableSig = JSON.stringify(
           next.map((r) => [
             r.kind, r.slug, r.fileId || "", r.path || "", r.title || "",
-            Boolean(r.outsideDriveRoot), r.peerDriveRoot || "", Boolean(r.flushing),
+            Boolean(r.outsideDriveRoot), r.peerDriveRoot || "", r.syncBlockReason || "", Boolean(r.flushing),
             (r.peers || []).map((p) => [
               p.clientId || "", p.userId || "", p.name || "", p.source || "",
               p.action || "", p.actionDetail || "", p.line || 0, Boolean(p.editing),
-              p.heading || "", p.canvasNodeId || "", p.canvasNodeLabel || "", Boolean(p.opsec),
+              p.heading || "", p.canvasNodeId || "", p.canvasNodeLabel || "", Boolean(p.opsec), p.syncBlockReason || "",
             ]),
           ]),
         );
@@ -12764,6 +13582,32 @@ module.exports = class FlightClubMarkdown extends Plugin {
     return merged.slice(0, 5);
   }
 
+  prefixLocalVaultRoot(relPath) {
+    const clean = String(relPath || "").trim().normalize("NFC").replace(/\\/g, "/").replace(/\/+/g, "/").replace(/^\/+|\/+$/g, "");
+    const localRoot = String(this.vaultConfig?.localVaultRoot || "").trim().normalize("NFC").replace(/\\/g, "/").replace(/\/+/g, "/").replace(/^\/+|\/+$/g, "");
+    if (!localRoot) return clean;
+    if (!clean) return localRoot;
+    const cleanFold = clean.toLocaleLowerCase("uk");
+    const rootFold = localRoot.toLocaleLowerCase("uk");
+    if (cleanFold === rootFold || cleanFold.startsWith(rootFold + "/")) return clean;
+    return `${localRoot}/${clean}`;
+  }
+
+  invalidateDriveStructureCaches() {
+    this._driveStructureCacheVersion = (this._driveStructureCacheVersion || 0) + 1;
+    this._driveFilesCountCache = null;
+    this._pendingStructureCache = null;
+  }
+
+  clearDriveOnlyTrackers() {
+    if (this.driveFiles && typeof this.driveFiles.entries === "function") {
+      for (const [p, row] of [...this.driveFiles.entries()]) {
+        if (!row || row.kind !== "platform") this.driveFiles.delete(p);
+      }
+    }
+    this.invalidateDriveStructureCaches?.();
+  }
+
   isPathInDriveRoot(filePath) {
     if (!filePath || typeof filePath !== "string") return false;
     const cfgDir = String(this.app?.vault?.configDir || ".obsidian").replace(/\/+$/, "");
@@ -12779,21 +13623,16 @@ module.exports = class FlightClubMarkdown extends Plugin {
       return false;
     }
     const localRoot = String(this.vaultConfig?.localVaultRoot || "").trim();
-    if (!localRoot) return true;
-    const nfcPath = filePath.normalize("NFC");
-    const nfcRoot = localRoot.normalize("NFC");
-    return nfcPath === nfcRoot || nfcPath.startsWith(nfcRoot + "/");
+    const remoteFiles = this._lastManifestFiles || this.drivePreview?._listing?.files || null;
+    return Boolean(fcClassifyLocalVaultPath(filePath, localRoot, remoteFiles)?.inDriveRoot);
   }
 
   isOutsideLocalDriveRoot(file) {
     if (!file || typeof file.path !== "string") return false;
     const isFileObj = (typeof TFile === "function" && file instanceof TFile) || (!Array.isArray(file.children) && Boolean(file.path));
     if (!isFileObj) return false;
-    const localRoot = String(this.vaultConfig?.localVaultRoot || "").trim().replace(/^\/+|\/+$/g, "");
-    if (!localRoot) return false;
     const p = file.path;
     if (!/\.(?:md|markdown|canvas|base)$/i.test(p)) return false;
-    if (this.isPathInDriveRoot(p)) return false;
     if (this.platformNote?.(file) || this.sharedNotePath?.(file)) return false;
     if (isSyncArchivePath(p) || isTemplateOrArchivePath(p) || isPlatformFolderPath(p)) return false;
     const cfgDir = String(this.app?.vault?.configDir || ".obsidian").replace(/\/+$/, "");
@@ -12802,7 +13641,9 @@ module.exports = class FlightClubMarkdown extends Plugin {
         /^(?:\.obsidian|\.trash|\.git|\.makemd|\.space)(?:\/|$)/i.test(p)) {
       return false;
     }
-    return true;
+    const localRoot = String(this.vaultConfig?.localVaultRoot || "").trim().replace(/^\/+|\/+$/g, "");
+    const remoteFiles = this._lastManifestFiles || this.drivePreview?._listing?.files || null;
+    return Boolean(fcClassifyLocalVaultPath(p, localRoot, remoteFiles)?.outsideDriveRoot);
   }
 
   async moveActiveFileIntoDriveRoot(file = this.activeNote()) {
@@ -12892,6 +13733,11 @@ module.exports = class FlightClubMarkdown extends Plugin {
     if (!file) return false;
     const typedAt = this.lastEditorInputAt?.get(file.path);
     if (typeof typedAt === "number" && Date.now() - typedAt < 2_500) return true;
+    if (/\.canvas$/i.test(String(file.path || ""))) {
+      if (this.isCanvasActivelyEditing?.(file)) return true;
+      const canvasTouchAt = this.lastCanvasInteractionAt?.get?.(file.path);
+      if (typeof canvasTouchAt === "number" && Date.now() - canvasTouchAt < 60_000) return true;
+    }
     return false;
   }
 
@@ -12901,6 +13747,14 @@ module.exports = class FlightClubMarkdown extends Plugin {
     if (typeof typedAt === "number" && Date.now() - typedAt < 20_000) return true;
     const modAt = this.lastLocalModifyAt?.get(file.path);
     if (typeof modAt === "number" && Date.now() - modAt < 15_000) return true;
+    if (/\.canvas$/i.test(String(file.path || ""))) {
+      if (this.isCanvasActivelyEditing?.(file)) return true;
+      const canvasTouchAt = this.lastCanvasInteractionAt?.get?.(file.path);
+      if (typeof canvasTouchAt === "number" && Date.now() - canvasTouchAt < 60_000) return true;
+      if (this.isCanvasViewHoldingUnsavedRam?.(file)) return true;
+    }
+    const eph = this.getEphemeralLiveState?.(file, this.driveFiles?.get?.(file.path)?.fileId || null);
+    if (eph && eph.flushState && eph.flushState !== "committed") return true;
     if (this.liveSession?.file === file && this.liveSessionAuthorized(this.liveSession)) {
       if (this.liveSession.batch || this.liveSession.busy || (this.liveSession.lastTypedAt && Date.now() - this.liveSession.lastTypedAt < 20_000)) {
         return true;
@@ -12917,10 +13771,11 @@ module.exports = class FlightClubMarkdown extends Plugin {
   onVaultFileChanged(kind, file, oldPath) {
     if (this._migratingRoot) return;
     if (!file || typeof file.path !== "string") return;
+    if (kind === "create" || kind === "delete" || kind === "rename") {
+      this.invalidateDriveStructureCaches?.();
+    }
     if (/\.md$/i.test(file.path) || (oldPath && /\.md$/i.test(oldPath))) {
-      this._noteTasksCache?.delete?.(file.path);
-      if (oldPath) this._noteTasksCache?.delete?.(oldPath);
-      this.notifyGraphViewsVaultChanged?.();
+      this.notifyGraphViewsVaultChanged?.(oldPath ? [file, oldPath] : file);
     }
     if (this.isSuppressedDriveEvent(file.path, kind) || (oldPath && this.isSuppressedDriveEvent(oldPath, kind))) return;
     const isFolder = (typeof TFolder === "function" && file instanceof TFolder) || Array.isArray(file.children);
@@ -13062,10 +13917,12 @@ module.exports = class FlightClubMarkdown extends Plugin {
         return;
       }
       if (kind === "create" && this.isPathInDriveRoot(file.path)) {
+        const foldFolder = (p) => String(p || "").normalize("NFC").toLowerCase();
+        const fileFold = foldFolder(file.path);
         // Cancel any pending delete for the same folder path
-        this.pendingFolderOps = this.pendingFolderOps.filter(op => !(op.kind === "delete_folder" && op.path === file.path));
-        const alreadyKnown = this.driveFolders?.has(file.path) ||
-          this.pendingFolderOps.some(op => (op.kind === "create_folder" && op.path === file.path) || (op.kind === "rename_folder" && op.newPath === file.path));
+        this.pendingFolderOps = this.pendingFolderOps.filter(op => !(op.kind === "delete_folder" && foldFolder(op.path) === fileFold));
+        const alreadyKnown = Boolean(findTrackedFolderMeta(file.path)) ||
+          this.pendingFolderOps.some(op => (op.kind === "create_folder" && foldFolder(op.path) === fileFold) || (op.kind === "rename_folder" && foldFolder(op.newPath) === fileFold));
         if (!alreadyKnown) {
           this.pendingFolderOps.push({ kind: "create_folder", path: file.path, at: Date.now() });
           this.scheduleStructurePrompt();
@@ -13185,6 +14042,10 @@ module.exports = class FlightClubMarkdown extends Plugin {
       if (kind === "modify") {
         this.lastLocalModifyAt ??= new Map();
         this.lastLocalModifyAt.set(file.path, Date.now());
+        if (/\.canvas$/i.test(file.path)) {
+          this.lastCanvasInteractionAt ??= new Map();
+          this.lastCanvasInteractionAt.set(file.path, Date.now());
+        }
       }
       const isActiveLiveDrive = Boolean(
         kind === "modify" &&
@@ -13196,7 +14057,12 @@ module.exports = class FlightClubMarkdown extends Plugin {
       if (isActiveLiveDrive) {
         if (this._canvasMoveBusy) return;
         this.lastEditorInputAt?.set(file.path, Date.now());
-        // Push BOTH .canvas edits AND .md Obsidian Properties UI changes immediately via Live Edit!
+        if (this.liveSession?.isCanvas) {
+          // INV-3: .canvas saves go via synchronous CAS Drive PUT (NEVER asyncFlush Live Edit auto-overwrite).
+          this.scheduleCanvasCasSave?.(file, 3_000);
+          return;
+        }
+        // Push .md Obsidian Properties UI changes immediately via Live Edit!
         this.scheduleLiveEditorPush(null, file, this.liveSession.key);
         return;
       }
@@ -13284,15 +14150,38 @@ module.exports = class FlightClubMarkdown extends Plugin {
       });
       pruned += Math.max(0, before - this.pendingDriveDeletes.length);
     }
+    if (pruned > 0) this.invalidateDriveStructureCaches?.();
     return pruned;
   }
 
   pendingStructureSummary() {
+    const localRoot = String(this.vaultConfig?.localVaultRoot || "").trim();
+    const userId = this.vaultConfig?.pairedUserId || "";
+    const fo = this.pendingFolderOps;
+    const fm = this.pendingDriveMoves;
+    const fd = this.pendingDriveDeletes;
+    const foLen = Array.isArray(fo) ? fo.length : 0;
+    const fmLen = Array.isArray(fm) ? fm.length : 0;
+    const fdLen = Array.isArray(fd) ? fd.length : 0;
+    const foLast = foLen ? fo[foLen - 1] : null;
+    const fmLast = fmLen ? fm[fmLen - 1] : null;
+    const fdLast = fdLen ? fd[fdLen - 1] : null;
+    const cacheKey = `${this._driveStructureCacheVersion || 0}|${localRoot}|${userId}|${this.driveFiles?.size || 0}|${this.driveFolders?.size || 0}|${foLen}:${foLast?.kind || foLast?.op || ""}:${foLast?.path || foLast?.newPath || ""}|${fmLen}:${fmLast?.fileId || ""}:${fmLast?.newPath || ""}|${fdLen}:${fdLast?.fileId || ""}:${fdLast?.path || ""}`;
+    const now = Date.now();
+    if (
+      this._pendingStructureCache &&
+      this._pendingStructureCache.key === cacheKey &&
+      this._pendingStructureCache.fo === fo &&
+      this._pendingStructureCache.fm === fm &&
+      this._pendingStructureCache.fd === fd &&
+      (now - this._pendingStructureCache.at) < 2_000
+    ) {
+      return this._pendingStructureCache.value;
+    }
     const folderRenames = [];
     const folderCreates = [];
     const folderDeletes = [];
     const fileMoves = [];
-    const localRoot = String(this.vaultConfig?.localVaultRoot || "").trim();
     const joinPrefix = rel => localRoot ? `${localRoot}/${rel}` : rel;
 
     const getEntry = typeof this.app?.vault?.getAbstractFileByPath === "function"
@@ -13424,7 +14313,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
     const items = lines.map(l => `${l.badge}: ${l.text}`);
     const fullItems = lines.map(l => `${l.badge}: ${l.fullText}`);
     const signature = fullItems.join("\n");
-    return {
+    const summaryResult = {
       hasChanges: total > 0,
       total,
       folderRenames,
@@ -13438,6 +14327,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
       fullItems,
       signature,
     };
+    this._pendingStructureCache = { key: cacheKey, fo, fm, fd, at: now, value: summaryResult };
+    return summaryResult;
   }
 
   dismissStructureToastBanner() {
@@ -13524,17 +14415,19 @@ module.exports = class FlightClubMarkdown extends Plugin {
     this.dismissStructureToastBanner();
 
     const doc = document;
-    // P0 SAFETY INVARIANT (v1.19.0): NEVER auto-trash or auto-move folders, and NEVER auto-delete >3 files or >5 ops.
+    // P0 SAFETY INVARIANT (INV-4 · M5): NEVER auto-trash ANY files or folders and NEVER auto-move folders!
+    // Automated 5-second timers are strictly limited to safe non-destructive creates/renames (fileDeletes === 0).
     const hasFolderDeleteOrMove = Boolean(
       (summary.folderDeletes?.length || 0) > 0 ||
       (summary.folderRenames?.length || 0) > 0 ||
       (summary.folderMoves?.length || 0) > 0,
     );
+    const hasAnyFileDeletes = (summary.fileDeletes?.length || 0) > 0;
     const canAutoAccept = Boolean(
       !hasFolderDeleteOrMove &&
+      !hasAnyFileDeletes &&
       summary.total > 0 &&
       summary.total <= 5 &&
-      (summary.fileDeletes?.length || 0) <= 3 &&
       (this.vaultConfig?.pairedCanEdit || this.accountIsAdmax),
     );
     const toast = doc.createElement("aside");
@@ -13931,8 +14824,13 @@ module.exports = class FlightClubMarkdown extends Plugin {
       const existing = this.app?.vault?.getAbstractFileByPath?.(d.path);
       if (existing && (typeof TFile !== "function" || existing instanceof TFile)) {
         this.markInternalSyncWrite(d.path);
-        if (typeof this.app?.vault?.trash === "function") await this.app.vault.trash(existing, false).catch(() => {});
-        else if (typeof this.app?.vault?.delete === "function") await this.app.vault.delete(existing).catch(() => {});
+        if (this.safeVaultIo && typeof this.safeVaultIo.safeVaultDelete === "function") {
+          await this.safeVaultIo.safeVaultDelete(existing, { reason: "structure_delete_cleanup", fileId: d.fileId }).catch(() => {});
+        } else if (typeof this.app?.vault?.trash === "function") {
+          await this.app.vault.trash(existing, false).catch(() => {});
+        } else if (typeof this.app?.vault?.delete === "function") {
+          await this.app.vault.delete(existing).catch(() => {});
+        }
       }
     }
     report("Відправляємо зміни структури та видалення на головний Google Drive…");
@@ -14037,11 +14935,33 @@ module.exports = class FlightClubMarkdown extends Plugin {
       apply.disabled = true;
       let changed = 0;
       try {
-        await this.app.vault.process(file, current => {
-          const next = FC_DRIVE_SYNC.applyCanvasMediaRelink(current, choices);
-          changed = next.changed;
-          return next.text;
-        });
+        const baseline = this.driveBaselineFor?.(file) || this.driveFiles?.get?.(file.path);
+        if (this.safeVaultIo && typeof this.safeVaultIo.safeVaultWrite === "function") {
+          const curRaw = await this.app.vault.read(file);
+          const preview = FC_DRIVE_SYNC.applyCanvasMediaRelink(curRaw, choices);
+          changed = preview.changed;
+          if (preview.changed > 0) {
+            const wr = await this.safeVaultIo.safeVaultWrite(file, preview.text, {
+              op: "canvas_media_relink",
+              reason: "openCanvasRelinkReview",
+              fileId: baseline?.fileId || null,
+              textFile: true,
+              allowShrink: false,
+              processFn: current => {
+                const next = FC_DRIVE_SYNC.applyCanvasMediaRelink(current, choices);
+                changed = next.changed;
+                return next.text;
+              },
+            });
+            if (wr?.blocked) throw new Error("Запис заблоковано захистом цілісності Canvas.");
+          }
+        } else {
+          await this.app.vault.process(file, current => {
+            const next = FC_DRIVE_SYNC.applyCanvasMediaRelink(current, choices);
+            changed = next.changed;
+            return next.text;
+          });
+        }
         new Notice(changed ? `Перелінковано: ${changed}` : "Canvas уже змінено, посилання не оновлено.");
         modal.close();
       } catch (error) {
@@ -14184,6 +15104,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       ...statFields,
     };
     this.driveFiles.set(file.path, updated);
+    this.invalidateDriveStructureCaches?.();
     if (this.liveSession?.file === file && nextVersion) {
       this.liveSession.revision = nextVersion;
       if (nextSha) this.liveSession.sha256 = nextSha;
@@ -14279,7 +15200,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
 
     const curActive = this.activeNote?.() || this.app?.workspace?.getActiveFile?.();
     if (
-      ["created", "uploaded", "merged", "unchanged"].includes(pushRes?.status) &&
+      ["created", "adopted", "uploaded", "merged", "unchanged"].includes(pushRes?.status) &&
       curActive === file &&
       !opts.skipLiveAttach &&
       (!this.liveSession || this.liveSession.file !== file || !this.liveConnected || (this.liveSession.retryDelay || 0) > 0)
@@ -14305,8 +15226,9 @@ module.exports = class FlightClubMarkdown extends Plugin {
     const canWrite = this.vaultConfig?.pairedCanEditDrive ?? this.vaultConfig?.pairedCanSyncWrite ?? this.vaultConfig?.pairedCanEdit ?? this.accountIsAdmax;
     const isCanvas = /\.canvas$/i.test(String(path || ""));
     const isMd = /\.md$/i.test(String(path || ""));
+    const bootstrapEnabled = this.vaultConfig?.driveAutoSync !== false || (isCanvas && this.vaultConfig?.liveEnabled === true);
     if (!this.alive || !this.accountVerified || !this.vaultConfig?.deviceToken ||
-        this.vaultConfig.driveAutoSync === false || this.updatingPlugin || this.updater?.blocked() || !canWrite ||
+        !bootstrapEnabled || this.updatingPlugin || this.updater?.blocked() || !canWrite ||
         !path || (!isCanvas && !isMd) ||
         isSyncArchivePath(path) || isTemplateOrArchivePath(path) ||
         /(?:^|\/)FlightClub Canvas — /i.test(path) || !this.isPathInDriveRoot(path) ||
@@ -14326,7 +15248,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
     const runJob = async () => {
       const myTimer = currentTimer;
       try {
-        if (!this.alive || this.vaultConfig.driveAutoSync === false ||
+        const allowNow = this.vaultConfig?.driveAutoSync !== false || (isCanvas && this.vaultConfig?.liveEnabled === true);
+        if (!this.alive || !allowNow ||
             this.app.vault.getAbstractFileByPath(path) !== file || this.driveBaselineFor(file)) return;
         if (this.driveDownloading || this.isDrivePushInFlight(path)) {
           if (busyRetries++ < 15) {
@@ -14358,7 +15281,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
         });
         if (this._activeFastUploadPath === path) this._activeFastUploadPath = null;
         if (!this.alive) return;
-        if (createdRes?.status === "created" || createdRes?.fileId) {
+        if (createdRes?.status === "created" || createdRes?.status === "adopted" || createdRes?.fileId) {
+          this._canvasBootstrapErrors?.delete?.(path);
           this._lastFastUploadMs = Math.max(1, Date.now() - uploadStartedAt);
           this._lastFastUploadAt = Date.now();
           this._lastFastUploadName = file.basename || file.name || path;
@@ -14372,9 +15296,31 @@ module.exports = class FlightClubMarkdown extends Plugin {
         void this.sendVaultHeartbeat?.(true);
       } catch (error) {
         if (this.alive) {
-          this.driveDownloadStatus = error?.message || (isCanvas ? "Не вдалося додати Canvas у Drive." : "Не вдалося додати нотатку у Drive.");
+          const errCode = String(error?.code || "UPLOAD_FAILED");
+          this._canvasBootstrapErrors ??= new Map();
+          this._canvasBootstrapErrors.set(path, errCode);
+          this._canvasBootstrapNoticeDedupe ??= new Map();
+          const nowTs = Date.now();
+          const noticeKey = `${path}|${errCode}`;
+          const lastShown = this._canvasBootstrapNoticeDedupe.get(noticeKey) || 0;
+          const docLabel = file.basename || file.name || path;
+          const fallbackMsg = isCanvas ? "Не вдалося додати Canvas у Drive." : "Не вдалося додати нотатку у Drive.";
+          this.driveDownloadStatus = error?.message || fallbackMsg;
+          if (typeof Notice === "function" && nowTs - lastShown >= 60_000) {
+            this._canvasBootstrapNoticeDedupe.set(noticeKey, nowTs);
+            if (errCode === "INVALID_CANVAS") {
+              new Notice(`Canvas «${docLabel}» містить некоректний JSON і не завантажився на Google Drive.`, 7000);
+            } else if (errCode === "FILE_ALREADY_EXISTS") {
+              new Notice(`«${docLabel}» вже існує на Google Drive — запускаємо звірку.`, 6000);
+            } else if (errCode === "ACCESS_DENIED") {
+              new Notice(`Немає прав на завантаження «${docLabel}» у Google Drive (перевірте папку Vault).`, 7000);
+            } else {
+              new Notice(`${fallbackMsg} (${error?.message || errCode})`, 6500);
+            }
+          }
           this.dirtyDriveFiles?.add(path);
           this.scheduleDriveSync(path);
+          void this.sendVaultHeartbeat?.(true);
         }
       } finally {
         if (this._activeFastUploadPath === path) {
@@ -14490,7 +15436,6 @@ module.exports = class FlightClubMarkdown extends Plugin {
             });
             if (res?.status === "downloaded") {
               pulledAny = true;
-              if (res.localPath) this._noteTasksCache?.delete?.(res.localPath);
             }
           } catch { /* Silent best-effort fast sync; periodic full sync remains fallback. */ }
           continue;
@@ -14502,17 +15447,23 @@ module.exports = class FlightClubMarkdown extends Plugin {
             file: job.file,
             baseline,
             archiveLocal: false,
+            skipIfLocalModified: true,
             getShareMeta: (lp, fid) => this.shareMetaForSync(lp, fid),
             markInternalPath: (p) => this.markInternalSyncWrite(p),
           });
+          if (res?.status === "local_dirty") {
+            this.dirtyDriveFiles ??= new Set();
+            this.dirtyDriveFiles.add(job.localPath);
+            this.scheduleDriveSync?.(job.localPath);
+            continue;
+          }
           if (res?.status === "downloaded") {
             pulledAny = true;
-            this._noteTasksCache?.delete?.(job.localPath);
             if (typeof res.content === "string") {
               const view = this.noteView?.(job.file);
               if (view?.editor && view.getMode?.() !== "preview" && view.editor.getValue() !== res.content) {
                 this.applyEditorHunksPreservingCursor(view.editor, view.editor.getValue(), res.content, 0);
-              } else if (view?.canvas && /\.canvas$/i.test(String(job.file?.path || "")) && !view.canvas.isDragging) {
+              } else if (view?.canvas && /\.canvas$/i.test(String(job.file?.path || "")) && !view.canvas.isDragging && !this.isCanvasActivelyEditing?.(job.file, view)) {
                 const parsedCanvas = FC_DRIVE_SYNC?.readCanvas?.(res.content);
                 if (parsedCanvas) {
                   const savedTx = view.canvas.tx;
@@ -14533,6 +15484,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
                     view.canvas.requestFrame?.();
                     this.cacheCanvasBase?.(baseline.fileId, res.content);
                     if (this.liveSession?.file === job.file) {
+                      this.liveSession.lastRawCanvasSerialized = null;
                       this.liveSession.lastObservedCanvasText = this.observeCanvasViewSnapshot(job.file, res.content);
                     }
                   } finally {
@@ -14619,7 +15571,18 @@ module.exports = class FlightClubMarkdown extends Plugin {
         if (imgRes.changed) {
           raw = imgRes.text;
           this.markInternalSyncWrite(file.path);
-          if (typeof this.app.vault.process === "function") await this.app.vault.process(file, () => raw);
+          if (this.safeVaultIo && typeof this.safeVaultIo.safeVaultWrite === "function") {
+            const wr = await this.safeVaultIo.safeVaultWrite(file, raw, {
+              op: "canvas_media_upload",
+              reason: "pushActiveFileToDrive",
+              fileId: baseline?.fileId || null,
+              textFile: true,
+              allowShrink: false,
+            });
+            if (wr?.blocked) throw new Error("Запис медіа-посилань Canvas заблоковано захистом цілісності.");
+          } else if (typeof this.app.vault.process === "function") {
+            await this.app.vault.process(file, () => raw);
+          }
         }
         editorContent = raw;
       } else if (view?.editor && view.getMode?.() !== "preview") {
@@ -14680,23 +15643,35 @@ module.exports = class FlightClubMarkdown extends Plugin {
         getShareMeta: (localPath, fileId) => this.shareMetaForSync(localPath, fileId),
         markInternalPath: p => this.markInternalSyncWrite(p),
       });
+      if (res.status === "conflict_copy") {
+        // INV-3/INV-4: Keep dirtyDriveFiles intact (local copy still has unsynced/diverged work) & notify clearly!
+        await this.persist();
+        new Notice(`Створено видиму конфлікт-копію (${res.conflictPath || "поруч із файлом"}). Вашу локальну версію «${file.basename}» збережено без змін.`, 8000);
+        return;
+      }
       this.dirtyDriveFiles?.delete(file.path);
       if (res.status === "downloaded" && typeof res.content === "string") {
         const view = this.noteView(file);
         if (file.extension?.toLowerCase?.() === "canvas") {
-          await this.hydrateCanvasRemoteImages(res.content);
-          try {
-            const parsed = JSON.parse(res.content.replace(/^\uFEFF/, ""));
-            if (typeof view?.canvas?.setData === "function") {
-              this.liveApplyingRemote = true;
-              try { view.canvas.setData(parsed); view.canvas.requestFrame?.(); } finally { this.liveApplyingRemote = false; }
-            }
-          } catch {}
+          await this.hydrateCanvasRemoteImages(res.content, file);
+          const refreshed = this.refreshOpenCanvasViews?.(file.path, res.content, { fileId: baseline?.fileId, version: res.version }) || 0;
+          if (!refreshed) {
+            try {
+              const parsed = JSON.parse(res.content.replace(/^\uFEFF/, ""));
+              if (typeof view?.canvas?.setData === "function") {
+                this.liveApplyingRemote = true;
+                try { view.canvas.setData(parsed); view.canvas.requestFrame?.(); } finally { this.liveApplyingRemote = false; }
+              }
+            } catch {}
+          }
         } else if (view?.editor && view.getMode?.() !== "preview" && view.editor.getValue() !== res.content) {
           this.applyEditorHunksPreservingCursor(view.editor, view.editor.getValue(), res.content, 0);
         }
         if (this.liveSession?.file === file) {
-          this.liveSession.base = res.content.replace(/\r\n?/g, "\n");
+          const normRemote = res.content.replace(/\r\n?/g, "\n");
+          this.liveSession.base = normRemote;
+          this.liveSession.lastCommittedBase = normRemote;
+          this.liveSession.hasUncommittedLiveEdits = false;
           this.liveSession.revision = res.version;
           this.liveSession.conflict = null;
         }
@@ -14784,8 +15759,13 @@ module.exports = class FlightClubMarkdown extends Plugin {
               return;
             }
             this.markInternalSyncWrite(newPath);
-            if (typeof this.app.vault.trash === "function") await this.app.vault.trash(existingTarget, false);
-            else await this.app.vault.delete(existingTarget);
+            if (this.safeVaultIo && typeof this.safeVaultIo.safeVaultDelete === "function") {
+              await this.safeVaultIo.safeVaultDelete(existingTarget, { reason: "rename_replace_empty_folder" });
+            } else if (typeof this.app.vault.trash === "function") {
+              await this.app.vault.trash(existingTarget, false);
+            } else {
+              await this.app.vault.delete(existingTarget);
+            }
           }
           const knownFolder = this.driveFolders?.get(oldPath);
           const rename = this.app.fileManager?.renameFile?.bind(this.app.fileManager) ?? this.app.vault.rename.bind(this.app.vault);
@@ -14899,7 +15879,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
             this.scheduleStructurePrompt();
           }
         } catch (err) {
-          if (err?.code === "REVISION_CONFLICT" || err?.code === "ROOT_BINDING_CHANGED" || err?.code === "OTHER_ROOT_CONFLICT") needsFullFallback = true;
+          if (err?.code === "REVISION_CONFLICT" || err?.code === "ROOT_BINDING_CHANGED" || err?.code === "OTHER_ROOT_CONFLICT" || err?.code === "FILE_ALREADY_EXISTS") needsFullFallback = true;
           else {
             hadError = true;
             this.driveDownloadStatus = err?.message || "Не вдалося синхронізувати файл із Drive.";
@@ -14952,6 +15932,24 @@ module.exports = class FlightClubMarkdown extends Plugin {
         }
         prefetchedListing = peek?.listing || null;
         if (Array.isArray(prefetchedListing?.files)) {
+          const activeLiveId = activeDrive?.fileId || null;
+          if (activeLiveId && Array.isArray(this._lastManifestFiles) && this._lastManifestFiles.length > 0) {
+            const manifestFingerprintExcluding = (files, excludeId) => {
+              const rows = [];
+              for (const f of files || []) {
+                if (!f || !f.id || f.id === excludeId) continue;
+                rows.push(`${f.id}|${f.path || ""}|${f.revision?.version || ""}|${f.revision?.md5Checksum || ""}|${f.revision?.sha256Checksum || ""}|${f.kind || ""}`);
+              }
+              rows.sort();
+              return rows.join("\n");
+            };
+            if (manifestFingerprintExcluding(this._lastManifestFiles, activeLiveId) === manifestFingerprintExcluding(prefetchedListing.files, activeLiveId)) {
+              this._lastManifestFiles = prefetchedListing.files;
+              if (peek?.signature && !peek.partial) this._lastSyncedManifestSig = peek.signature;
+              this.lastDriveSyncFinishedAt = Date.now();
+              return;
+            }
+          }
           this._lastManifestFiles = prefetchedListing.files;
         }
       } catch {
@@ -14974,6 +15972,16 @@ module.exports = class FlightClubMarkdown extends Plugin {
   driveFilesCount() {
     const userId = this.vaultConfig?.pairedUserId;
     if (!this.driveFiles?.size || !userId) return 0;
+    const localRoot = String(this.vaultConfig?.localVaultRoot || "").trim();
+    const cacheKey = `${this._driveStructureCacheVersion || 0}|${userId}|${this.driveFiles.size}|${localRoot}`;
+    const now = Date.now();
+    if (
+      this._driveFilesCountCache &&
+      this._driveFilesCountCache.key === cacheKey &&
+      (now - this._driveFilesCountCache.at) < 2_000
+    ) {
+      return this._driveFilesCountCache.value;
+    }
     let count = 0;
     for (const [path, row] of this.driveFiles) {
       if (row?.userId !== userId || row.kind === "platform" || !this.isPathInDriveRoot(path)) continue;
@@ -14981,6 +15989,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       const isFileObj = file && (typeof TFile === "function" ? file instanceof TFile : !Array.isArray(file.children));
       if (isFileObj) count++;
     }
+    this._driveFilesCountCache = { key: cacheKey, at: now, value: count };
     return count;
   }
 
@@ -15082,6 +16091,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
         hydrated++;
       }
     }
+    if (hydrated > 0) this.invalidateDriveStructureCaches?.();
     return hydrated;
   }
 
@@ -15105,8 +16115,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
     this._vaultStateStoreNeedsInit = false;
     this.vaultIdentityState = res;
     if (res?.vaultState === "COPIED_VAULT") {
-      // Copied vault folder brought stale data.json baselines onto a clean/copied vault: wipe stale trackers so 0 deletes happen!
-      this.driveFiles?.clear?.();
+      // Copied vault folder brought stale data.json baselines onto a clean/copied vault: wipe stale Drive trackers (preserving platform baselines) so 0 deletes happen!
+      this.clearDriveOnlyTrackers();
       this.driveFolders?.clear?.();
       this.dirtyDriveFiles?.clear?.();
       this.pendingDriveDeletes = [];
@@ -15278,7 +16288,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
 
     this.vaultConfig.localVaultRoot = cleanNext;
     this.vaultConfig.userPinnedLocalRoot = true;
-    this.driveFiles?.clear?.();
+    this.clearDriveOnlyTrackers();
     this.driveFolders?.clear?.();
     this.dirtyDriveFiles?.clear?.();
     this.pendingDriveDeletes = [];
@@ -15303,6 +16313,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       if (prevDriveFiles && typeof this.driveFiles?.clear === "function" && typeof this.driveFiles?.set === "function") {
         this.driveFiles.clear();
         for (const [k, v] of prevDriveFiles) this.driveFiles.set(k, v);
+        this.invalidateDriveStructureCaches?.();
       }
       if (prevDriveFolders && typeof this.driveFolders?.clear === "function" && typeof this.driveFolders?.set === "function") {
         this.driveFolders.clear();
@@ -15343,7 +16354,11 @@ module.exports = class FlightClubMarkdown extends Plugin {
       runBtn.disabled = true;
       cancelBtn.addEventListener("click", () => modal.close());
 
-      const archiveBase = this.resolveSyncArchiveRoot();
+      // Migrating FROM legacy FlightClub/ TO canonical root "": place divergent migration archives in canonical root archiveBase (OUTSIDE FlightClub/).
+      const targetArchiveResolver = (typeof FC_DRIVE_SYNC !== "undefined" && (FC_DRIVE_SYNC?.syncCore?.paths?.resolveArchiveBase || FC_DRIVE_SYNC?.resolveArchiveBase)) || null;
+      const archiveBase = typeof targetArchiveResolver === "function"
+        ? targetArchiveResolver(this.app, "")
+        : this.resolveSyncArchiveRoot();
       const archiveDir = `${archiveBase}/root-migration`;
       let plan = null;
       try {
@@ -15424,7 +16439,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
           this.vaultConfig.localVaultRoot = "";
           this.vaultConfig.userPinnedLocalRoot = true;
           this.dirtyDriveFiles?.clear?.();
-          this.driveFiles?.clear?.();
+          this.clearDriveOnlyTrackers();
           this.driveFolders?.clear?.();
           this.pendingDriveDeletes = [];
           this.pendingDriveMoves = [];
@@ -15917,12 +16932,19 @@ module.exports = class FlightClubMarkdown extends Plugin {
         this.scheduleStructurePrompt();
       }
       this.lastDuplicateCopies = Array.isArray(result.duplicateCopies) ? result.duplicateCopies.slice(0, 300) : [];
+      this.lastAmbiguousFolders = Array.isArray(result.ambiguousFolders) ? result.ambiguousFolders.slice(0, 50) : [];
+      if (this.lastAmbiguousFolders.length > 0 && typeof Notice === "function") {
+        const names = this.lastAmbiguousFolders.slice(0, 3).map((af) => af.path).filter(Boolean).join(", ");
+        new Notice(`Виявлено дублікати папок на Google Drive (${names}) — завантаження в них призупинено, існуючі файли захищено.`, 9000);
+      }
       this.syncTotals.drive = result;
       if (result.partial) this.syncResultNote = "Список Drive частковий. Доступні результати можна відкрити нижче.";
       let platformResult = null;
       const matchedCount = (result.saved || 0) + (result.unchanged || 0) + (result.uploaded || 0) + (result.created || 0) + (result.movedLocal || 0) + (result.movedRemote || 0) + (result.archivedConflicts || 0) + (result.dirty || 0) + (result.conflicts || 0);
       const uploadedTotal = (result.uploaded || 0) + (result.created || 0) + (result.movedRemote || 0);
       const archivedTotal = (result.archivedConflicts || 0) + (result.archivedRemoteDelete || 0);
+      const cleanDeleteArchiveCount = (result.cleanRemoteDelete || 0) + (result.migratedArchive || 0);
+      const conflictArchiveCount = (result.archivedConflicts || 0) + Math.max(0, (result.archivedRemoteDelete || 0) - cleanDeleteArchiveCount);
       this.driveLastSummary = {
         at: new Date().toISOString(), available: result.available,
         downloaded: result.downloaded ?? result.saved ?? 0, uploaded: uploadedTotal,
@@ -15951,7 +16973,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
         result.downloaded || result.saved ? `${result.downloaded ?? result.saved} завантажено` : null,
         uploadedTotal ? `${uploadedTotal} відправлено в Drive` : null,
         result.trashedRemote ? `${result.trashedRemote} перенесено в кошик` : null,
-        archivedTotal ? `${archivedTotal} збережено в архів (Drive головний)` : null,
+        conflictArchiveCount ? `${conflictArchiveCount} збережено в архів (Drive головний)` : null,
+        cleanDeleteArchiveCount ? `${cleanDeleteArchiveCount} видалено на Drive (копія в архіві)` : null,
         `${result.unchanged} актуальних`,
         result.dirty ? `${result.dirty} зі змінами` : null,
         result.conflicts ? `${result.conflicts} конфліктів` : null,
@@ -16058,6 +17081,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
         this.activeSyncPath = null;
         this._syncStalled = false;
         this.lastDriveSyncFinishedAt = Date.now();
+        this.invalidateDriveStructureCaches?.();
       }
       if (this.alive && isCurrentRun) {
         const activeAfterSync = this.activeNote();
@@ -16230,6 +17254,22 @@ module.exports = class FlightClubMarkdown extends Plugin {
     }
   }
 
+  syncDrivePreviewDesyncFromTotals() {
+    if (!this.drivePreview?.desync) return;
+    const drive = this.syncTotals?.drive;
+    const platform = this.syncTotals?.platform;
+    const driveIssues = drive
+      ? (drive.conflicts || 0) + (drive.archivedConflicts || 0) + Math.max(0, (drive.archivedRemoteDelete || 0) - (drive.migratedArchive || 0) - (drive.cleanRemoteDelete || 0))
+      : 0;
+    const platformIssues = platform ? (platform.conflicts || 0) : 0;
+    const totalIssues = Math.max(0, driveIssues + platformIssues);
+    this.drivePreview.desync = {
+      ...this.drivePreview.desync,
+      totalIssues,
+      hasDesync: totalIssues > 0,
+    };
+  }
+
   openSyncResults(channel,initialStatus="conflict",initialEntry=null) {
     if (!this.accountVerified || (!initialEntry && this.syncActivityUserId !== this.vaultConfig.pairedUserId)) {
       new Notice("Спочатку підтвердьте доступ акаунта.");
@@ -16322,7 +17362,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
         attr: { type: "button", "data-fc-batch-upload": "" },
       });
       const batchDownloadBtn = batchActionsWrap.createEl("button", {
-        text: "Завантажити з Google Drive (0)",
+        text: channel === "platform" ? "Завантажити із сайту FlightClub (0)" : "Завантажити з Google Drive (0)",
         cls: "fc-btn-remote-keep",
         attr: { type: "button", "data-fc-batch-download": "" },
       });
@@ -16347,7 +17387,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
         );
         batchActionsWrap.hidden = !hasSelectable;
         batchUploadBtn.setText(`Завантажити локальну версію (${checkedCount})`);
-        batchDownloadBtn.setText(`Завантажити з Google Drive (${checkedCount})`);
+        batchDownloadBtn.setText(channel === "platform" ? `Завантажити із сайту FlightClub (${checkedCount})` : `Завантажити з Google Drive (${checkedCount})`);
         const canWrite = Boolean(this.vaultConfig?.pairedCanEdit || this.accountIsAdmax);
         batchUploadBtn.disabled = busy || checkedCount === 0 || !canWrite || Boolean(this.driveDownloading || this.publishingDrive);
         batchDownloadBtn.disabled = busy || checkedCount === 0 || Boolean(this.driveDownloading || this.publishingDrive);
@@ -16372,6 +17412,12 @@ module.exports = class FlightClubMarkdown extends Plugin {
               if (direction === "upload" && !snap.canUpload) { failCount++; continue; }
               await this.driveClient.resolveReview(snap.id, direction);
               if (!sameAccount()) break;
+              const totals = initialEntry ? null : this.syncTotals?.[channel];
+              const counter = entry.status === "conflict" ? "conflicts" : entry.status;
+              if (totals && counter !== "saved") {
+                totals[counter] = Math.max(0, (totals[counter] || 0) - 1);
+                totals.saved = (totals.saved || 0) + 1;
+              }
               entry.resolved = true;
               entry.status = "saved";
               entry.reason = null;
@@ -16380,6 +17426,11 @@ module.exports = class FlightClubMarkdown extends Plugin {
             } catch {
               failCount++;
             }
+          }
+          if (okCount > 0) {
+            this.syncDrivePreviewDesyncFromTotals?.();
+            this.refreshDockViews?.();
+            this.updateStatusBar?.();
           }
           if (sameAccount()) await this.persist().catch(() => {});
           this.queuePublishCheck();
@@ -16619,8 +17670,19 @@ module.exports = class FlightClubMarkdown extends Plugin {
                 const draftBytes = await this.app.vault.readBinary(bf);
                 const targetFile = this.app.vault.getAbstractFileByPath(entry.path);
                 this.markInternalSyncWrite(entry.path);
-                if (targetFile instanceof TFile) await this.app.vault.modifyBinary(targetFile, draftBytes);
-                else await this.app.vault.createBinary(entry.path, draftBytes);
+                if (this.safeVaultIo && typeof this.safeVaultIo.safeVaultWrite === "function") {
+                  await this.safeVaultIo.safeVaultWrite(targetFile instanceof TFile ? targetFile : entry.path, draftBytes, {
+                    op: "restore_draft",
+                    reason: "sync_archive_draft_restore",
+                    fileId: entry.fileId || null,
+                    textFile: /\.(?:md|markdown|canvas|txt|json)$/i.test(entry.path || ""),
+                    allowShrink: true,
+                  });
+                } else if (targetFile instanceof TFile) {
+                  await this.app.vault.modifyBinary(targetFile, draftBytes);
+                } else {
+                  await this.app.vault.createBinary(entry.path, draftBytes);
+                }
                 status.setText("✓ Локальну чернетку відновлено з архіву! Тепер натисніть «⬆️ Відправити в Drive», якщо хочете зберегти її на Drive.");
                 new Notice("⏪ Чернетку відновлено з архіву.");
               } catch (err) {
@@ -16677,12 +17739,20 @@ module.exports = class FlightClubMarkdown extends Plugin {
             await this.app.vault.createBinary(backupPath, rawBytes);
             if (removeOriginal) {
               this.markInternalSyncWrite?.(localPath);
-              if (typeof this.app.vault.trash === "function") await this.app.vault.trash(af, false);
-              else if (typeof this.app.vault.delete === "function") await this.app.vault.delete(af);
+              if (this.safeVaultIo && typeof this.safeVaultIo.safeVaultDelete === "function") {
+                await this.safeVaultIo.safeVaultDelete(af, {
+                  reason: `special_conflict_${entry.reason || "resolve"}`,
+                  fileId: entry.fileId || null,
+                });
+              } else if (typeof this.app.vault.trash === "function") {
+                await this.app.vault.trash(af, false);
+              } else if (typeof this.app.vault.delete === "function") {
+                await this.app.vault.delete(af);
+              }
             }
             return backupPath;
           };
-          const finishSpecialConflict = async (message, { triggerDownload = false, queuePush = false } = {}) => {
+          const finishSpecialConflict = async (message, { triggerDownload = false, queuePush = false, includePlatform = false } = {}) => {
             if (!sameAccount()) return;
             if (Array.isArray(this.lastDuplicateCopies) && entry.fileId) {
               this.lastDuplicateCopies = this.lastDuplicateCopies.filter(d => d?.fileId !== entry.fileId);
@@ -16697,15 +17767,17 @@ module.exports = class FlightClubMarkdown extends Plugin {
             entry.status = "saved";
             entry.reason = null;
             selectedEntries.delete(entry);
+            this.syncDrivePreviewDesyncFromTotals?.();
             await this.persist().catch(() => {});
             confirmBox.empty();
             status.setText(message);
             new Notice(message);
+            this.updateStatusBar?.();
             this.refreshDockViews();
             if (queuePush) this.queuePublishCheck();
             if (open) { draw(); status.setAttribute("tabindex", "-1"); status.focus(); }
             if (triggerDownload) {
-              void this.startVaultDownload(undefined, { pushLocal: false, showResults: false });
+              void this.startVaultDownload(undefined, { pushLocal: false, ...(includePlatform ? { includePlatform: true } : {}), showResults: false });
             }
           };
           const askConfirm = (explanation, triggerBtn, runAction) => {
@@ -16742,12 +17814,35 @@ module.exports = class FlightClubMarkdown extends Plugin {
           };
 
           if (entry.reason === "duplicate_binding") {
+            const isPlatformChannel = entry.channel === "platform" || channel === "platform";
+            const remoteSourceLabel = isPlatformChannel ? "сайту FlightClub" : "Google Drive";
+            const wantIdFold = entry.fileId ? String(entry.fileId).toLowerCase() : "";
             const boundMap = new Map();
             for (const [p, row] of this.driveFiles || []) {
-              if (!row || row.kind === "platform") continue;
-              if (entry.fileId && row.fileId !== entry.fileId) continue;
+              if (!row) continue;
+              if (isPlatformChannel) {
+                if (row.kind !== "platform") continue;
+                if (entry.entity && row.entity && row.entity !== entry.entity) continue;
+                if (wantIdFold && String(row.fileId || "").toLowerCase() !== wantIdFold) continue;
+              } else {
+                if (row.kind === "platform") continue;
+                if (entry.fileId && row.fileId !== entry.fileId) continue;
+              }
               if (this.vaultConfig?.pairedUserId && row.userId && row.userId !== this.vaultConfig.pairedUserId) continue;
               boundMap.set(p, row);
+            }
+            if (isPlatformChannel && wantIdFold && typeof this.app?.vault?.getMarkdownFiles === "function") {
+              for (const f of this.app.vault.getMarkdownFiles()) {
+                if (!f?.path || boundMap.has(f.path)) continue;
+                if (!isPlatformFolderPath(f.path)) continue;
+                const fm = this.app?.metadataCache?.getFileCache?.(f)?.frontmatter;
+                const pb = typeof FC_DRIVE_SYNC?.platformBinding === "function"
+                  ? FC_DRIVE_SYNC.platformBinding(f.path, fm, this.driveFiles?.get?.(f.path), this.vaultConfig?.localVaultRoot || "")
+                  : null;
+                if (pb && String(pb.id || "").toLowerCase() === wantIdFold && (!entry.entity || pb.kind === entry.entity)) {
+                  boundMap.set(f.path, this.driveFiles?.get?.(f.path) || null);
+                }
+              }
             }
             if (entry.path && !boundMap.has(entry.path) && this.app.vault.getAbstractFileByPath(entry.path) instanceof TFile) {
               boundMap.set(entry.path, null);
@@ -16779,7 +17874,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
                 const top = card.createDiv({ cls: "fc-sync-conflict-copy-head" });
                 const leaf = String(cand.path).split("/").filter(Boolean).at(-1) || cand.path;
                 top.createEl("strong", { text: leaf });
-                if (cand.isCanonical) top.createSpan({ text: "Шлях Drive", cls: "fc-sync-status-pill is-saved" });
+                if (cand.isCanonical) top.createSpan({ text: isPlatformChannel ? "Шлях сайту FlightClub" : "Шлях Drive", cls: "fc-sync-status-pill is-saved" });
                 if (!cand.exists) top.createSpan({ text: "Файл відсутній (застаріла прив’язка)", cls: "fc-sync-status-pill is-quiet" });
                 card.createEl("div", { text: cand.path, cls: "fc-sync-review-path" });
                 if (cand.exists) {
@@ -16815,6 +17910,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
                         if (!this.driveFiles?.has(cand.path) && templateRow) {
                           this.driveFiles?.set(cand.path, { ...templateRow });
                         }
+                        this.invalidateDriveStructureCaches?.();
                         await finishSpecialConflict(
                           `Конфлікт вирішено: залишено «${leaf}»${archivedCount ? `, зайві копії (${archivedCount}) збережено в архів` : ""}.`,
                           { queuePush: true },
@@ -16853,13 +17949,13 @@ module.exports = class FlightClubMarkdown extends Plugin {
 
             const bottomActions = resolver.createDiv({ cls: "fc-sync-review-actions fc-sync-review-actions-top" });
             const acceptDriveBtn = bottomActions.createEl("button", {
-              text: "Прийняти версію з Google Drive (усі дублі в архів)",
+              text: `Прийняти версію з ${remoteSourceLabel} (усі дублі в архів)`,
               cls: candidates.some(c => c.exists) ? "fc-btn-remote-keep" : "mod-cta fc-btn-remote-keep",
               attr: { type: "button", "data-fc-resolve-drive": "" },
             });
             acceptDriveBtn.addEventListener("click", () => {
               askConfirm(
-                "Усі локальні дублікати цього файлу будуть перенесені в архів синхронізації, а чиста актуальна версія завантажиться з Google Drive.",
+                `Усі локальні дублікати цього файлу будуть перенесені в архів синхронізації, а чиста актуальна версія завантажиться з ${remoteSourceLabel}.`,
                 acceptDriveBtn,
                 async () => {
                   let archivedCount = 0;
@@ -16870,9 +17966,10 @@ module.exports = class FlightClubMarkdown extends Plugin {
                     }
                     this.driveFiles?.delete(cand.path);
                   }
+                  this.invalidateDriveStructureCaches?.();
                   await finishSpecialConflict(
-                    `Дублікати (${archivedCount}) перенесено в архів. Завантажуємо актуальну версію з Google Drive…`,
-                    { triggerDownload: true },
+                    `Дублікати (${archivedCount}) перенесено в архів. Завантажуємо актуальну версію з ${remoteSourceLabel}…`,
+                    { triggerDownload: true, includePlatform: isPlatformChannel },
                   );
                 },
               );
@@ -16892,8 +17989,9 @@ module.exports = class FlightClubMarkdown extends Plugin {
                     for (const cand of candidates) {
                       if (cand.path !== keepTarget.path) this.driveFiles?.delete(cand.path);
                     }
+                    this.invalidateDriveStructureCaches?.();
                     await finishSpecialConflict(
-                      `Зайві прив’язки прибрано. З Google Drive синхронізуватиметься «${keepTarget.path}».`,
+                      `Зайві прив’язки прибрано. Із ${remoteSourceLabel} синхронізуватиметься «${keepTarget.path}».`,
                       { queuePush: true },
                     );
                   },
@@ -17154,6 +18252,9 @@ module.exports = class FlightClubMarkdown extends Plugin {
                     entry.status="saved";
                     entry.reason=null;
                     selectedEntries.delete(entry);
+                    this.syncDrivePreviewDesyncFromTotals?.();
+                    this.updateStatusBar?.();
+                    this.refreshDockViews?.();
                   }
                   confirmation.empty();
                   status.setText(result.copied ? "Серверну копію збережено · "+result.path
@@ -17906,17 +19007,34 @@ module.exports = class FlightClubMarkdown extends Plugin {
             submit: async () => {
               const prevLocal = await this.app.vault.read(file).catch(() => "");
               try {
-                if (typeof this.app.vault.createFolder === "function" && !this.app.vault.getAbstractFileByPath(SYNC_ARCHIVE_PREFIX)) {
-                  await this.app.vault.createFolder(SYNC_ARCHIVE_PREFIX).catch(() => {});
+                const archiveRoot = this.resolveSyncArchiveRoot();
+                if (typeof this.app.vault.createFolder === "function") {
+                  let acc = "";
+                  for (const seg of archiveRoot.split("/").filter(Boolean)) {
+                    acc = acc ? `${acc}/${seg}` : seg;
+                    if (!this.app.vault.getAbstractFileByPath(acc)) {
+                      await this.app.vault.createFolder(acc).catch(() => {});
+                    }
+                  }
                 }
                 const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
                 const ext = file.extension || "md";
-                const backupPath = `${SYNC_ARCHIVE_PREFIX}/${file.basename} · backup-${stamp}.${ext}`;
+                const backupPath = `${archiveRoot}/${file.basename} · backup-${stamp}.${ext}`;
                 if (typeof this.app.vault.create === "function" && prevLocal) {
                   await this.app.vault.create(backupPath, prevLocal).catch(() => {});
                 }
               } catch {}
-              await this.app.vault.modify(file, snapText);
+              if (this.safeVaultIo && typeof this.safeVaultIo.safeVaultWrite === "function") {
+                await this.safeVaultIo.safeVaultWrite(file, snapText, {
+                  op: "history_restore",
+                  reason: "drive_history_restore",
+                  fileId: driveId || null,
+                  textFile: true,
+                  allowShrink: true,
+                });
+              } else {
+                await this.app.vault.modify(file, snapText);
+              }
               this.dirtyDriveFiles?.add?.(file.path);
               if (typeof this.pushActiveFileToDrive === "function") {
                 await this.pushActiveFileToDrive(file).catch(() => {});
@@ -18743,9 +19861,6 @@ module.exports = class FlightClubMarkdown extends Plugin {
           updatedBy: response.json.updatedBy || null,
           config: response.json.config || null,
         };
-        if (Array.isArray(response.json.obsidianUsers)) {
-          this.obsidianActiveUsers = response.json.obsidianUsers;
-        }
         if (response.json.config) {
           this.vaultConfig.teamGraphConfig = response.json.config;
           void this.persist?.().catch(() => {});
@@ -18757,27 +19872,6 @@ module.exports = class FlightClubMarkdown extends Plugin {
       if (!silent) throw error;
     }
     return null;
-  }
-
-  async loadObsidianActiveUsers({ force = false } = {}) {
-    if (!force && Array.isArray(this.obsidianActiveUsers) && this.obsidianActiveUsers.length && Date.now() - (this._obsidianUsersLoadedAt || 0) < 120_000) {
-      return this.obsidianActiveUsers;
-    }
-    const token = this.vaultConfig?.deviceToken;
-    if (!token || !this.accountVerified) return this.obsidianActiveUsers || [];
-    try {
-      const res = await this.timedSiteRequest({
-        url: SITE + "/m/obsidian-sync?obsidian=obsidian-users-v1",
-        method: "GET",
-        headers: this.authHeaders(token),
-        throw: false,
-      }, 12_000);
-      if (res?.status === 200 && res.json?.ok === true && Array.isArray(res.json.users)) {
-        this.obsidianActiveUsers = res.json.users;
-        this._obsidianUsersLoadedAt = Date.now();
-      }
-    } catch { /* Keep cached list on offline/weak network. */ }
-    return this.obsidianActiveUsers || [];
   }
 
   triggerHoverPreview(event, targetEl, filePath, hoverParent = null) {
@@ -18794,16 +19888,23 @@ module.exports = class FlightClubMarkdown extends Plugin {
     } catch {}
   }
 
-  notifyGraphViewsVaultChanged() {
+  notifyGraphViewsVaultChanged(_changedFile = null) {
+    const leaves = this.app?.workspace?.getLeavesOfType?.(ZONE_GRAPH_VIEW_TYPE) || [];
+    let hasOpenNativeOverlay = false;
+    if (this._nativeGraphOverlays) {
+      for (const entry of this._nativeGraphOverlays.values()) {
+        if (entry?.canvasOpen) { hasOpenNativeOverlay = true; break; }
+      }
+    }
+    if (leaves.length === 0 && !hasOpenNativeOverlay) return;
     if (typeof clearTimeout === "function") clearTimeout(this._graphAutoRefreshTimer);
     if (typeof setTimeout !== "function") return;
-    this._graphAutoRefreshTimer = setTimeout(async () => {
+    this._graphAutoRefreshTimer = setTimeout(() => {
+      this._graphAutoRefreshTimer = null;
       if (!this.alive) return;
       try {
-        await this.refreshVaultTasksCache?.();
-        if (!this.alive) return;
-        const leaves = this.app?.workspace?.getLeavesOfType?.(ZONE_GRAPH_VIEW_TYPE) || [];
-        for (const leaf of leaves) {
+        const activeLeaves = this.app?.workspace?.getLeavesOfType?.(ZONE_GRAPH_VIEW_TYPE) || [];
+        for (const leaf of activeLeaves) {
           leaf?.view?.graphController?.rebuild?.({ preserveViewport: true });
         }
         if (this._nativeGraphOverlays) {
@@ -18812,538 +19913,14 @@ module.exports = class FlightClubMarkdown extends Plugin {
           }
         }
       } catch {}
-    }, 200);
-  }
-
-  async refreshVaultTasksCache(files = null) {
-    if (!this.app?.vault) return false;
-    if (!this._noteTasksCache) this._noteTasksCache = new Map();
-    const isPartial = Array.isArray(files);
-    const list = isPartial
-      ? files
-      : (typeof this.app.vault.getMarkdownFiles === "function" ? this.app.vault.getMarkdownFiles() : []);
-    const readFn = typeof this.app.vault.cachedRead === "function"
-      ? (f) => this.app.vault.cachedRead(f)
-      : typeof this.app.vault.read === "function"
-        ? (f) => this.app.vault.read(f)
-        : null;
-    if (!readFn) return false;
-    let changed = false;
-    const seen = new Set();
-    for (const f of list) {
-      if (!f?.path || isSyncArchivePath(f.path)) continue;
-      if (/(?:^|\/)(?:\.trash|Templates?|Шаблони|03 google drive import)\//i.test(f.path)) continue;
-      seen.add(f.path);
-      const mtime = Number(f?.stat?.mtime || 0);
-      const cached = this._noteTasksCache.get(f.path);
-      if (!isPartial && cached && mtime > 0 && cached.mtime === mtime) continue;
-      try {
-        const text = await readFn(f);
-        const basename = f.basename || f.path.split("/").pop()?.replace(/\.md$/i, "") || f.path;
-        const tasks = fcParseMarkdownTasks(text, f.path, basename);
-        const prevSig = cached ? JSON.stringify(cached.tasks) : "";
-        const nextSig = JSON.stringify(tasks);
-        this._noteTasksCache.set(f.path, { mtime: mtime || Date.now(), tasks });
-        if (prevSig !== nextSig) changed = true;
-      } catch { /* ignore unreadable file */ }
-    }
-    if (!isPartial) {
-      for (const key of [...this._noteTasksCache.keys()]) {
-        if (!seen.has(key)) { this._noteTasksCache.delete(key); changed = true; }
-      }
-    }
-    return changed;
-  }
-
-  async toggleMarkdownTaskLine(filePath, lineIdx, nextDone) {
-    const file = this.app?.vault?.getAbstractFileByPath?.(filePath);
-    if (!file || (typeof TFile === "function" && !(file instanceof TFile))) return false;
-    const toggle = (raw) => {
-      const lines = String(raw || "").split(/\r?\n/);
-      if (lineIdx < 0 || lineIdx >= lines.length) return raw;
-      const target = lines[lineIdx];
-      const updated = nextDone
-        ? target.replace(/^(\s*(?:>\s*)*(?:[-*+]|\d+[.)])\s+)\[[ ]\]/, "$1[x]")
-        : target.replace(/^(\s*(?:>\s*)*(?:[-*+]|\d+[.)])\s+)\[[xXхХ]\]/, "$1[ ]");
-      if (updated === target) return raw;
-      lines[lineIdx] = updated;
-      return lines.join("\n");
-    };
-    try {
-      if (typeof this.app?.vault?.process === "function") {
-        await this.app.vault.process(file, toggle);
-      } else if (typeof this.app?.vault?.read === "function" && typeof this.app?.vault?.modify === "function") {
-        const cur = await this.app.vault.read(file);
-        await this.app.vault.modify(file, toggle(cur));
-      } else {
-        return false;
-      }
-      this._noteTasksCache?.delete?.(filePath);
-      await this.refreshVaultTasksCache?.([file]);
-      if (this.isPathInDriveRoot?.(file.path)) {
-        this.dirtyDriveFiles ??= new Set();
-        this.dirtyDriveFiles.add(file.path);
-        this.scheduleDriveSync?.(file.path);
-      }
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  async updateMarkdownTaskLine(filePath, lineIdx, patch = {}) {
-    const file = this.app?.vault?.getAbstractFileByPath?.(filePath);
-    if (!file || (typeof TFile === "function" && !(file instanceof TFile))) return { ok: false };
-    let updatedTaskText = "";
-    const mutate = (raw) => {
-      const lines = String(raw || "").split(/\r?\n/);
-      if (lineIdx < 0 || lineIdx >= lines.length) return raw;
-      const curParsed = fcParseMarkdownTasks(lines[lineIdx], filePath, "")[0];
-      if (!curParsed) return raw;
-      const nextDone = typeof patch.done === "boolean" ? patch.done : curParsed.done;
-      const nextText = typeof patch.text === "string" && patch.text.trim() ? patch.text.trim() : curParsed.text;
-      const nextAssignee = typeof patch.assignee === "string" ? patch.assignee.trim() : curParsed.assignee;
-      const nextDueDate = typeof patch.dueDate === "string" ? patch.dueDate.trim() : curParsed.dueDate;
-      const nextDueTime = typeof patch.dueTime === "string" ? patch.dueTime.trim() : curParsed.dueTime;
-      const nextPriority = typeof patch.priority === "string" ? patch.priority : curParsed.priority;
-      updatedTaskText = nextText;
-      lines[lineIdx] = fcBuildMarkdownTaskLine({
-        prefix: curParsed.prefix || "- ",
-        done: nextDone,
-        text: nextText,
-        assignee: nextAssignee,
-        dueDate: nextDueDate,
-        dueTime: nextDueTime,
-        priority: nextPriority,
-        extraTail: curParsed.blockRefTail || "",
-      });
-      return lines.join("\n");
-    };
-    try {
-      if (typeof this.app?.vault?.process === "function") {
-        await this.app.vault.process(file, mutate);
-      } else if (typeof this.app?.vault?.read === "function" && typeof this.app?.vault?.modify === "function") {
-        const cur = await this.app.vault.read(file);
-        await this.app.vault.modify(file, mutate(cur));
-      } else {
-        return { ok: false };
-      }
-      this._noteTasksCache?.delete?.(filePath);
-      await this.refreshVaultTasksCache?.([file]);
-      if (this.isPathInDriveRoot?.(file.path)) {
-        this.dirtyDriveFiles ??= new Set();
-        this.dirtyDriveFiles.add(file.path);
-        this.scheduleDriveSync?.(file.path);
-      }
-      if (patch.notify && patch.assigneeUserId && this.vaultConfig?.taskNotifyEnabled !== false) {
-        await this.sendTaskAssignmentNotification({
-          assigneeUserId: patch.assigneeUserId,
-          taskText: updatedTaskText || patch.text || "Задача",
-          projectTitle: file.basename || filePath.split("/").pop()?.replace(/\.md$/i, "") || "",
-          projectPath: file.path,
-          dueDate: patch.dueDate || "",
-          priority: patch.priority || "medium",
-        });
-      }
-      this.notifyGraphViewsVaultChanged?.();
-      return { ok: true };
-    } catch {
-      return { ok: false };
-    }
-  }
-
-  getObsidianTaskAssignees() {
-    const list = Array.isArray(this.obsidianActiveUsers) ? [...this.obsidianActiveUsers] : [];
-    const myName = String(this.vaultConfig?.pairedUser || "").trim();
-    const myId = this.vaultConfig?.pairedUserId || "";
-    if (myName && !list.some((u) => (myId && u.id === myId) || u.name.toLowerCase() === myName.toLowerCase())) {
-      list.unshift({ id: myId || "", name: myName, avatarUrl: this.accountAvatarUrl || null, roleLabel: this.vaultConfig?.pairedRole || "Команда" });
-    }
-    return list;
-  }
-
-  listTaskTargetNotes(preferredPool = null) {
-    const activePath = this.activeNote?.()?.path || "";
-    const rawList = Array.isArray(preferredPool) && preferredPool.length
-      ? preferredPool.filter((n) => n && n.path && /\.md$/i.test(n.path))
-      : (typeof this.app?.vault?.getMarkdownFiles === "function"
-          ? this.app.vault.getMarkdownFiles()
-              .filter((f) => f?.path && !isSyncArchivePath(f.path) && !/(?:^|\/)(?:\.trash|Templates?|Шаблони|03 google drive import)\//i.test(f.path))
-              .map((f) => {
-                const cache = this.app?.metadataCache?.getFileCache?.(f) || null;
-                const tags = extractObsidianNoteTags(f, cache?.frontmatter || null, cache, false);
-                return {
-                  path: f.path,
-                  title: f.basename || f.path.split("/").pop()?.replace(/\.md$/i, "") || f.path,
-                  tags,
-                };
-              })
-          : []);
-    return [...rawList].sort((a, b) => {
-      if (a.path === activePath && b.path !== activePath) return -1;
-      if (b.path === activePath && a.path !== activePath) return 1;
-      const aNb = /00\s*блокнот/iu.test(a.title || a.path);
-      const bNb = /00\s*блокнот/iu.test(b.title || b.path);
-      if (aNb !== bNb) return aNb ? -1 : 1;
-      const aProj = Array.isArray(a.tags) && a.tags.includes("project");
-      const bProj = Array.isArray(b.tags) && b.tags.includes("project");
-      if (aProj !== bProj) return aProj ? -1 : 1;
-      return String(a.title || a.path).localeCompare(String(b.title || b.path), "uk");
-    });
-  }
-
-  openQuickTaskModal({ defaultProjectPath = "", defaultAssignee = "", defaultDueIso = "", initialText = "", editor = null, notesPool = null, onSaved = null } = {}) {
-    const plugin = this;
-    const allNotes = plugin.listTaskTargetNotes(notesPool);
-    const activePath = defaultProjectPath || plugin.activeNote?.()?.path || allNotes[0]?.path || "";
-    const obsidianUsers = plugin.getObsidianTaskAssignees();
-    void plugin.loadObsidianActiveUsers?.().then(() => {});
-    plugin.dialog?.close();
-    const modal = new Modal(plugin.app);
-    plugin.dialog = modal;
-    modal.onOpen = () => {
-      modal.modalEl?.addClass?.("fc-modal");
-      modal.titleEl?.setText?.("Нова задача [ ]");
-      const root = modal.contentEl.createDiv({ cls: "fc-task-create-modal", attr: { "data-fc-create-task-modal": "" } });
-
-      const textF = root.createEl("label", { cls: "fc-deck-field" });
-      textF.createSpan({ text: "Задача (- [ ])" });
-      const textIn = textF.createEl("input", {
-        attr: { type: "text", placeholder: "Що потрібно зробити…", "data-fc-task-text": "" },
-      });
-      if (initialText) textIn.value = initialText;
-
-      const metaGrid = root.createDiv({ cls: "fc-task-meta-grid" });
-      const projF = metaGrid.createDiv({ cls: "fc-deck-field" });
-      projF.createSpan({ text: "Нотатка або проєкт (.md)" });
-      const noteFilterIn = projF.createEl("input", {
-        cls: "fc-task-note-search",
-        attr: { type: "search", placeholder: "Пошук нотатки або проєкту…", "data-fc-task-note-filter": "" },
-      });
-      const projSel = projF.createEl("select", { attr: { "data-fc-task-project": "" } });
-      let selectedNotePath = activePath;
-      const populateNotes = (q = "") => {
-        const prev = projSel.value || selectedNotePath;
-        projSel.empty?.();
-        const needle = q.trim().toLocaleLowerCase("uk");
-        const matches = allNotes.filter((n) => !needle || `${n.title} ${n.path}`.toLocaleLowerCase("uk").includes(needle));
-        for (const n of matches.slice(0, 250)) {
-          const isProj = Array.isArray(n.tags) && n.tags.includes("project");
-          const folderShort = n.path.includes("/") ? n.path.slice(0, n.path.lastIndexOf("/")).split("/").pop() : "";
-          const label = isProj
-            ? `${n.title} · #project`
-            : folderShort
-              ? `${n.title} · ${folderShort}`
-              : n.title;
-          const opt = projSel.createEl("option", { text: label, attr: { value: n.path } });
-          if (n.path === prev) opt.selected = true;
-        }
-        if (projSel.value) selectedNotePath = projSel.value;
-      };
-      populateNotes("");
-      projSel.addEventListener("change", () => { selectedNotePath = projSel.value; });
-      noteFilterIn.addEventListener("input", () => populateNotes(noteFilterIn.value));
-
-      const asgF = metaGrid.createEl("label", { cls: "fc-deck-field" });
-      asgF.createSpan({ text: "Виконавець (команда Obsidian)" });
-      const asgSel = asgF.createEl("select", { attr: { "data-fc-task-assignee": "" } });
-      asgSel.createEl("option", { text: "Без виконавця", attr: { value: "" } });
-      for (const u of obsidianUsers) {
-        const opt = asgSel.createEl("option", {
-          text: u.roleLabel ? `${u.name} · ${u.roleLabel}` : u.name,
-          attr: { value: u.name, "data-user-id": u.id || "" },
-        });
-        if (defaultAssignee && u.name.toLowerCase() === defaultAssignee.toLowerCase()) opt.selected = true;
-      }
-
-      let insertAtCursorMode = Boolean(editor && activePath && selectedNotePath === activePath);
-      let cursorCb = null;
-      if (editor && activePath) {
-        const modeRow = root.createEl("label", { cls: "fc-settings-check-row" });
-        cursorCb = modeRow.createEl("input", { attr: { type: "checkbox", "data-fc-task-at-cursor": "" } });
-        cursorCb.checked = insertAtCursorMode;
-        modeRow.createSpan({ text: "Вставити - [ ] прямо на місці курсора у відкритій нотатці" });
-      }
-
-      const prioWrap = root.createDiv({ cls: "fc-task-prio-row" });
-      prioWrap.createSpan({ text: "Пріоритет", cls: "fc-deck-field-lbl" });
-      let selectedPriority = "medium";
-      const prioBtns = new Map();
-      const prioGrp = prioWrap.createDiv({ cls: "fc-task-prio-group", attr: { role: "group", "aria-label": "Пріоритет" } });
-      for (const [pKey, pLbl] of [["low", "Низький"], ["medium", "Середній"], ["high", "Високий"]]) {
-        const pb = prioGrp.createEl("button", {
-          text: pLbl,
-          cls: `fc-task-prio-btn is-${pKey}` + (selectedPriority === pKey ? " is-active" : ""),
-          attr: { type: "button", "data-fc-task-prio": pKey, "aria-pressed": String(selectedPriority === pKey) },
-        });
-        pb.addEventListener("click", () => {
-          selectedPriority = pKey;
-          for (const [k, b] of prioBtns) {
-            b.classList.toggle("is-active", k === pKey);
-            b.setAttribute("aria-pressed", String(k === pKey));
-          }
-        });
-        prioBtns.set(pKey, pb);
-      }
-
-      const dueBox = root.createDiv({ cls: "fc-task-due-picker", attr: { "data-fc-task-due-picker": "" } });
-      const todayDate = new Date();
-      const fmtIso = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-      const todayIso = fmtIso(todayDate);
-      const tomorrowDate = new Date(todayDate.getTime() + 86_400_000);
-      const tomorrowIso = fmtIso(tomorrowDate);
-      let selectedDueIso = /^\d{4}-\d{2}-\d{2}$/.test(defaultDueIso) ? defaultDueIso : "";
-      let pickerMonth = selectedDueIso
-        ? new Date(Number(selectedDueIso.slice(0, 4)), Number(selectedDueIso.slice(5, 7)) - 1, 1)
-        : new Date(todayDate.getFullYear(), todayDate.getMonth(), 1);
-
-      const dueHeader = dueBox.createDiv({ cls: "fc-task-due-head" });
-      dueHeader.createSpan({ text: "Дедлайн", cls: "fc-deck-field-lbl" });
-      const quickDue = dueHeader.createDiv({ cls: "fc-task-due-quick" });
-      const dueReadout = dueHeader.createSpan({
-        text: selectedDueIso ? `${selectedDueIso.slice(8, 10)}.${selectedDueIso.slice(5, 7)}.${selectedDueIso.slice(0, 4)}` : "Без дати",
-        cls: "fc-task-due-readout",
-      });
-      const timeIn = dueHeader.createEl("input", {
-        cls: "fc-task-time-input",
-        attr: { type: "time", "aria-label": "Час", title: "Час (необов’язково)", "data-fc-task-due-time": "" },
-      });
-      const dueGridHost = dueBox.createDiv({ cls: "fc-task-mini-cal" });
-
-      const setDue = (iso) => {
-        selectedDueIso = iso;
-        dueReadout.setText(iso ? `${iso.slice(8, 10)}.${iso.slice(5, 7)}.${iso.slice(0, 4)}` : "Без дати");
-        renderMiniCal();
-      };
-      const mkQuick = (lbl, iso) => {
-        const qb = quickDue.createEl("button", { text: lbl, cls: "fc-zgraph-mini-pill", attr: { type: "button", "data-fc-due-quick": iso || "none" } });
-        qb.addEventListener("click", () => setDue(iso));
-      };
-      mkQuick("Сьогодні", todayIso);
-      mkQuick("Завтра", tomorrowIso);
-      mkQuick("Очистити", "");
-
-      function renderMiniCal() {
-        dueGridHost.empty?.();
-        const nav = dueGridHost.createDiv({ cls: "fc-task-mini-cal-nav" });
-        const prevB = nav.createEl("button", { text: "‹", cls: "fc-zgraph-mini-pill", attr: { type: "button", "aria-label": "Попередній місяць" } });
-        nav.createSpan({
-          text: new Intl.DateTimeFormat("uk-UA", { month: "long", year: "numeric" }).format(pickerMonth),
-          cls: "fc-task-mini-cal-title",
-        });
-        const nextB = nav.createEl("button", { text: "›", cls: "fc-zgraph-mini-pill", attr: { type: "button", "aria-label": "Наступний місяць" } });
-        prevB.addEventListener("click", () => { pickerMonth = new Date(pickerMonth.getFullYear(), pickerMonth.getMonth() - 1, 1); renderMiniCal(); });
-        nextB.addEventListener("click", () => { pickerMonth = new Date(pickerMonth.getFullYear(), pickerMonth.getMonth() + 1, 1); renderMiniCal(); });
-
-        const wdRow = dueGridHost.createDiv({ cls: "fc-task-mini-cal-grid is-head" });
-        for (const wd of ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Нд"]) wdRow.createSpan({ text: wd, cls: "fc-task-mini-cal-wd" });
-
-        const cells = dueGridHost.createDiv({ cls: "fc-task-mini-cal-grid" });
-        const y = pickerMonth.getFullYear();
-        const m = pickerMonth.getMonth();
-        const firstDow = (new Date(y, m, 1).getDay() + 6) % 7;
-        const daysInMonth = new Date(y, m + 1, 0).getDate();
-        for (let i = 0; i < firstDow; i++) cells.createSpan({ cls: "fc-task-mini-cal-blank" });
-        for (let day = 1; day <= daysInMonth; day++) {
-          const iso = `${y}-${String(m + 1).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
-          const cb = cells.createEl("button", {
-            text: String(day),
-            cls: "fc-task-mini-cal-day" + (iso === selectedDueIso ? " is-selected" : "") + (iso === todayIso ? " is-today" : ""),
-            attr: { type: "button", "data-fc-due-day": iso },
-          });
-          cb.addEventListener("click", () => setDue(iso));
-        }
-      }
-      renderMiniCal();
-
-      const qStart = plugin.vaultConfig?.taskNotifyQuietStart ?? 22;
-      const qEnd = plugin.vaultConfig?.taskNotifyQuietEnd ?? 9;
-      const notifyRow = root.createEl("label", { cls: "fc-settings-check-row fc-task-notify-row" });
-      const notifyCb = notifyRow.createEl("input", { attr: { type: "checkbox", "data-fc-task-notify": "" } });
-      notifyCb.checked = plugin.vaultConfig?.taskNotifyEnabled !== false;
-      notifyRow.createSpan({
-        text: `Сповістити виконавця у WhatsApp (тихі години ${String(qStart).padStart(2, "0")}:00 → ${String(qEnd).padStart(2, "0")}:00 Київ, дайджест)`,
-      });
-
-      const actions = root.createDiv({ cls: "fc-conflict-actions" });
-      const createBtn = actions.createEl("button", {
-        text: "Додати задачу",
-        cls: "mod-cta fc-deck-btn",
-        attr: { type: "button", "data-fc-task-submit": "" },
-      });
-      const cancelBtn = actions.createEl("button", { text: "Скасувати", cls: "fc-deck-btn", attr: { type: "button" } });
-      cancelBtn.addEventListener("click", () => modal.close());
-
-      const doAdd = async () => {
-        const txt = textIn.value.trim();
-        const targetPath = projSel.value;
-        if (!txt) { new Notice("Введіть текст задачі."); textIn.focus?.(); return; }
-        if (!targetPath) { new Notice("Оберіть нотатку для задачі."); return; }
-        createBtn.disabled = true;
-        const selOpt = asgSel.selectedOptions?.[0];
-        const assigneeName = asgSel.value.trim();
-        const assigneeUserId = selOpt?.getAttribute?.("data-user-id") || "";
-        try {
-          if (cursorCb?.checked && editor && targetPath === activePath && typeof editor.replaceSelection === "function") {
-            const formatted = fcBuildMarkdownTaskLine({
-              prefix: "- ",
-              done: false,
-              text: txt,
-              assignee: assigneeName,
-              dueDate: selectedDueIso,
-              dueTime: timeIn.value || "",
-              priority: selectedPriority,
-            });
-            const curCursor = editor.getCursor?.();
-            const curLineTxt = curCursor && typeof editor.getLine === "function" ? editor.getLine(curCursor.line) : "";
-            const prefixNewline = curLineTxt && curLineTxt.trim() && !editor.getSelection?.() ? "\n" : "";
-            editor.replaceSelection(`${prefixNewline}${formatted}\n`);
-            if (notifyCb.checked && assigneeUserId && plugin.vaultConfig?.taskNotifyEnabled !== false) {
-              await plugin.sendTaskAssignmentNotification({
-                assigneeUserId,
-                taskText: txt,
-                projectTitle: targetPath.split("/").pop()?.replace(/\.md$/i, "") || "",
-                projectPath: targetPath,
-                dueDate: selectedDueIso ? `${selectedDueIso}${timeIn.value ? " " + timeIn.value : ""}` : "",
-                priority: selectedPriority,
-              });
-            }
-            new Notice("Задачу [ ] вставлено у нотатку.");
-            modal.close();
-            plugin.notifyGraphViewsVaultChanged?.();
-            onSaved?.();
-            return;
-          }
-          const res = await plugin.appendMarkdownTask(targetPath, {
-            text: txt,
-            assignee: assigneeName,
-            assigneeUserId,
-            dueDate: selectedDueIso,
-            dueTime: timeIn.value || "",
-            priority: selectedPriority,
-            notify: notifyCb.checked && Boolean(assigneeUserId),
-          });
-          if (!res.ok) {
-            new Notice(res.error || "Не вдалося додати задачу.");
-            createBtn.disabled = false;
-            return;
-          }
-          if (res.notifyResult?.queued) {
-            new Notice(res.notifyResult.quietDeferred
-              ? "Задачу додано. WhatsApp-сповіщення доставиться вранці після тихих годин."
-              : res.notifyResult.coalesced
-                ? "Задачу додано у спільний WhatsApp-дайджест виконавця."
-                : "Задачу додано та заплановано WhatsApp-сповіщення.");
-          } else {
-            new Notice("Задачу [ ] додано у нотатку.");
-          }
-          modal.close();
-          await plugin.refreshVaultTasksCache?.();
-          plugin.notifyGraphViewsVaultChanged?.();
-          onSaved?.();
-        } catch {
-          createBtn.disabled = false;
-          new Notice("Помилка при додаванні задачі.");
-        }
-      };
-      createBtn.addEventListener("click", () => void doAdd());
-      textIn.addEventListener("keydown", (ev) => { if (ev.key === "Enter") { ev.preventDefault(); void doAdd(); } });
-      textIn.focus?.();
-    };
-    modal.onClose = () => { if (plugin.dialog === modal) plugin.dialog = null; modal.contentEl?.empty?.(); };
-    modal.open();
-  }
-
-  async sendTaskAssignmentNotification({ assigneeUserId, taskText, projectTitle = "", projectPath = "", dueDate = "", priority = "medium" }) {
-    if (!assigneeUserId || !taskText) return { ok: false, skipped: true };
-    if (this.vaultConfig?.taskNotifyEnabled === false) return { ok: true, queued: false, reason: "DISABLED_BY_USER" };
-    const token = this.vaultConfig?.deviceToken;
-    if (!token || !this.accountVerified) return { ok: false, reason: "NOT_CONNECTED" };
-    try {
-      const res = await this.timedSiteRequest({
-        url: SITE + "/m/obsidian-sync?obsidian=task-notify-v1",
-        method: "POST",
-        headers: { "Content-Type": "application/json", ...this.authHeaders(token) },
-        body: JSON.stringify({
-          assigneeUserId,
-          taskText,
-          projectTitle,
-          projectPath,
-          dueDate,
-          priority,
-          quietStartHour: this.vaultConfig?.taskNotifyQuietStart ?? 22,
-          quietEndHour: this.vaultConfig?.taskNotifyQuietEnd ?? 9,
-          batchMinutes: this.vaultConfig?.taskNotifyBatchMin ?? 15,
-        }),
-        throw: false,
-      }, 15_000);
-      if (res?.status === 200 && res.json?.ok === true) return res.json;
-      return { ok: false, error: res?.json?.error || "Не вдалося запланувати сповіщення." };
-    } catch {
-      return { ok: false, error: "Помилка мережі під час планування сповіщення." };
-    }
-  }
-
-  async appendMarkdownTask(filePath, { text, assignee = "", assigneeUserId = "", dueDate = "", dueTime = "", priority = "medium", notify = true } = {}) {
-    const cleanText = String(text || "").replace(/[\r\n]+/g, " ").trim();
-    if (!cleanText) return { ok: false, error: "Введіть текст задачі." };
-    const file = this.app?.vault?.getAbstractFileByPath?.(filePath);
-    if (!file || (typeof TFile === "function" && !(file instanceof TFile))) {
-      return { ok: false, error: "Файл проєкту не знайдено." };
-    }
-    const parts = [`- [ ] ${cleanText}`];
-    if (assignee && String(assignee).trim()) parts.push(`[assignee:: ${String(assignee).trim()}]`);
-    if (dueDate && /^\d{4}-\d{2}-\d{2}$/.test(dueDate)) {
-      parts.push(`[due:: ${dueDate}${dueTime && /^\d{2}:\d{2}$/.test(dueTime) ? " " + dueTime : ""}]`);
-    }
-    if (priority === "high" || priority === "low") parts.push(`[priority:: ${priority}]`);
-    const taskLine = parts.join(" ");
-    const appendLine = (raw) => {
-      const src = String(raw || "").replace(/\r\n?/g, "\n");
-      const headingRe = /^##\s+(?:Задачі|Tasks)\s*$/im;
-      const m = headingRe.exec(src);
-      if (m) {
-        const insertAt = m.index + m[0].length;
-        return src.slice(0, insertAt) + "\n" + taskLine + src.slice(insertAt);
-      }
-      return (src.endsWith("\n") ? src : src + "\n") + taskLine + "\n";
-    };
-    try {
-      if (typeof this.app?.vault?.process === "function") {
-        await this.app.vault.process(file, appendLine);
-      } else if (typeof this.app?.vault?.read === "function" && typeof this.app?.vault?.modify === "function") {
-        const cur = await this.app.vault.read(file);
-        await this.app.vault.modify(file, appendLine(cur));
-      } else {
-        return { ok: false, error: "Неможливо записати задачу у файл." };
-      }
-      this._noteTasksCache?.delete?.(filePath);
-      if (this.isPathInDriveRoot?.(file.path)) {
-        this.dirtyDriveFiles ??= new Set();
-        this.dirtyDriveFiles.add(file.path);
-        this.scheduleDriveSync?.(file.path);
-      }
-      let notifyResult = null;
-      if (notify && assigneeUserId && this.vaultConfig?.taskNotifyEnabled !== false) {
-        notifyResult = await this.sendTaskAssignmentNotification({
-          assigneeUserId,
-          taskText: cleanText,
-          projectTitle: file.basename || filePath.split("/").pop()?.replace(/\.md$/i, "") || "",
-          projectPath: file.path,
-          dueDate: dueDate ? `${dueDate}${dueTime ? " " + dueTime : ""}` : "",
-          priority,
-        });
-      }
-      return { ok: true, taskLine, notifyResult };
-    } catch {
-      return { ok: false, error: "Не вдалося додати задачу." };
-    }
+    }, 1_000);
   }
 
   async moveNoteToDirectionFolder(notePath, directionFolder) {
     const file = this.app?.vault?.getAbstractFileByPath?.(notePath);
-    const cleanDir = String(directionFolder || "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
-    if (!file || !cleanDir) return { ok: false, error: "Некоректний файл або напрям." };
+    const rawDir = String(directionFolder || "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+    if (!file || !rawDir) return { ok: false, error: "Некоректний файл або напрям." };
+    const cleanDir = this.prefixLocalVaultRoot(rawDir);
     const fileName = file.name || notePath.split("/").pop();
     const currentFolder = notePath.includes("/") ? notePath.slice(0, notePath.lastIndexOf("/")) : "";
     if (currentFolder === cleanDir || currentFolder.startsWith(cleanDir + "/")) {
@@ -19366,8 +19943,6 @@ module.exports = class FlightClubMarkdown extends Plugin {
         ?? this.app?.vault?.rename?.bind(this.app.vault);
       if (!rename) return { ok: false, error: "Переміщення файлів недоступне." };
       await rename(file, nextPath);
-      this._noteTasksCache?.delete?.(notePath);
-      this._noteTasksCache?.delete?.(nextPath);
       return { ok: true, newPath: nextPath };
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : "Не вдалося перемістити проєкт." };
@@ -19381,7 +19956,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
       .trim()
       .slice(0, 120);
     if (!safeTitle) return null;
-    const cleanDir = String(directionFolder || "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+    const rawDir = String(directionFolder || "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+    const cleanDir = this.prefixLocalVaultRoot(rawDir);
     const todayIso = startIso && /^\d{4}-\d{2}-\d{2}$/.test(startIso) ? startIso : new Date().toISOString().slice(0, 10);
     const defaultDeadline = deadlineIso && /^\d{4}-\d{2}-\d{2}$/.test(deadlineIso)
       ? deadlineIso
@@ -19435,8 +20011,6 @@ module.exports = class FlightClubMarkdown extends Plugin {
       "",
       `# ${safeTitle}`,
       "",
-      "## Задачі",
-      "",
     ].join("\n");
     const created = await this.app.vault.create(finalPath, content);
     const leaf = this.app.workspace?.getLeaf?.("tab") || this.app.workspace?.getLeaf?.(false);
@@ -19463,6 +20037,18 @@ module.exports = class FlightClubMarkdown extends Plugin {
         await this.app.fileManager.processFrontMatter(file, (fm) => {
           for (const [k, v] of Object.entries(cleanPatch)) fm[k] = v;
         });
+      } else if (this.safeVaultIo && typeof this.safeVaultIo.safeVaultWrite === "function" && typeof FC_YAML_PROPS?.upsertYamlProperties === "function") {
+        const curRaw = await this.app.vault.read(file);
+        const nextRaw = FC_YAML_PROPS.upsertYamlProperties(curRaw, cleanPatch);
+        if (nextRaw !== curRaw) {
+          await this.safeVaultIo.safeVaultWrite(file, nextRaw, {
+            op: "yaml_dates",
+            reason: "updateNoteFrontmatterDates",
+            fileId: this.driveFiles?.get?.(file.path)?.fileId || null,
+            textFile: true,
+            allowShrink: true,
+          });
+        }
       } else if (typeof this.app?.vault?.process === "function" && typeof FC_YAML_PROPS?.upsertYamlProperties === "function") {
         await this.app.vault.process(file, (raw) => FC_YAML_PROPS.upsertYamlProperties(raw, cleanPatch));
       } else {
@@ -19510,7 +20096,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       const layoutLbl = formGrid.createEl("label", { cls: "fc-deck-field" });
       layoutLbl.createSpan({ text: "Вигляд за замовчуванням" });
       const layoutSel = layoutLbl.createEl("select", { attr: { "data-fc-graph-cfg-layout": "" } });
-      for (const [k, l] of [["gantt", "Гант"], ["calendar", "Календар"], ["tasks", "Мої задачі"], ["assignees", "Команда"], ["zones", "Зони"], ["obsidian", "Фізика"], ["roadmap", "Роадмап"]]) {
+      for (const [k, l] of [["gantt", "Гант"], ["calendar", "Календар"], ["zones", "Зони"], ["obsidian", "Фізика"], ["roadmap", "Роадмап"]]) {
         const opt = layoutSel.createEl("option", { text: l, attr: { value: k } });
         if (k === cur.defaultLayout) opt.selected = true;
       }
@@ -19591,7 +20177,6 @@ module.exports = class FlightClubMarkdown extends Plugin {
           defaultMode: modeSel.value,
           defaultTag: tagInput.value.replace(/^#+/, "").trim().toLowerCase(),
           ...(existingTplCatalog ? { templateCatalog: existingTplCatalog } : {}),
-          ...(this.currentPeopleLabels() ? { peopleLabels: this.currentPeopleLabels() } : {}),
           categories: draftCats
             .map((c) => ({
               id: c.id,
@@ -19830,17 +20415,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
           if (txt) fmDisplay[k] = txt;
         }
       }
-      const cachedTasksEntry = this._noteTasksCache?.get?.(f.path);
-      const noteTasks = Array.isArray(cachedTasksEntry?.tasks) ? cachedTasksEntry.tasks : [];
-      let effStartMs = timelineSpan.startMs;
-      let effEndMs = timelineSpan.endMs;
-      if (!Number.isFinite(effStartMs) && noteTasks.length) {
-        const datedTaskMs = noteTasks.map((t) => t.dueMs).filter((ms) => Number.isFinite(ms));
-        if (datedTaskMs.length) {
-          effStartMs = Math.min(...datedTaskMs);
-          effEndMs = Math.max(...datedTaskMs);
-        }
-      }
+      const effStartMs = timelineSpan.startMs;
+      const effEndMs = timelineSpan.endMs;
 
       rawRecords.push({
         id: f.path,
@@ -19869,7 +20445,6 @@ module.exports = class FlightClubMarkdown extends Plugin {
         projectKey: projectMeta.projectKey,
         projectLabel: projectMeta.projectLabel,
         frontmatter: fmDisplay,
-        tasks: noteTasks,
         tags: withLinks ? tags : [],
         topics,
         itemHolder,
@@ -20116,6 +20691,15 @@ module.exports = class FlightClubMarkdown extends Plugin {
         const existing = vault.getAbstractFileByPath?.(filePath);
         if (!existing) {
           openFile = await vault.create(filePath, payload);
+        } else if (existing instanceof TFile && this.safeVaultIo && typeof this.safeVaultIo.safeVaultWrite === "function") {
+          await this.safeVaultIo.safeVaultWrite(existing, payload, {
+            op: "zone_canvas_export",
+            reason: "exportObsidianZoneCanvas",
+            fileId: this.driveFiles?.get?.(existing.path)?.fileId || null,
+            textFile: true,
+            allowShrink: true,
+          });
+          openFile = existing;
         } else if (existing instanceof TFile && typeof vault.modify === "function") {
           await vault.modify(existing, payload);
           openFile = existing;
@@ -20658,7 +21242,21 @@ module.exports = class FlightClubMarkdown extends Plugin {
         };
         let canvasRewriteError = null;
         try {
-          if (typeof vault.process === "function") {
+          if (this.safeVaultIo && typeof this.safeVaultIo.safeVaultWrite === "function" && typeof vault.read === "function") {
+            const cur = await vault.read(canvasFile);
+            const next = rewrite(cur);
+            if (canvasChanged > 0) {
+              const wr = await this.safeVaultIo.safeVaultWrite(canvasFile, next, {
+                op: "canvas_file_move_relink",
+                reason: "moveCanvasFiles",
+                fileId: this.driveFiles?.get?.(canvasFile.path)?.fileId || null,
+                textFile: true,
+                allowShrink: false,
+                processFn: typeof vault.process === "function" ? rewrite : undefined,
+              });
+              if (wr?.blocked) throw new Error("canvas_monotonicity_blocked");
+            }
+          } else if (typeof vault.process === "function") {
             await vault.process(canvasFile, rewrite);
           } else if (typeof vault.read === "function" && typeof vault.modify === "function") {
             const cur = await vault.read(canvasFile);
@@ -21242,75 +21840,6 @@ module.exports = class FlightClubMarkdown extends Plugin {
     );
   }
 
-  currentPeopleLabels() {
-    const raw = this.teamGraphConfig?.config?.peopleLabels || this.vaultConfig?.teamGraphConfig?.peopleLabels;
-    return raw && typeof raw === "object" && !Array.isArray(raw) && Object.keys(raw).length ? raw : null;
-  }
-
-  // v1.17.4: user ids seen live in the Vault right now (rooms, shared peers, this device).
-  getOnlineUserIds() {
-    const out = new Set();
-    const add = (p) => {
-      const id = String(p?.userId || "").trim().toLowerCase();
-      if (id) out.add(id);
-    };
-    for (const room of Array.isArray(this.workspaceActivity) ? this.workspaceActivity : []) {
-      for (const peer of Array.isArray(room?.peers) ? room.peers : []) add(peer);
-    }
-    for (const peer of Array.isArray(this.sharedPeers) ? this.sharedPeers : []) add(peer);
-    for (const peer of Array.isArray(this.liveSession?.peers) ? this.liveSession.peers : []) add(peer);
-    if (this.accountVerified && this.vaultConfig?.pairedUserId) add({ userId: this.vaultConfig.pairedUserId });
-    return out;
-  }
-
-  // v1.17.4: ADMAX sets the name and the second line every plugin user sees for a person.
-  async saveTeamPeopleLabels(peopleLabels = {}) {
-    if (!this.accountIsAdmax) return { ok: false, error: "Лише ADMAX може змінювати підписи людей для команди." };
-    const clean = {};
-    for (const [id, v] of Object.entries(peopleLabels || {})) {
-      if (!/^[0-9a-f-]{36}$/i.test(id) || !v || typeof v !== "object") continue;
-      const displayLabel = String(v.displayLabel || "").replace(/\s+/g, " ").trim().slice(0, 60);
-      const subtitle = String(v.subtitle || "").replace(/\s+/g, " ").trim().slice(0, 80);
-      if (displayLabel || subtitle) clean[id.toLowerCase()] = { ...(displayLabel ? { displayLabel } : {}), ...(subtitle ? { subtitle } : {}) };
-    }
-    const cur = this.getEffectiveGraphConfig();
-    const existingTplCatalog = this.teamGraphConfig?.config?.templateCatalog || this.vaultConfig?.teamGraphConfig?.templateCatalog || null;
-    const nextConfig = {
-      defaultLayout: cur.defaultLayout || "gantt",
-      defaultMode: cur.defaultMode || "domains",
-      defaultTag: cur.defaultTag ?? "project",
-      ...(cur.rawCategories ? { categories: cur.rawCategories } : {}),
-      ...(existingTplCatalog ? { templateCatalog: existingTplCatalog } : {}),
-      peopleLabels: clean,
-    };
-    const res = await this.timedSiteRequest({
-      url: SITE + "/m/obsidian-sync?obsidian=graph-config-v1",
-      method: "POST",
-      headers: { "Content-Type": "application/json", ...this.authHeaders() },
-      body: JSON.stringify({ expectedRevision: this.teamGraphConfig?.revision || null, config: nextConfig }),
-      throw: false,
-    }, 15_000);
-    if (res?.status !== 200 || res.json?.ok !== true) {
-      return { ok: false, error: res?.json?.error || "Не вдалося зберегти підписи людей." };
-    }
-    this.teamGraphConfig = {
-      revision: res.json.revision || null,
-      updatedAt: res.json.updatedAt || null,
-      updatedBy: res.json.updatedBy || "ADMAX",
-      config: res.json.config || nextConfig,
-    };
-    this.vaultConfig.teamGraphConfig = this.teamGraphConfig.config;
-    if (Array.isArray(res.json.obsidianUsers)) this.obsidianActiveUsers = res.json.obsidianUsers;
-    else {
-      this.obsidianActiveUsers = (this.obsidianActiveUsers || []).map((u) => {
-        const l = clean[String(u.id || "").toLowerCase()];
-        return l ? { ...u, displayLabel: l.displayLabel || "", subtitle: l.subtitle || "" } : { ...u, displayLabel: "", subtitle: "" };
-      });
-    }
-    await this.persist?.().catch(() => {});
-    return { ok: true, config: this.teamGraphConfig.config };
-  }
-
   async saveTeamTemplateCatalog({ hidden = [], labels = {}, folders = {} } = {}) {
     if (!this.accountIsAdmax) return { ok: false, error: "Лише ADMAX може зберігати каталог шаблонів для команди." };
     const cur = this.getEffectiveGraphConfig();
@@ -21320,7 +21849,6 @@ module.exports = class FlightClubMarkdown extends Plugin {
       defaultTag: cur.defaultTag ?? "project",
       ...(cur.rawCategories ? { categories: cur.rawCategories } : {}),
       templateCatalog: { hidden, labels, folders },
-      ...(this.currentPeopleLabels() ? { peopleLabels: this.currentPeopleLabels() } : {}),
     };
     const res = await this.timedSiteRequest({
       url: SITE + "/m/obsidian-sync?obsidian=graph-config-v1",
@@ -21372,8 +21900,15 @@ module.exports = class FlightClubMarkdown extends Plugin {
 
   defaultFolderForTemplate(templateNameOrPath) {
     const s = String(templateNameOrPath || "").toLowerCase();
+    const localRoot = String(this.vaultConfig?.localVaultRoot || "").trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
     const hasDir = (dir) => Boolean(this.app?.vault?.getAbstractFileByPath?.(dir));
-    const pick = (preferred) => (hasDir(preferred) ? preferred : "");
+    const pick = (preferred) => {
+      const prefixed = this.prefixLocalVaultRoot(preferred);
+      if (prefixed && hasDir(prefixed)) return prefixed;
+      // INV-5 (M7): When localVaultRoot is active, NEVER fall back to an unprefixed Vault-root folder!
+      if (localRoot) return prefixed || "";
+      return hasDir(preferred) ? preferred : "";
+    };
     if (/sop/i.test(s)) return pick("00 sop");
     if (/event|поді/i.test(s)) return pick("E - EVENTS");
     if (/meeting|зустріч|сінк/i.test(s)) return pick("нотатки з зустрчей");
@@ -21492,7 +22027,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
 
   async openDailyNote(iso, targetLeaf = null) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(String(iso || "")) || !this.app?.vault) return null;
-    const folder = this.dailyNoteFolder();
+    const rawFolder = this.dailyNoteFolder();
+    const folder = this.prefixLocalVaultRoot(rawFolder);
     const path = `${folder ? folder + "/" : ""}${iso}.md`;
     const leaf = targetLeaf || this.app.workspace?.getLeaf?.(false) || this.app.workspace?.getLeaf?.("tab");
     const existing = this.app.vault.getAbstractFileByPath(path);
@@ -21563,27 +22099,6 @@ module.exports = class FlightClubMarkdown extends Plugin {
       if (leaf) await leaf.setViewState({ type: DAILY_CALENDAR_VIEW_TYPE, active: true });
     }
     if (leaf) ws.revealLeaf?.(leaf);
-  }
-
-  openTaskDatePicker(onPick) {
-    const modal = new Modal(this.app);
-    modal.onOpen = () => {
-      modal.modalEl?.addClass?.("fc-modal");
-      modal.titleEl?.setText?.("Дедлайн задачі");
-      const root = modal.contentEl.createDiv({ cls: "fc-task-date-picker", attr: { "data-fc-task-date-picker": "" } });
-      const input = root.createEl("input", { attr: { type: "date", "aria-label": "Дата дедлайну" } });
-      input.value = fcIsoLocal(new Date());
-      const ok = root.createEl("button", { text: "Поставити дедлайн", cls: "mod-cta fc-deck-btn", attr: { type: "button" } });
-      const apply = () => {
-        if (/^\d{4}-\d{2}-\d{2}$/.test(input.value)) onPick?.(input.value);
-        modal.close();
-      };
-      ok.addEventListener("click", apply);
-      input.addEventListener("keydown", (e) => { if (e.key === "Enter") apply(); });
-      setTimeout(() => input.focus?.(), 0);
-    };
-    modal.onClose = () => modal.contentEl?.empty?.();
-    modal.open();
   }
 
   async openNotebookFile(targetLeaf = null) {
@@ -21810,9 +22325,11 @@ module.exports = class FlightClubMarkdown extends Plugin {
       .replace(/\s+/g, " ")
       .trim()
       .slice(0, 120) || "Нова нотатка";
-    const folder = String(overrideFolder !== undefined ? overrideFolder : this.resolveTemplateTargetFolder(tpl))
+    const rawFolder = String(overrideFolder !== undefined ? overrideFolder : this.resolveTemplateTargetFolder(tpl))
       .trim()
+      .replace(/\\/g, "/")
       .replace(/^\/+|\/+$/g, "");
+    const folder = this.prefixLocalVaultRoot(rawFolder);
     if (folder) {
       const segs = folder.split("/").filter(Boolean);
       let acc = "";
@@ -22088,8 +22605,6 @@ module.exports = class FlightClubMarkdown extends Plugin {
     const ganttVisibleProps = new Set(Array.isArray(plugin.vaultConfig?.ganttVisibleProperties) ? plugin.vaultConfig.ganttVisibleProperties : []);
     let ganttPropsShowAll = false;
     let ganttLegendOpen = false;
-    const ganttExpandedTaskNotes = new Set();
-    const ganttExpandedSubtasks = new Set();
     const ganttCollapsedLanes = new Set();
     const ganttExpandedLanes = new Set();
     const ganttCollapsedProjects = new Set();
@@ -22100,35 +22615,6 @@ module.exports = class FlightClubMarkdown extends Plugin {
       return new Date(Date.UTC(n.getUTCFullYear(), n.getUTCMonth(), 1));
     })();
     let calendarMode = "month";
-    let calShowDone = false;
-    let tasksShowDone = false;
-    let tasksScopeMode = "mine";
-    let tasksPriorityFilter = "all";
-    let activeAssigneeFilter = "";
-    let tasksShowChecklists = plugin.vaultConfig?.tasksShowChecklists === true;
-    const passesChecklistFilter = (t) => tasksShowChecklists || t.isMarked !== false;
-    const renderChecklistToggle = (parent, hiddenCount, rerender) => {
-      if (!tasksShowChecklists && !hiddenCount) return null;
-      const btn = parent.createEl("button", {
-        text: tasksShowChecklists ? "Сховати чеклісти" : `Чеклісти (${hiddenCount})`,
-        cls: "fc-zgraph-gantt-ctrl-btn" + (tasksShowChecklists ? " is-active" : ""),
-        attr: {
-          type: "button",
-          "data-fc-tasks-checklists": tasksShowChecklists ? "shown" : "hidden",
-          "aria-pressed": String(tasksShowChecklists),
-          title: "Звичайні пункти - [ ] без виконавця, дати чи пріоритету",
-        },
-      });
-      btn.addEventListener("click", () => {
-        tasksShowChecklists = !tasksShowChecklists;
-        if (plugin.vaultConfig) {
-          plugin.vaultConfig.tasksShowChecklists = tasksShowChecklists;
-          void plugin.persist?.().catch?.(() => {});
-        }
-        rerender();
-      });
-      return btn;
-    };
     const forces = { center: 0.45, repel: 1.0, link: 1.0, distance: 85 };
     let listLimit = GRAPH_PAGE;
     let scale = 1, tx = 0, ty = 0;
@@ -22147,7 +22633,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
 
     const effectiveIncludeTagNodes = () => (mode === "topics" ? (topicsTagNodesOverride ?? true) : userIncludeTagNodes);
     const prefersReducedMotion = () => Boolean(win?.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
-    const isDomStageLayout = (l) => l === "gantt" || l === "calendar" || l === "tasks" || l === "assignees";
+    const isDomStageLayout = (l) => l === "gantt" || l === "calendar";
 
     const bindHoverPreview = (el, filePath) => {
       if (!el || !filePath) return;
@@ -22161,7 +22647,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       attr: { "data-fc-zone-graph": mode },
     });
 
-    // 1. Clean Top Command Bar: [Гант | Календар | Мої задачі | Виконавці | Зони] | Search | #project | Фільтри | Properties | + Проєкт | Список | Оновити | ⋮
+    // 1. Clean Top Command Bar: [Гант | Календар | Зони] | Search | #project | Фільтри | Properties | + Проєкт | Список | Оновити | ⋮
     const toolbar = wrap.createDiv({ cls: "fc-zgraph-toolbar" });
     const modeButtons = new Map();
 
@@ -22170,7 +22656,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       attr: { role: "group", "aria-label": "Основний вигляд" },
     });
     const layoutModeBtns = new Map();
-    for (const lKey of ["gantt", "calendar", "tasks", "assignees", "zones"]) {
+    for (const lKey of ["gantt", "calendar", "zones"]) {
       const meta = GRAPH_LAYOUT_META[lKey];
       const lBtn = layoutGroup.createEl("button", {
         cls: "fc-zgraph-layout-btn" + (physicsLayout === lKey ? " is-active" : ""),
@@ -22230,8 +22716,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
       cls: "fc-zgraph-search",
       attr: {
         type: "search",
-        placeholder: "Пошук: проєкт, задача, #тег або виконавець…",
-        "aria-label": "Пошук: проєкт, задача, #тег або виконавець",
+        placeholder: "Пошук: проєкт, нотатка або #тег…",
+        "aria-label": "Пошук: проєкт, нотатка або #тег",
       },
     });
     const clearSearchBtn = searchWrap.createEl("button", {
@@ -22384,7 +22870,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
     const drawerBtnLabel = drawerBtn.createSpan({ text: "Список (0)", cls: "fc-zgraph-drawer-btn-lbl" });
     const refreshBtn = toolbarRight.createEl("button", {
       cls: "fc-zgraph-tool-btn",
-      attr: { type: "button", "data-fc-graph-refresh": "", title: "Перечитати нотатки та задачі Vault" },
+      attr: { type: "button", "data-fc-graph-refresh": "", title: "Перечитати нотатки Vault" },
     });
     const refreshIconEl = fcGraphIconSvg("refresh", doc, 13);
     if (refreshIconEl) refreshBtn.append(refreshIconEl);
@@ -22527,18 +23013,6 @@ module.exports = class FlightClubMarkdown extends Plugin {
       attr: { "data-fc-calendar-view": "", role: "region", "aria-label": "Календар FlightClub" },
     });
     calendarEl.hidden = true;
-
-    const tasksEl = stage.createDiv({
-      cls: "fc-zgraph-tasks-view",
-      attr: { "data-fc-my-tasks-view": "", role: "region", "aria-label": "Мої задачі FlightClub" },
-    });
-    tasksEl.hidden = true;
-
-    const assigneesEl = stage.createDiv({
-      cls: "fc-zgraph-assignees-view",
-      attr: { "data-fc-assignees-view": "", role: "region", "aria-label": "Команда FlightClub" },
-    });
-    assigneesEl.hidden = true;
 
     const tipEl = stage.createDiv({ cls: "fc-zgraph-tip" });
     tipEl.hidden = true;
@@ -22810,132 +23284,6 @@ module.exports = class FlightClubMarkdown extends Plugin {
       }
     };
 
-    const resolveTaskHighlightRange = (rawText, task) => {
-      const text = String(rawText || "");
-      const lines = text.split("\n");
-      const needle = String(task?.text || "").trim();
-      const rawLineIdx = Number.isInteger(task?.line) ? task.line : -1;
-      const isTaskLine = (ln) => /^\s*[-*+]\s+\[[ xX]\]\s+/.test(ln || "");
-      let lineIdx = -1;
-      if (rawLineIdx >= 0 && rawLineIdx < lines.length) {
-        const candidate = lines[rawLineIdx] || "";
-        if (!needle || candidate.includes(needle) || isTaskLine(candidate)) {
-          lineIdx = rawLineIdx;
-        }
-      }
-      if (lineIdx < 0 && needle) {
-        lineIdx = lines.findIndex((ln) => isTaskLine(ln) && ln.includes(needle));
-      }
-      if (lineIdx < 0 && needle) {
-        lineIdx = lines.findIndex((ln) => ln.includes(needle));
-      }
-      if (lineIdx < 0) lineIdx = Math.max(0, Math.min(rawLineIdx >= 0 ? rawLineIdx : 0, Math.max(0, lines.length - 1)));
-      const lineStr = lines[lineIdx] || "";
-      let lineStart = 0;
-      for (let i = 0; i < lineIdx; i++) lineStart += lines[i].length + 1;
-      let chFrom = 0;
-      let chTo = lineStr.length;
-      if (needle) {
-        const idx = lineStr.indexOf(needle);
-        if (idx >= 0) {
-          chFrom = idx;
-          chTo = idx + needle.length;
-        } else {
-          const m = lineStr.match(/^(\s*[-*+]\s+\[[ xX]\]\s+)/);
-          chFrom = m ? m[1].length : 0;
-          chTo = lineStr.length;
-        }
-      } else {
-        const m = lineStr.match(/^(\s*[-*+]\s+\[[ xX]\]\s+)/);
-        chFrom = m ? m[1].length : 0;
-        chTo = lineStr.length;
-      }
-      if (chTo <= chFrom) {
-        chFrom = 0;
-        chTo = Math.max(1, lineStr.length);
-      }
-      return {
-        lineIdx,
-        chFrom,
-        chTo,
-        absStart: lineStart + chFrom,
-        absEnd: lineStart + chTo,
-        rawText: text,
-      };
-    };
-
-    const flashTaskInLeaf = (leaf, range) => {
-      if (!leaf || !range) return;
-      const view = leaf.view;
-      const editor = view?.editor;
-      try {
-        if (editor) {
-          const from = { line: range.lineIdx, ch: range.chFrom };
-          const to = { line: range.lineIdx, ch: range.chTo };
-          editor.setCursor?.(from);
-          editor.scrollIntoView?.({ from, to }, true);
-        }
-      } catch {}
-      try {
-        view?.previewMode?.applyScroll?.(range.lineIdx);
-      } catch {}
-      const applyDomFlash = () => {
-        const container = view?.containerEl || view?.contentEl;
-        if (!container?.querySelector) return;
-        const prev = container.querySelectorAll?.(".fc-task-jump-highlight");
-        if (prev) for (const el of prev) el.classList?.remove?.("fc-task-jump-highlight");
-        const targetEl =
-          container.querySelector(`[data-line="${range.lineIdx}"]`) ||
-          container.querySelector(`.markdown-preview-view li.task-list-item[data-line="${range.lineIdx}"]`);
-        if (targetEl?.classList) {
-          targetEl.classList.add("fc-task-jump-highlight");
-          targetEl.scrollIntoView?.({ block: "center", behavior: "smooth" });
-          setTimeout(() => targetEl.classList?.remove?.("fc-task-jump-highlight"), 2800);
-        }
-      };
-      if (typeof setTimeout === "function") setTimeout(applyDomFlash, 80);
-    };
-
-    const openVaultTask = async (task) => {
-      const notePath = task?.filePath || task?.projectPath;
-      if (!notePath) return false;
-      const targetFile = this.app?.vault?.getAbstractFileByPath?.(notePath);
-      if (!targetFile) {
-        new Notice("Нотатку не знайдено у Vault. Оновіть граф.");
-        return false;
-      }
-      let rawText = "";
-      try {
-        rawText = (await this.app?.vault?.cachedRead?.(targetFile)) ?? (await this.app?.vault?.read?.(targetFile)) ?? "";
-      } catch {}
-      const range = resolveTaskHighlightRange(rawText, task);
-      const leaf = this.app?.workspace?.getLeaf?.("tab") || this.app?.workspace?.getLeaf?.(false);
-      try {
-        if (leaf?.openFile) {
-          await leaf.openFile(targetFile, {
-            active: true,
-            eState: {
-              line: range.lineIdx,
-              cursor: {
-                from: { line: range.lineIdx, ch: range.chFrom },
-                to: { line: range.lineIdx, ch: range.chTo },
-              },
-              match: {
-                content: range.rawText,
-                matches: [[range.absStart, range.absEnd]],
-              },
-            },
-          });
-        }
-        flashTaskInLeaf(leaf, range);
-        onCloseModal?.();
-        return true;
-      } catch {
-        new Notice("Не вдалося відкрити нотатку.");
-        return false;
-      }
-    };
-
     const getFilteredNotes = () => {
       if (!model) return [];
       const needle = query.trim().toLocaleLowerCase("uk").replace(/^#/, "");
@@ -23017,34 +23365,6 @@ module.exports = class FlightClubMarkdown extends Plugin {
       }
     };
 
-    const getObsidianAssigneeOptions = () => {
-      const raw = Array.isArray(plugin.obsidianActiveUsers) ? [...plugin.obsidianActiveUsers] : [];
-      const myName = String(plugin.vaultConfig?.pairedUser || "").trim();
-      const myId = plugin.vaultConfig?.pairedUserId || "";
-      if (myName && !raw.some((u) => (myId && u.id === myId) || String(u.name || "").toLowerCase() === myName.toLowerCase())) {
-        raw.unshift({ id: myId || "", name: myName, avatarUrl: plugin.accountAvatarUrl || null, roleLabel: plugin.vaultConfig?.pairedRole || "Команда" });
-      }
-      return fcDedupeObsidianPeople(raw);
-    };
-
-    const getAllVaultTasks = () => {
-      const records = model?.rawRecords || [];
-      const out = [];
-      for (const rec of records) {
-        if (!Array.isArray(rec.tasks) || !rec.tasks.length) continue;
-        for (const t of rec.tasks) {
-          out.push({
-            ...t,
-            zoneId: rec.zoneId,
-            projectTitle: rec.title,
-            projectPath: rec.path,
-            projectTags: rec.tags || [],
-          });
-        }
-      }
-      return out;
-    };
-
     const openCreateProjectModal = () => {
       const directions = (plugin.getEffectiveGraphConfig?.().categories || FC_DEFAULT_LETTER_DOMAINS)
         .filter((z) => z && z.id !== "dir_other" && z.folder);
@@ -23067,7 +23387,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
         const titleIn = titleField.createEl("input", {
           attr: { type: "text", placeholder: "Наприклад: R05 - Оновлення симулятора", "data-fc-new-project-title": "" },
         });
-        const datesRow = root.createDiv({ cls: "fc-task-dates-grid" });
+        const datesRow = root.createDiv({ cls: "fc-proj-dates-grid" });
         const startF = datesRow.createEl("label", { cls: "fc-deck-field" });
         startF.createSpan({ text: "Старт (project-start)" });
         const todayIso = new Date().toISOString().slice(0, 10);
@@ -23116,18 +23436,6 @@ module.exports = class FlightClubMarkdown extends Plugin {
       };
       modal.onClose = () => { if (plugin.dialog === modal) plugin.dialog = null; modal.contentEl?.empty?.(); };
       modal.open();
-    };
-
-    const openCreateTaskModal = ({ defaultProjectPath = "", defaultAssignee = "", defaultDueIso = "" } = {}) => {
-      plugin.openQuickTaskModal({
-        defaultProjectPath,
-        defaultAssignee,
-        defaultDueIso,
-        notesPool: model?.rawRecords || null,
-        onSaved: () => {
-          if (!destroyed) rebuild({ preserveViewport: true });
-        },
-      });
     };
 
     newProjectBtn.addEventListener("click", () => openCreateProjectModal());
@@ -23288,21 +23596,10 @@ module.exports = class FlightClubMarkdown extends Plugin {
         const eMs = Number.isFinite(n.endMs) ? n.endMs : n.startMs;
         if (n.startMs < trueEarliestMs) trueEarliestMs = n.startMs;
         if (eMs > rawMax) rawMax = eMs;
-        let hasRecentTask = false;
-        for (const t of n.tasks || []) {
-          if (Number.isFinite(t.dueMs)) {
-            if (t.dueMs < trueEarliestMs) trueEarliestMs = t.dueMs;
-            if (t.dueMs > rawMax) rawMax = t.dueMs;
-            if (t.dueMs >= historyFloorMs) {
-              hasRecentTask = true;
-              if (t.dueMs < earliestRecentMs) earliestRecentMs = t.dueMs;
-            }
-          }
-        }
         if (eMs >= historyFloorMs) {
           const eff = n.startMs >= historyFloorMs ? n.startMs : historyFloorMs;
           if (eff < earliestRecentMs) earliestRecentMs = eff;
-        } else if (!hasRecentTask && eMs < historyFloorMs - 7 * dayMs) {
+        } else if (eMs < historyFloorMs - 7 * dayMs) {
           olderHiddenCount++;
         }
       }
@@ -23889,9 +24186,6 @@ module.exports = class FlightClubMarkdown extends Plugin {
 
       const renderNoteRow = (note, color, { showDirectionTag = false, directionCode = "" } = {}) => {
         renderedNoteOrder.push(note.path);
-        const noteTasks = Array.isArray(note.tasks) ? note.tasks : [];
-        const openTasksCount = noteTasks.filter((t) => !t.done).length;
-        const tasksExpanded = ganttExpandedTaskNotes.has(note.path);
 
         const row = grid.createDiv({
           cls: "fc-zgraph-gantt-row" + (selectedNodeId === note.id ? " is-selected" : ""),
@@ -23981,34 +24275,6 @@ module.exports = class FlightClubMarkdown extends Plugin {
           if (!shownProps) propsLine.remove?.();
         }
         selectBtn.addEventListener("click", () => void openVaultPath(note.path));
-
-        // Replace duplicate open-note icon with Collapsible Tasks toggle (collapsed by default)
-        const taskToggleBtn = lCell.createEl("button", {
-          cls: "fc-zgraph-gantt-tasks-btn" + (tasksExpanded ? " is-expanded" : "") + (noteTasks.length ? " has-tasks" : ""),
-          attr: {
-            type: "button",
-            "data-fc-gantt-tasks-toggle": note.path,
-            "aria-expanded": String(tasksExpanded),
-            "aria-label": noteTasks.length ? `Задачі проєкту (${openTasksCount}/${noteTasks.length})` : "Додати задачу у проєкт",
-            title: noteTasks.length ? `Задачі: ${openTasksCount} активних з ${noteTasks.length}` : "Додати задачу у проєкт",
-          },
-        });
-        if (noteTasks.length) {
-          taskToggleBtn.createSpan({ text: tasksExpanded ? "▾" : "▸", cls: "fc-gantt-task-chev" });
-          taskToggleBtn.createSpan({ text: String(noteTasks.length), cls: "fc-gantt-task-cnt" });
-          taskToggleBtn.addEventListener("click", (ev) => {
-            ev.stopPropagation();
-            if (ganttExpandedTaskNotes.has(note.path)) ganttExpandedTaskNotes.delete(note.path);
-            else ganttExpandedTaskNotes.add(note.path);
-            renderGanttView();
-          });
-        } else {
-          taskToggleBtn.createSpan({ text: "+", cls: "fc-gantt-task-add-glyph" });
-          taskToggleBtn.addEventListener("click", (ev) => {
-            ev.stopPropagation();
-            openCreateTaskModal({ defaultProjectPath: note.path });
-          });
-        }
 
         const track = row.createDiv({ cls: "fc-zgraph-gantt-track" });
         appendGuidesToTrack(track);
@@ -24191,161 +24457,6 @@ module.exports = class FlightClubMarkdown extends Plugin {
           }
         }
 
-        // Render collapsible sub-rows for Project Tasks + Timeline Task Dots!
-        if (tasksExpanded) {
-          const taskById = new Map();
-          for (const item of noteTasks) taskById.set(item.id, item);
-          const countSubtreeStats = (rootTask) => {
-            let total = 0;
-            let doneCount = 0;
-            const queue = Array.isArray(rootTask.subtaskIds) ? [...rootTask.subtaskIds] : [];
-            const seen = new Set([rootTask.id]);
-            while (queue.length > 0) {
-              const cid = queue.shift();
-              if (!cid || seen.has(cid)) continue;
-              seen.add(cid);
-              const child = taskById.get(cid);
-              if (!child) continue;
-              total += 1;
-              if (child.done) doneCount += 1;
-              if (Array.isArray(child.subtaskIds) && child.subtaskIds.length) {
-                for (const gcid of child.subtaskIds) queue.push(gcid);
-              }
-            }
-            return { total, doneCount };
-          };
-          const isTaskHiddenByParent = (item) => {
-            let cur = item;
-            let guard = 0;
-            while (cur && cur.parentId && guard < 16) {
-              const parent = taskById.get(cur.parentId);
-              if (!parent) break;
-              if (!ganttExpandedSubtasks.has(parent.id)) return true;
-              cur = parent;
-              guard += 1;
-            }
-            return false;
-          };
-
-          for (const task of noteTasks) {
-            if (isTaskHiddenByParent(task)) continue;
-            const depth = Number.isFinite(Number(task.depth)) ? Math.max(0, Math.min(4, Number(task.depth))) : 0;
-            const subtreeStats = countSubtreeStats(task);
-            const hasChildren = subtreeStats.total > 0;
-            const subExpanded = hasChildren && ganttExpandedSubtasks.has(task.id);
-            const tRow = grid.createDiv({
-              cls: "fc-zgraph-gantt-task-row"
-                + (task.done ? " is-done" : "")
-                + (depth > 0 ? " is-subtask" : "")
-                + (hasChildren ? " has-subtasks" : ""),
-              attr: {
-                "data-fc-gantt-task-row": task.id,
-                ...(depth > 0 ? { "data-fc-task-depth": String(depth) } : {}),
-              },
-            });
-            if (depth > 0) tRow.style?.setProperty?.("--fc-task-depth", String(depth));
-            const tCell = tRow.createDiv({ cls: "fc-zgraph-gantt-task-cell" });
-            if (hasChildren) {
-              const subLabel = subExpanded
-                ? `Згорнути підзадачі (${subtreeStats.doneCount}/${subtreeStats.total})`
-                : `Розгорнути підзадачі (${subtreeStats.doneCount}/${subtreeStats.total})`;
-              const subBtn = tCell.createEl("button", {
-                cls: "fc-gantt-subtask-toggle" + (subExpanded ? " is-expanded" : ""),
-                attr: {
-                  type: "button",
-                  "data-fc-gantt-subtasks-toggle": task.id,
-                  "aria-expanded": String(subExpanded),
-                  "aria-label": subLabel,
-                  title: subLabel,
-                },
-              });
-              const tDoc = tCell?.ownerDocument;
-              const subSvg = tDoc && typeof tDoc.createElementNS === "function" ? fcUiIconSvg("chevronDown", tDoc, 12) : null;
-              if (subSvg) {
-                subSvg.setAttribute("class", "fc-ui-icon fc-gantt-subtask-chev");
-                subBtn.append(subSvg);
-              } else {
-                subBtn.createSpan({ text: subExpanded ? "▾" : "▸", cls: "fc-gantt-subtask-chev-fallback", attr: { "aria-hidden": "true" } });
-              }
-              subBtn.createSpan({ text: String(subtreeStats.total), cls: "fc-gantt-subtask-cnt" });
-              subBtn.addEventListener("click", (ev) => {
-                ev.stopPropagation();
-                if (ganttExpandedSubtasks.has(task.id)) ganttExpandedSubtasks.delete(task.id);
-                else ganttExpandedSubtasks.add(task.id);
-                renderGanttView();
-              });
-            }
-            const cb = tCell.createEl("input", {
-              cls: "fc-task-cb",
-              attr: { type: "checkbox", "data-fc-task-checkbox": task.id, "aria-label": task.text },
-            });
-            cb.checked = Boolean(task.done);
-            cb.addEventListener("change", async () => {
-              const ok = await plugin.toggleMarkdownTaskLine(task.filePath, task.line, cb.checked);
-              if (ok) {
-                task.done = cb.checked;
-                await plugin.refreshVaultTasksCache?.();
-                if (!destroyed) rebuild({ preserveViewport: true });
-              } else {
-                cb.checked = !cb.checked;
-              }
-            });
-            tCell.createSpan({ cls: `fc-task-prio-dot is-${task.priority || "medium"}`, attr: { title: `Пріоритет: ${task.priority}` } });
-            const tTxt = tCell.createSpan({ text: task.text, cls: "fc-gantt-task-text", attr: { title: `Відкрити задачу: ${task.text}` } });
-            tTxt.addEventListener("click", () => void openVaultTask(task));
-            if (task.assignee) tCell.createSpan({ text: task.assignee, cls: "fc-gantt-task-assignee" });
-            if (task.dueDate) tCell.createSpan({ text: `${task.dueDate.slice(8, 10)}.${task.dueDate.slice(5, 7)}`, cls: "fc-gantt-task-due" });
-
-            const tTrack = tRow.createDiv({ cls: "fc-zgraph-gantt-track" });
-            appendGuidesToTrack(tTrack);
-            if (Number.isFinite(task.dueMs)) {
-              const dot = tTrack.createEl("button", {
-                cls: `fc-gantt-task-dot is-${task.priority || "medium"}` + (task.done ? " is-done" : ""),
-                attr: {
-                  type: "button",
-                  "data-fc-gantt-task-dot": task.id,
-                  title: `${task.text}${task.assignee ? ` · ${task.assignee}` : ""}${task.dueDate ? ` · ${msToUk(task.dueMs)}` : ""}`,
-                },
-              });
-              if (dot.style) dot.style.left = `${xPct(task.dueMs).toFixed(3)}%`;
-              dot.addEventListener("click", () => void openVaultTask(task));
-            }
-          }
-          const addSubRow = grid.createDiv({ cls: "fc-zgraph-gantt-task-add-row" });
-          const addSubCell = addSubRow.createDiv({ cls: "fc-zgraph-gantt-task-cell fc-gantt-quick-task-cell" });
-          const quickTaskIn = addSubCell.createEl("input", {
-            cls: "fc-gantt-quick-task-input",
-            attr: {
-              type: "text",
-              placeholder: "- [ ] Додати задачу…",
-              "aria-label": "Швидко додати задачу у нотатку",
-              "data-fc-gantt-quick-task-input": note.path,
-            },
-          });
-          quickTaskIn.addEventListener("keydown", async (ev) => {
-            if (ev.key !== "Enter") return;
-            ev.preventDefault();
-            const val = quickTaskIn.value.trim();
-            if (!val) return;
-            quickTaskIn.disabled = true;
-            const res = await plugin.appendMarkdownTask(note.path, { text: val, notify: false });
-            if (res.ok) {
-              await plugin.refreshVaultTasksCache?.();
-              if (!destroyed) rebuild({ preserveViewport: true });
-            } else {
-              quickTaskIn.disabled = false;
-              new Notice(res.error || "Не вдалося додати задачу.");
-            }
-          });
-          const addTaskBtn = addSubCell.createEl("button", {
-            text: "+",
-            cls: "fc-gantt-add-task-inline",
-            attr: { type: "button", "data-fc-gantt-add-task": note.path, title: "Додати задачу з виконавцем і дедлайном" },
-          });
-          addTaskBtn.addEventListener("click", () => openCreateTaskModal({ defaultProjectPath: note.path }));
-          const addSubTrack = addSubRow.createDiv({ cls: "fc-zgraph-gantt-track" });
-          appendGuidesToTrack(addSubTrack);
-        }
       };
 
       // 3. Flat Mode (arbitrary selected / all projects sorted freely across directions, #74) OR Direction Lanes (#69, #73)
@@ -24628,9 +24739,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
         uBox.createDiv({ text: `Нотатки без дати (${undated.length})`, cls: "fc-zgraph-gantt-undated-title" });
         const uGrid = uBox.createDiv({ cls: "fc-zgraph-gantt-undated-grid" });
         for (const u of undated.slice(0, 60)) {
-          const uTasksCount = Array.isArray(u.tasks) ? u.tasks.filter((t) => !t.done).length : 0;
           const chip = uGrid.createEl("button", {
-            text: uTasksCount > 0 ? `${u.title} · ${uTasksCount} задач` : u.title,
+            text: u.title,
             cls: "fc-zgraph-gantt-undated-chip" + (selectedNodeId === u.id ? " is-selected" : ""),
             attr: { type: "button", title: u.path },
           });
@@ -24827,7 +24937,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
         renderCalendarView();
       });
 
-      const rightHead = head.createDiv({ cls: "fc-tasks-head-right" });
+      const rightHead = head.createDiv({ cls: "fc-cal-head-right" });
       const modeGrp = rightHead.createDiv({ cls: "fc-zgraph-gantt-zoom-group" });
       for (const [mk, ml] of [["month", "Місяць"], ["week", "Тиждень"]]) {
         const mb = modeGrp.createEl("button", {
@@ -24842,23 +24952,8 @@ module.exports = class FlightClubMarkdown extends Plugin {
           renderCalendarView();
         });
       }
-      const calDoneBtn = rightHead.createEl("button", {
-        text: calShowDone ? "Сховати виконані" : "Показати виконані",
-        cls: "fc-zgraph-gantt-ctrl-btn" + (calShowDone ? " is-active" : ""),
-        attr: { type: "button", "data-fc-cal-show-done": "" },
-      });
-      calDoneBtn.addEventListener("click", () => { calShowDone = !calShowDone; renderCalendarView(); });
-
-      const calAddTaskBtn = rightHead.createEl("button", {
-        text: "+ Нова задача",
-        cls: "fc-zgraph-gantt-ctrl-btn fc-zgraph-new-project-btn",
-        attr: { type: "button", "data-fc-cal-add-task": "" },
-      });
-      calAddTaskBtn.addEventListener("click", () => openCreateTaskModal({ defaultDueIso: new Date().toISOString().slice(0, 10) }));
-
-      // Build day -> items index (projects/events from filteredNotes + ALL dated Markdown [ ] tasks across Vault!)
+      // Build day -> items index (projects and events from filteredNotes)
       const byDay = new Map();
-      const seenTaskIds = new Set();
       const pushDay = (iso, item) => {
         if (!iso || !/^\d{4}-\d{2}-\d{2}$/.test(iso)) return;
         if (!byDay.has(iso)) byDay.set(iso, []);
@@ -24886,23 +24981,6 @@ module.exports = class FlightClubMarkdown extends Plugin {
           });
         }
       }
-      // Include dated Markdown [ ] tasks from ANY note in the Vault (daily notes, SOPs, блокнот, projects)
-      for (const t of getAllVaultTasks()) {
-        if (!t.dueDate || seenTaskIds.has(t.id)) continue;
-        if (!calShowDone && t.done) continue;
-        if (activeZone && t.zoneId !== activeZone) continue;
-        if (needle && !`${t.text} ${t.projectTitle} ${t.assignee}`.toLocaleLowerCase("uk").includes(needle)) continue;
-        seenTaskIds.add(t.id);
-        pushDay(t.dueDate, {
-          kind: "task",
-          title: t.text,
-          path: t.projectPath || t.filePath,
-          color: t.priority === "high" ? "#ED2939" : t.priority === "low" ? "#34D399" : "#F59E0B",
-          task: t,
-          note: noteMap.get(t.projectPath || t.filePath) || null,
-        });
-      }
-
       const wdRow = calendarEl.createDiv({ cls: "fc-cal-weekdays" });
       for (const wd of ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Нд"]) wdRow.createDiv({ text: wd, cls: "fc-cal-wd" });
 
@@ -24932,55 +25010,9 @@ module.exports = class FlightClubMarkdown extends Plugin {
         });
         const dayHead = cellEl.createDiv({ cls: "fc-cal-day-head" });
         dayHead.createSpan({ text: String(cell.date.getUTCDate()), cls: "fc-cal-day-num" });
-        const dayAddBtn = dayHead.createEl("button", {
-          text: "+",
-          cls: "fc-cal-day-add",
-          attr: { type: "button", "data-fc-cal-add-day": cell.iso, title: `Додати задачу на ${cell.iso}` },
-        });
-        dayAddBtn.addEventListener("click", (ev) => {
-          ev.stopPropagation();
-          openCreateTaskModal({ defaultDueIso: cell.iso });
-        });
         const items = byDay.get(cell.iso) || [];
         const itemsWrap = cellEl.createDiv({ cls: "fc-cal-items" });
         for (const it of items.slice(0, calendarMode === "week" ? 14 : 5)) {
-          if (it.kind === "task" && it.task) {
-            const taskPill = itemsWrap.createDiv({
-              cls: "fc-cal-item is-task" + (it.task.done ? " is-done" : ""),
-              attr: { "data-fc-cal-item": it.path, title: `${it.title} (${it.path})` },
-            });
-            taskPill.style?.setProperty?.("--fc-z-color", it.color);
-            bindHoverPreview(taskPill, it.path);
-            const taskRowLine = taskPill.createDiv({ cls: "fc-cal-task-line" });
-            const cb = taskRowLine.createEl("input", {
-              cls: "fc-task-cb",
-              attr: { type: "checkbox", "data-fc-cal-task-cb": it.task.id, "aria-label": it.title },
-            });
-            cb.checked = Boolean(it.task.done);
-            cb.addEventListener("click", (ev) => ev.stopPropagation());
-            cb.addEventListener("change", async () => {
-              const ok = await plugin.toggleMarkdownTaskLine(it.task.filePath, it.task.line, cb.checked);
-              if (ok) {
-                it.task.done = cb.checked;
-                if (!destroyed) rebuild({ preserveViewport: true });
-              } else {
-                cb.checked = !cb.checked;
-              }
-            });
-            const openBtn = taskRowLine.createEl("button", {
-              text: it.title,
-              cls: "fc-cal-task-open",
-              attr: { type: "button", title: `Перейти до задачі в нотатці: ${it.path}` },
-            });
-            openBtn.addEventListener("click", () => void openVaultTask(it.task));
-            if (it.task.assignee || it.note?.title) {
-              taskPill.createSpan({
-                text: [it.task.assignee, it.note?.title].filter(Boolean).join(" · "),
-                cls: "fc-cal-item-meta",
-              });
-            }
-            continue;
-          }
           const pill = itemsWrap.createEl("button", {
             cls: `fc-cal-item is-${it.kind}`,
             attr: { type: "button", "data-fc-cal-item": it.path, title: `${it.title} (${it.path})` },
@@ -25005,475 +25037,9 @@ module.exports = class FlightClubMarkdown extends Plugin {
       }
     };
 
-    const renderTaskItemRow = (host, task) => {
-      const todayIso = new Date().toISOString().slice(0, 10);
-      const isOverdue = Boolean(!task.done && task.dueDate && task.dueDate < todayIso);
-      const obsidianUsers = getObsidianAssigneeOptions();
-      const row = host.createDiv({
-        cls: "fc-task-list-row" + (task.done ? " is-done" : "") + (isOverdue ? " is-overdue" : ""),
-        attr: { "data-fc-task-row": task.id },
-      });
-      const cb = row.createEl("input", {
-        cls: "fc-task-cb",
-        attr: { type: "checkbox", "data-fc-task-checkbox": task.id, "aria-label": task.text },
-      });
-      cb.checked = Boolean(task.done);
-      cb.addEventListener("change", async () => {
-        const ok = await plugin.toggleMarkdownTaskLine(task.filePath, task.line, cb.checked);
-        if (ok) {
-          task.done = cb.checked;
-          if (!destroyed) rebuild({ preserveViewport: true });
-        } else {
-          cb.checked = !cb.checked;
-        }
-      });
-      const prioCycleBtn = row.createEl("button", {
-        cls: "fc-task-prio-btn-dot",
-        attr: {
-          type: "button",
-          "data-fc-task-prio-cycle": task.id,
-          title: `Пріоритет: ${task.priority || "medium"} (клік — змінити)`,
-        },
-      });
-      prioCycleBtn.createSpan({ cls: `fc-task-prio-dot is-${task.priority || "medium"}` });
-      prioCycleBtn.addEventListener("click", async () => {
-        const order = ["low", "medium", "high"];
-        const nextP = order[(order.indexOf(task.priority || "medium") + 1) % order.length];
-        const res = await plugin.updateMarkdownTaskLine(task.filePath, task.line, { priority: nextP });
-        if (res.ok && !destroyed) rebuild({ preserveViewport: true });
-      });
-
-      const body = row.createDiv({ cls: "fc-task-row-body" });
-      const titleBtn = body.createEl("button", {
-        text: task.text,
-        cls: "fc-task-row-text fc-task-row-text-btn",
-        attr: { type: "button", "data-fc-task-open-line": String(task.line ?? 0), title: `Перейти до задачі в нотатці: ${task.filePath || task.projectPath}` },
-      });
-      titleBtn.addEventListener("click", () => void openVaultTask(task));
-
-      const meta = body.createDiv({ cls: "fc-task-row-meta" });
-      const projBtn = meta.createEl("button", {
-        text: task.projectTitle,
-        cls: "fc-task-project-link",
-        attr: { type: "button", "data-fc-task-open-project": task.projectPath, title: `Відкрити проєкт: ${task.projectPath}` },
-      });
-      bindHoverPreview(projBtn, task.projectPath);
-      projBtn.addEventListener("click", () => void openVaultPath(task.projectPath));
-
-      const asgSel = meta.createEl("select", {
-        cls: "fc-task-inline-select",
-        attr: { "data-fc-task-inline-assignee": task.id, "aria-label": "Виконавець задачі" },
-      });
-      asgSel.createEl("option", { text: "Без виконавця", attr: { value: "" } });
-      let matchedAsg = false;
-      for (const u of obsidianUsers) {
-        const opt = asgSel.createEl("option", {
-          text: u.name,
-          attr: { value: u.name, "data-user-id": u.id || "" },
-        });
-        if (task.assignee && u.name.toLowerCase() === task.assignee.toLowerCase()) {
-          opt.selected = true;
-          opt.setAttribute("selected", "");
-          matchedAsg = true;
-        }
-      }
-      if (task.assignee && !matchedAsg) {
-        const customOpt = asgSel.createEl("option", { text: task.assignee, attr: { value: task.assignee, selected: "" } });
-        customOpt.selected = true;
-      }
-      asgSel.addEventListener("change", async () => {
-        const selOpt = asgSel.selectedOptions?.[0];
-        const nextAsg = asgSel.value.trim();
-        const nextUid = selOpt?.getAttribute?.("data-user-id") || "";
-        const res = await plugin.updateMarkdownTaskLine(task.filePath, task.line, {
-          assignee: nextAsg,
-          assigneeUserId: nextUid,
-          dueDate: task.dueDate,
-          priority: task.priority,
-          notify: Boolean(nextAsg && nextUid),
-        });
-        if (res.ok && !destroyed) rebuild({ preserveViewport: true });
-      });
-
-      const dueIn = meta.createEl("input", {
-        cls: "fc-task-inline-date" + (isOverdue ? " is-overdue" : ""),
-        attr: { type: "date", value: task.dueDate || "", "data-fc-task-inline-due": task.id, "aria-label": "Дедлайн задачі" },
-      });
-      dueIn.value = task.dueDate || "";
-      dueIn.addEventListener("change", async () => {
-        const res = await plugin.updateMarkdownTaskLine(task.filePath, task.line, { dueDate: dueIn.value || "" });
-        if (res.ok && !destroyed) rebuild({ preserveViewport: true });
-      });
-    };
-
-    const renderMyTasksView = () => {
-      if (!model || physicsLayout !== "tasks") return;
-      tasksEl.empty?.();
-      const normPerson = (v) => String(v || "").normalize("NFKC").replace(/\s+/g, " ").trim().toLocaleLowerCase("uk");
-      const myName = String(plugin.vaultConfig?.pairedUser || "").trim();
-      const myId = String(plugin.vaultConfig?.pairedUserId || "").trim().toLowerCase();
-      const obsidianUsers = getObsidianAssigneeOptions();
-      const myUserEntry = obsidianUsers.find((u) =>
-        (myId && u.id && String(u.id).toLowerCase() === myId) ||
-        (myName && (normPerson(u.name) === normPerson(myName) || normPerson(u.displayLabel) === normPerson(myName))),
-      );
-      const myDisplayName = myUserEntry?.displayLabel || myName || myUserEntry?.name || "";
-      const myExactAliases = new Set(
-        [myName, myUserEntry?.name, myUserEntry?.displayLabel].map(normPerson).filter(Boolean),
-      );
-      const myFirstTokens = new Set(
-        [...myExactAliases].map((a) => a.split(" ")[0]).filter((tok) => tok && tok.length >= 3),
-      );
-      const otherExactAliases = new Set();
-      const otherFirstTokens = new Set();
-      for (const u of obsidianUsers) {
-        if (myUserEntry && u === myUserEntry) continue;
-        if (myId && u.id && String(u.id).toLowerCase() === myId) continue;
-        for (const alias of [u.name, u.displayLabel].map(normPerson).filter(Boolean)) {
-          if (myExactAliases.has(alias)) continue;
-          otherExactAliases.add(alias);
-          const first = alias.split(" ")[0];
-          if (first && first.length >= 3) otherFirstTokens.add(first);
-        }
-      }
-      const needle = query.trim().toLocaleLowerCase("uk");
-
-      const scopedTasksRaw = getAllVaultTasks().filter((t) => {
-        if (!tasksShowDone && t.done) return false;
-        if (activeZone && t.zoneId !== activeZone) return false;
-        if (tasksPriorityFilter !== "all" && t.priority !== tasksPriorityFilter) return false;
-        if (needle && !`${t.text} ${t.projectTitle} ${t.assignee}`.toLocaleLowerCase("uk").includes(needle)) return false;
-        return true;
-      });
-      const allTasksRaw = scopedTasksRaw.filter(passesChecklistFilter);
-      const hiddenChecklistCount = scopedTasksRaw.length - allTasksRaw.length;
-
-      const isMine = (t) => {
-        const taskUid = String(t.assigneeUserId || "").trim().toLowerCase();
-        if (myId && taskUid) return taskUid === myId;
-        const a = normPerson(t.assignee);
-        if (!a) return false;
-        if (myExactAliases.has(a)) return true;
-        if (otherExactAliases.has(a)) return false;
-        const parts = a.split(" ");
-        if (parts.length === 1 && myFirstTokens.has(parts[0]) && !otherFirstTokens.has(parts[0])) {
-          return true;
-        }
-        return false;
-      };
-
-      const mineTasks = allTasksRaw.filter(isMine);
-      const unassignedTasks = allTasksRaw.filter((t) => !String(t.assignee || "").trim() && !String(t.assigneeUserId || "").trim());
-      // v1.17.5: «Мої задачі» always stays on «mine» by default — never silently dumps another teammate's tasks.
-      const effectiveScope = tasksScopeMode === "all" || tasksScopeMode === "unassigned" ? tasksScopeMode : "mine";
-
-      const filtered = (effectiveScope === "mine"
-        ? mineTasks
-        : effectiveScope === "unassigned"
-          ? unassignedTasks
-          : allTasksRaw
-      ).slice().sort((a, b) => Number(a.done) - Number(b.done) || (a.dueDate || "9999").localeCompare(b.dueDate || "9999"));
-
-      const head = tasksEl.createDiv({ cls: "fc-tasks-head" });
-      const leftInfo = head.createDiv({ cls: "fc-tasks-head-left" });
-      leftInfo.createSpan({
-        text: effectiveScope === "mine"
-          ? (myDisplayName ? `Мої задачі · ${myDisplayName}` : "Мої задачі")
-          : effectiveScope === "unassigned"
-            ? "Задачі без виконавця"
-            : "Усі задачі [ ] у Markdown",
-        cls: "fc-tasks-title",
-      });
-      leftInfo.createSpan({ text: `${filtered.length}`, cls: "fc-zgraph-gantt-lane-cnt" });
-
-      const rightCtrl = head.createDiv({ cls: "fc-tasks-head-right" });
-      const scopeGrp = rightCtrl.createDiv({ cls: "fc-zgraph-gantt-zoom-group", attr: { role: "group", "aria-label": "Обсяг задач" } });
-      for (const [sk, sl] of [
-        ["mine", `Мої (${mineTasks.length})`],
-        ["all", `Усі (${allTasksRaw.length})`],
-        ["unassigned", `Без виконавця (${unassignedTasks.length})`],
-      ]) {
-        const sb = scopeGrp.createEl("button", {
-          text: sl,
-          cls: "fc-zgraph-gantt-ctrl-btn" + (effectiveScope === sk ? " is-active" : ""),
-          attr: {
-            type: "button",
-            "data-fc-tasks-scope-mode": sk,
-            ...(sk === "all" ? { "data-fc-tasks-scope": "" } : {}),
-          },
-        });
-        sb.addEventListener("click", () => { tasksScopeMode = sk; renderMyTasksView(); });
-      }
-
-      const prioGrp = rightCtrl.createDiv({ cls: "fc-zgraph-gantt-zoom-group" });
-      for (const [pk, pl] of [["all", "Усі"], ["high", "Високий"], ["medium", "Середній"], ["low", "Низький"]]) {
-        const pb = prioGrp.createEl("button", {
-          text: pl,
-          cls: "fc-zgraph-gantt-ctrl-btn" + (tasksPriorityFilter === pk ? " is-active" : ""),
-          attr: { type: "button", "data-fc-tasks-prio-filter": pk },
-        });
-        pb.addEventListener("click", () => { tasksPriorityFilter = pk; renderMyTasksView(); });
-      }
-
-      renderChecklistToggle(rightCtrl, hiddenChecklistCount, () => renderMyTasksView());
-      const doneBtn = rightCtrl.createEl("button", {
-        text: tasksShowDone ? "Сховати виконані" : "Показати виконані",
-        cls: "fc-zgraph-gantt-ctrl-btn" + (tasksShowDone ? " is-active" : ""),
-        attr: { type: "button", "data-fc-tasks-show-done": "" },
-      });
-      doneBtn.addEventListener("click", () => { tasksShowDone = !tasksShowDone; renderMyTasksView(); });
-
-      const addBtn = rightCtrl.createEl("button", {
-        text: "+ Нова задача",
-        cls: "fc-zgraph-gantt-ctrl-btn fc-zgraph-new-project-btn",
-        attr: { type: "button", "data-fc-tasks-add": "" },
-      });
-      addBtn.addEventListener("click", () => openCreateTaskModal({ defaultAssignee: myName }));
-
-      // Inline Quick-Add - [ ] Bar directly inside Мої задачі
-      const targetNotes = plugin.listTaskTargetNotes(model?.rawRecords || null);
-      if (targetNotes.length) {
-        const quickBar = tasksEl.createDiv({ cls: "fc-tasks-quick-bar", attr: { "data-fc-tasks-quick-bar": "" } });
-        const qNoteSel = quickBar.createEl("select", {
-          cls: "fc-tasks-quick-note",
-          attr: { "data-fc-tasks-quick-note": "", "aria-label": "Нотатка для задачі" },
-        });
-        for (const n of targetNotes.slice(0, 120)) {
-          qNoteSel.createEl("option", { text: n.title, attr: { value: n.path } });
-        }
-        const qTextIn = quickBar.createEl("input", {
-          cls: "fc-tasks-quick-input",
-          attr: { type: "text", placeholder: "Швидко додати - [ ] задачу у вибрану нотатку (Enter)…", "data-fc-tasks-quick-text": "" },
-        });
-        const qDueIn = quickBar.createEl("input", {
-          cls: "fc-task-inline-date",
-          attr: { type: "date", "data-fc-tasks-quick-due": "", "aria-label": "Дедлайн" },
-        });
-        const qSubmit = quickBar.createEl("button", {
-          text: "Додати [ ]",
-          cls: "fc-zgraph-gantt-ctrl-btn fc-zgraph-new-project-btn",
-          attr: { type: "button", "data-fc-tasks-quick-submit": "" },
-        });
-        const submitQuick = async () => {
-          const val = qTextIn.value.trim();
-          const notePath = qNoteSel.value;
-          if (!val || !notePath) return;
-          qSubmit.disabled = true;
-          const res = await plugin.appendMarkdownTask(notePath, {
-            text: val,
-            assignee: effectiveScope === "mine" ? myName : "",
-            assigneeUserId: effectiveScope === "mine" ? myId : "",
-            dueDate: qDueIn.value || "",
-            priority: tasksPriorityFilter !== "all" ? tasksPriorityFilter : "medium",
-            notify: false,
-          });
-          if (res.ok) {
-            await plugin.refreshVaultTasksCache?.();
-            if (!destroyed) rebuild({ preserveViewport: true });
-          } else {
-            qSubmit.disabled = false;
-            new Notice(res.error || "Не вдалося додати задачу.");
-          }
-        };
-        qSubmit.addEventListener("click", () => void submitQuick());
-        qTextIn.addEventListener("keydown", (ev) => { if (ev.key === "Enter") { ev.preventDefault(); void submitQuick(); } });
-      }
-
-      const listWrap = tasksEl.createDiv({ cls: "fc-tasks-list" });
-      if (!filtered.length) {
-        const emptyBox = listWrap.createDiv({ cls: "fc-zgraph-gantt-empty fc-tasks-empty-box" });
-        emptyBox.createSpan({
-          text: effectiveScope === "all"
-            ? "У нотатках Markdown поки немає задач за цим фільтром. Додайте задачу вище."
-            : effectiveScope === "mine"
-              ? "На тебе поки не призначено активних задач."
-              : "Немає задач без виконавця за цим фільтром.",
-        });
-        if (effectiveScope !== "all" && allTasksRaw.length > 0) {
-          const showAllBtn = emptyBox.createEl("button", {
-            text: `Показати всі задачі (${allTasksRaw.length})`,
-            cls: "fc-zgraph-gantt-ctrl-btn",
-            attr: { type: "button", "data-fc-tasks-switch-all": "" },
-          });
-          showAllBtn.addEventListener("click", () => { tasksScopeMode = "all"; renderMyTasksView(); });
-        }
-        return;
-      }
-      for (const t of filtered) renderTaskItemRow(listWrap, t);
-    };
-
-    const renderAssigneesView = () => {
-      if (!model || physicsLayout !== "assignees") return;
-      assigneesEl.empty?.();
-      const needle = query.trim().toLocaleLowerCase("uk");
-      const scopedTasks = getAllVaultTasks().filter((t) => (!activeZone || t.zoneId === activeZone) && (!needle || `${t.text} ${t.projectTitle} ${t.assignee}`.toLocaleLowerCase("uk").includes(needle)));
-      const allTasks = scopedTasks.filter(passesChecklistFilter);
-      const hiddenChecklistCount = scopedTasks.filter((t) => tasksShowDone || !t.done).length - allTasks.filter((t) => tasksShowDone || !t.done).length;
-      const obsidianUsers = getObsidianAssigneeOptions();
-      const onlineIds = plugin.getOnlineUserIds?.() || new Set();
-      const normName = (v) => String(v || "").normalize("NFKC").replace(/\s+/g, " ").trim().toLocaleLowerCase("uk");
-
-      // One row per person: keyed by user id, with every known name as an alias (no «Sofiia» + «Sofiia Logvinova» twins).
-      const groups = new Map();
-      for (const u of obsidianUsers) {
-        const key = u.id ? `id:${String(u.id).toLowerCase()}` : `n:${normName(u.displayLabel || u.name)}`;
-        if (groups.has(key)) continue;
-        const aliases = new Set([normName(u.name), normName(u.displayLabel)].filter(Boolean));
-        groups.set(key, {
-          key,
-          name: u.displayLabel || u.name,
-          assigneeName: u.name,
-          userId: u.id || "",
-          avatarUrl: u.avatarUrl || null,
-          subtitle: u.subtitle || u.roleLabel || "",
-          aliases,
-          tasks: [],
-        });
-      }
-      const unassigned = { key: "__unassigned__", name: "Без виконавця", assigneeName: "", userId: "", avatarUrl: null, subtitle: "Задачі з датою чи пріоритетом, але без людини", aliases: new Set(), tasks: [] };
-      const findGroupKey = (t, low) => {
-        if (t.assigneeUserId) {
-          const byId = `id:${String(t.assigneeUserId).toLowerCase()}`;
-          if (groups.has(byId)) return byId;
-        }
-        for (const [k, g] of groups) if (g.aliases.has(low)) return k;
-        const lowParts = low.split(" ");
-        const first = lowParts[0] || "";
-        if (first.length >= 3) {
-          for (const [k, g] of groups) {
-            for (const a of g.aliases) {
-              const aParts = a.split(" ");
-              if (aParts[0] === first && (lowParts.length === 1 || aParts.length === 1)) return k;
-            }
-          }
-        }
-        for (const [k, g] of groups) {
-          for (const a of g.aliases) if (a.length >= 4 && (a.includes(low) || low.includes(a))) return k;
-        }
-        return null;
-      };
-      for (const t of allTasks) {
-        if (!tasksShowDone && t.done) continue;
-        const asg = String(t.assignee || "").trim();
-        if (!asg && !t.assigneeUserId) { unassigned.tasks.push(t); continue; }
-        const low = normName(asg);
-        let matchedKey = findGroupKey(t, low);
-        if (!matchedKey) {
-          matchedKey = `n:${low}`;
-          groups.set(matchedKey, { key: matchedKey, name: asg, assigneeName: asg, userId: "", avatarUrl: null, subtitle: "", aliases: new Set([low]), tasks: [] });
-        }
-        groups.get(matchedKey).tasks.push(t);
-      }
-
-      const head = assigneesEl.createDiv({ cls: "fc-tasks-head" });
-      const chipsWrap = head.createDiv({ cls: "fc-assignee-chips", attr: { role: "group", "aria-label": "Фільтр команди" } });
-      const allChip = chipsWrap.createEl("button", {
-        text: `Усі (${groups.size})`,
-        cls: "fc-zgraph-zone-pill" + (!activeAssigneeFilter ? " is-active" : ""),
-        attr: { type: "button", "data-fc-assignee-chip": "" },
-      });
-      allChip.addEventListener("click", () => { activeAssigneeFilter = ""; renderAssigneesView(); });
-      for (const [k, g] of groups.entries()) {
-        if (!g.tasks.length) continue;
-        const chip = chipsWrap.createEl("button", {
-          cls: "fc-zgraph-zone-pill" + (activeAssigneeFilter === k ? " is-active" : ""),
-          attr: { type: "button", "data-fc-assignee-chip": g.name },
-        });
-        chip.createSpan({ text: g.name });
-        chip.createSpan({ text: String(g.tasks.length), cls: "fc-zgraph-zone-cnt" });
-        chip.addEventListener("click", () => {
-          activeAssigneeFilter = activeAssigneeFilter === k ? "" : k;
-          renderAssigneesView();
-        });
-      }
-      if (unassigned.tasks.length) {
-        const uChip = chipsWrap.createEl("button", {
-          cls: "fc-zgraph-zone-pill" + (activeAssigneeFilter === "__unassigned__" ? " is-active" : ""),
-          attr: { type: "button", "data-fc-assignee-chip": "__unassigned__" },
-        });
-        uChip.createSpan({ text: "Без виконавця" });
-        uChip.createSpan({ text: String(unassigned.tasks.length), cls: "fc-zgraph-zone-cnt" });
-        uChip.addEventListener("click", () => {
-          activeAssigneeFilter = activeAssigneeFilter === "__unassigned__" ? "" : "__unassigned__";
-          renderAssigneesView();
-        });
-      }
-
-      const rightCtrl = head.createDiv({ cls: "fc-tasks-head-right" });
-      renderChecklistToggle(rightCtrl, hiddenChecklistCount, () => renderAssigneesView());
-      const doneBtn = rightCtrl.createEl("button", {
-        text: tasksShowDone ? "Сховати виконані" : "Показати виконані",
-        cls: "fc-zgraph-gantt-ctrl-btn" + (tasksShowDone ? " is-active" : ""),
-        attr: { type: "button", "data-fc-assignees-show-done": "" },
-      });
-      doneBtn.addEventListener("click", () => { tasksShowDone = !tasksShowDone; renderAssigneesView(); });
-      const addBtn = rightCtrl.createEl("button", {
-        text: "+ Нова задача",
-        cls: "fc-zgraph-gantt-ctrl-btn fc-zgraph-new-project-btn",
-        attr: { type: "button", "data-fc-assignees-add": "" },
-      });
-      addBtn.addEventListener("click", () => {
-        const curG = activeAssigneeFilter && activeAssigneeFilter !== "__unassigned__" ? groups.get(activeAssigneeFilter) : null;
-        openCreateTaskModal({ defaultAssignee: curG?.assigneeName || "" });
-      });
-
-      const body = assigneesEl.createDiv({ cls: "fc-assignees-list" });
-      const sortedGroups = [...groups.values()].sort((a, b) => {
-        const ao = a.userId && onlineIds.has(String(a.userId).toLowerCase()) ? 1 : 0;
-        const bo = b.userId && onlineIds.has(String(b.userId).toLowerCase()) ? 1 : 0;
-        return (b.tasks.length > 0) - (a.tasks.length > 0) || bo - ao || a.name.localeCompare(b.name, "uk");
-      });
-      const visibleGroups = activeAssigneeFilter === "__unassigned__"
-        ? [unassigned]
-        : activeAssigneeFilter
-          ? (groups.has(activeAssigneeFilter) ? [groups.get(activeAssigneeFilter)] : [])
-          : [...sortedGroups, ...(unassigned.tasks.length ? [unassigned] : [])];
-
-      if (!visibleGroups.length) {
-        body.createDiv({ text: "Немає людей у FlightClub Obsidian або задач.", cls: "fc-zgraph-gantt-empty" });
-        return;
-      }
-      const initialsOf = (name) => {
-        const parts = String(name || "").replace(/[^\p{L}\p{N}\s]/gu, " ").trim().split(/\s+/).filter(Boolean);
-        return ((parts[0]?.[0] || "") + (parts[1]?.[0] || "")).toLocaleUpperCase("uk") || "?";
-      };
-      for (const g of visibleGroups) {
-        const isOnline = Boolean(g.userId && onlineIds.has(String(g.userId).toLowerCase()));
-        const sec = body.createDiv({
-          cls: "fc-assignee-section" + (g.tasks.length ? "" : " is-idle"),
-          attr: { "data-fc-assignee-group": g.name, ...(g.assigneeName && g.assigneeName !== g.name ? { "data-fc-assignee-name": g.assigneeName } : {}) },
-        });
-        const secHead = sec.createDiv({ cls: "fc-assignee-sec-head fc-assignee-person" });
-        const ava = secHead.createDiv({ cls: "fc-assignee-avatar" + (g === unassigned ? " is-empty" : ""), attr: { "aria-hidden": "true" } });
-        const safeAvatar = g.avatarUrl ? secureImageUrl(g.avatarUrl) : null;
-        if (safeAvatar) {
-          ava.createEl("img", { attr: { src: safeAvatar, alt: "", loading: "lazy", referrerpolicy: "no-referrer" } });
-        } else {
-          ava.createSpan({ text: g === unassigned ? "—" : initialsOf(g.name), cls: "fc-assignee-initials" });
-        }
-        if (isOnline) ava.createSpan({ cls: "fc-assignee-online", attr: { "data-fc-assignee-online": "1" } });
-        const idBox = secHead.createDiv({ cls: "fc-assignee-id" });
-        idBox.createSpan({ text: g.name, cls: "fc-assignee-sec-name" });
-        const subText = [g.subtitle, isOnline ? "онлайн" : ""].filter(Boolean).join(" · ");
-        if (subText) idBox.createSpan({ text: subText, cls: "fc-assignee-subtitle", attr: { "data-fc-assignee-subtitle": g.subtitle || "" } });
-        secHead.createSpan({ text: String(g.tasks.length), cls: "fc-assignee-count", attr: { title: `${g.tasks.length} активних задач` } });
-        const addForBtn = secHead.createEl("button", {
-          text: "+ Задача",
-          cls: "fc-zgraph-mini-pill fc-assignee-add",
-          attr: { type: "button", "data-fc-assignee-add-for": g.name, "aria-label": `Нова задача для ${g.name}` },
-        });
-        addForBtn.addEventListener("click", () => openCreateTaskModal({ defaultAssignee: g === unassigned ? "" : g.assigneeName }));
-        for (const t of g.tasks.sort((a, b) => (a.dueDate || "9999").localeCompare(b.dueDate || "9999"))) {
-          renderTaskItemRow(sec, t);
-        }
-      }
-    };
-
     const renderActiveDomView = () => {
       if (physicsLayout === "gantt") renderGanttView();
       else if (physicsLayout === "calendar") renderCalendarView();
-      else if (physicsLayout === "tasks") renderMyTasksView();
-      else if (physicsLayout === "assignees") renderAssigneesView();
     };
 
     const syncDateUi = () => {
@@ -25519,8 +25085,6 @@ module.exports = class FlightClubMarkdown extends Plugin {
       watermark.hidden = isDom;
       ganttEl.hidden = physicsLayout !== "gantt";
       calendarEl.hidden = physicsLayout !== "calendar";
-      tasksEl.hidden = physicsLayout !== "tasks";
-      assigneesEl.hidden = physicsLayout !== "assignees";
       physicsPanel.hidden = isDom;
       propsMenu.hidden = physicsLayout !== "gantt" && physicsLayout !== "calendar";
       if (isDom) tipEl.hidden = true;
@@ -25774,10 +25338,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       scheduleRender();
     });
     refreshBtn.addEventListener("click", () => {
-      void plugin.refreshVaultTasksCache?.().then(() => {
-        if (!destroyed) rebuild({ preserveViewport: true });
-      });
-      void plugin.loadObsidianActiveUsers?.({ force: true });
+      if (!destroyed) rebuild({ preserveViewport: true });
       void plugin.loadGraphEntityVisuals?.().then((updated) => {
         if (updated && !destroyed) rebuild({ preserveViewport: true });
       });
@@ -26135,12 +25696,6 @@ module.exports = class FlightClubMarkdown extends Plugin {
     syncModeUi();
     syncLayoutUi();
     rebuild();
-    void plugin.refreshVaultTasksCache?.().then((changed) => {
-      if (changed && !destroyed) rebuild({ preserveViewport: true });
-    });
-    void plugin.loadObsidianActiveUsers?.().then(() => {
-      if (!destroyed && (physicsLayout === "assignees" || physicsLayout === "tasks")) renderActiveDomView();
-    });
     void plugin.loadGraphEntityVisuals?.().then((updated) => {
       if (updated && !destroyed) rebuild({ preserveViewport: true });
     });
@@ -27065,112 +26620,6 @@ module.exports = class FlightClubMarkdown extends Plugin {
     }
     fcBalanceGrid(tplGrid);
 
-    // 5a. v1.17.4 ADMAX: people labels shown to every plugin user
-    if (this.accountIsAdmax) {
-      const peopleSection = wrap.createDiv({ cls: "fc-settings-section", attr: { "data-fc-settings-people-labels": "" } });
-      peopleSection.createEl("h3", { cls: "fc-settings-section-title", text: "Підписи людей" });
-      peopleSection.createEl("p", {
-        cls: "fc-sync-note",
-        text: "Ім’я та підпис другим рядком, які бачать усі в «Виконавцях» і меню задач.",
-      });
-      const peopleList = peopleSection.createDiv({ cls: "fc-settings-people-list" });
-      const draftPeople = {};
-      for (const [id, v] of Object.entries(this.currentPeopleLabels() || {})) draftPeople[id] = { ...v };
-      const renderPeopleRows = () => {
-        peopleList.empty?.();
-        const people = fcDedupeObsidianPeople(this.obsidianActiveUsers || []).filter((u) => u.id);
-        if (!people.length) {
-          peopleList.createEl("p", { cls: "fc-sync-note", text: "Список людей з’явиться після синхронізації з сайтом." });
-          return;
-        }
-        for (const u of people) {
-          const id = String(u.id).toLowerCase();
-          const row = peopleList.createDiv({ cls: "fc-settings-people-row", attr: { "data-fc-people-row": id } });
-          row.createSpan({ text: u.name, cls: "fc-settings-people-name" });
-          const nameIn = row.createEl("input", {
-            attr: { type: "text", maxlength: "60", placeholder: u.name, "aria-label": `Ім’я для ${u.name}`, "data-fc-people-label": id },
-          });
-          nameIn.value = draftPeople[id]?.displayLabel || "";
-          const subIn = row.createEl("input", {
-            attr: { type: "text", maxlength: "80", placeholder: u.roleLabel || "Роль або псевдонім", "aria-label": `Підпис для ${u.name}`, "data-fc-people-subtitle": id },
-          });
-          subIn.value = draftPeople[id]?.subtitle || "";
-          const sync = () => { draftPeople[id] = { displayLabel: nameIn.value, subtitle: subIn.value }; };
-          nameIn.addEventListener("input", sync);
-          subIn.addEventListener("input", sync);
-        }
-      };
-      renderPeopleRows();
-      if (!(this.obsidianActiveUsers || []).length) void this.loadObsidianActiveUsers?.({ force: true }).then(() => renderPeopleRows()).catch(() => {});
-      const savePeopleBtn = fcAppendButton(peopleSection, {
-        text: "Зберегти підписи для команди",
-        icon: "sync",
-        cls: "mod-cta fc-deck-btn",
-        attr: { "data-fc-settings-save-people-labels": "" },
-        onClick: async () => {
-          savePeopleBtn.disabled = true;
-          try {
-            const res = await this.saveTeamPeopleLabels(draftPeople);
-            new Notice(res.ok ? "Підписи людей збережено для всієї команди." : (res.error || "Не вдалося зберегти підписи."));
-          } finally {
-            savePeopleBtn.disabled = false;
-          }
-        },
-      });
-      savePeopleBtn.disabled = !hasToken || !this.accountVerified;
-    }
-
-    // 5b. Tasks & WhatsApp Quiet Hours Notifications
-    const taskNotifSection = wrap.createDiv({ cls: "fc-settings-section", attr: { "data-fc-settings-task-notify": "" } });
-    taskNotifSection.createEl("h3", { cls: "fc-settings-section-title", text: "Задачі та сповіщення WhatsApp" });
-    taskNotifSection.createEl("p", {
-      cls: "fc-sync-note",
-      text: "Сповіщення при призначенні задач групуються в один дайджест і не тривожать команду вночі (час за Києвом).",
-    });
-    const tnToggleRow = taskNotifSection.createEl("label", { cls: "fc-settings-check-row" });
-    const tnEnabledCb = tnToggleRow.createEl("input", {
-      attr: { type: "checkbox", "data-fc-task-notify-enabled": "" },
-    });
-    tnEnabledCb.checked = this.vaultConfig.taskNotifyEnabled !== false;
-    tnToggleRow.createSpan({ text: "Надсилати виконавцю сповіщення у WhatsApp при призначенні задачі" });
-    tnEnabledCb.addEventListener("change", async () => {
-      this.vaultConfig.taskNotifyEnabled = tnEnabledCb.checked;
-      await this.persist().catch(() => {});
-    });
-
-    const tnGrid = taskNotifSection.createDiv({ cls: "fc-task-notify-grid" });
-    const makeHourSel = (labelTxt, key, defVal, attrName) => {
-      const f = tnGrid.createEl("label", { cls: "fc-deck-field" });
-      f.createSpan({ text: labelTxt });
-      const sel = f.createEl("select", { attr: { [attrName]: "" } });
-      const cur = Number.isInteger(this.vaultConfig[key]) ? this.vaultConfig[key] : defVal;
-      for (let h = 0; h < 24; h++) {
-        const lbl = `${String(h).padStart(2, "0")}:00`;
-        const opt = sel.createEl("option", { text: lbl, attr: { value: String(h) } });
-        if (h === cur) opt.selected = true;
-      }
-      sel.addEventListener("change", async () => {
-        this.vaultConfig[key] = Number(sel.value);
-        await this.persist().catch(() => {});
-      });
-      return sel;
-    };
-    makeHourSel("Тихі години з (Київ)", "taskNotifyQuietStart", 22, "data-fc-task-quiet-start");
-    makeHourSel("Доставляти о (Київ)", "taskNotifyQuietEnd", 9, "data-fc-task-quiet-end");
-
-    const batchField = tnGrid.createEl("label", { cls: "fc-deck-field" });
-    batchField.createSpan({ text: "Групування дайджесту" });
-    const batchSel = batchField.createEl("select", { attr: { "data-fc-task-batch-min": "" } });
-    const curBatch = Number.isFinite(Number(this.vaultConfig.taskNotifyBatchMin)) ? Number(this.vaultConfig.taskNotifyBatchMin) : 15;
-    for (const [mVal, mLbl] of [[0, "Миттєво (0 хв)"], [15, "Кожні 15 хв (рекомендовано)"], [30, "Кожні 30 хв"], [60, "Кожні 60 хв"]]) {
-      const opt = batchSel.createEl("option", { text: mLbl, attr: { value: String(mVal) } });
-      if (mVal === curBatch) opt.selected = true;
-    }
-    batchSel.addEventListener("change", async () => {
-      this.vaultConfig.taskNotifyBatchMin = Number(batchSel.value);
-      await this.persist().catch(() => {});
-    });
-
     // 6. Diagnostics & Hotkeys
     const diagSection = wrap.createDiv({ cls: "fc-settings-section" });
     diagSection.createEl("h3", { cls: "fc-settings-section-title", text: "Діагностика та швидкі клавіші" });
@@ -27551,10 +27000,10 @@ module.exports = class FlightClubMarkdown extends Plugin {
         Boolean(this.vaultConfig.liveHeroCollapsed), Boolean(this.vaultConfig.radarCollapsed),
         Boolean(this.vaultConfig.recentVisitorsCollapsed), Boolean(this.recentVisitorsShowAll),
         Boolean(this.activityWeakNetwork), Boolean(this.canSeeExactLastSeen),
-        showAllOnline, this.liveRev || 0, activeLiveTarget?.key || "", sharedPath || "", sharedFileId || "",
+        showAllOnline, activeLiveTarget?.key || "", sharedPath || "", sharedFileId || "",
         this.selfLivePeer ? [this.selfLivePeer.name, this.selfLivePeer.line, this.selfLivePeer.actionDetail, this.selfLivePeer.canvasNodeId, this.selfLivePeer.heading] : null,
-        activeDocPeers.map(p => [p.clientId || p.userId, p.name, p.line, p.col, p.action, p.editing, p.actionDetail, p.source, p.color, p.canvasNodeId, p.canvasNodeLabel, p.heading]),
-        onlineRooms.map(r => [r.slug, r.fileId || "", r.title, Boolean(r.outsideDriveRoot), (r.peers || []).map(p => [p.clientId || p.userId, p.name, p.source, p.action, p.actionDetail, p.line, p.editing, p.color, p.canvasNodeId, p.canvasNodeLabel, p.heading])]),
+        activeDocPeers.map(p => [p.clientId || p.userId, p.name, p.line, p.action, p.editing, p.actionDetail, p.source, p.color, p.canvasNodeId, p.canvasNodeLabel, p.heading]),
+        onlineRooms.map(r => [r.slug, r.fileId || "", r.title, Boolean(r.outsideDriveRoot), r.syncBlockReason || "", (r.peers || []).map(p => [p.clientId || p.userId, p.name, p.source, p.action, p.actionDetail, p.line, p.editing, p.color, p.canvasNodeId, p.canvasNodeLabel, p.heading])]),
         (this.recentVaultVisitors || []).map(v => [v.userId, v.name, Boolean(v.isOnline), v.lastSeenAt || "", v.lastSeenBucket || "", v.lastDocTitle || "", v.lastDocId || "", v.lastDocPath || "", Boolean(v.outsideDriveRoot), Boolean(v.opsec)]),
         (this.sharedPeers || []).map(p => [p.userId, p.name, p.fileId, p.path, p.editing, p.actionDetail]),
         this.historyStateKey || "",
@@ -27567,6 +27016,24 @@ module.exports = class FlightClubMarkdown extends Plugin {
       ]),
     ]) : null;
 
+    const collabStructuralKey = host && activeTab === "collab" ? JSON.stringify([
+      file?.path || "",
+      liveMode.state,
+      Boolean(this.liveModeChanging),
+      Boolean(this.vaultConfig.liveHeroCollapsed),
+      Boolean(this.vaultConfig.radarCollapsed),
+      Boolean(this.vaultConfig.recentVisitorsCollapsed),
+      Boolean(this.recentVisitorsShowAll),
+      Boolean(this.activityWeakNetwork),
+      showAllOnline,
+      activeLiveTarget?.key || "",
+      sharedPath || "",
+      activeDocPeers.map(p => p.clientId || p.userId || p.name),
+      onlineRooms.map(r => [r.slug, r.fileId || "", Boolean(r.outsideDriveRoot), (r.peers || []).map(p => p.clientId || p.userId || p.name)]),
+      (this.recentVaultVisitors || []).length,
+      this.historyStateKey || "",
+    ]) : null;
+
     if (!host || host.bodyKey !== bodyKey) {
       const tabSwitched = host && host.lastTab !== null && host.lastTab !== activeTab;
       // Preserve active visitor tooltip: never destroy DOM mid-hover or mid-click on 4s activity poll!
@@ -27576,8 +27043,26 @@ module.exports = class FlightClubMarkdown extends Plugin {
           bodySlot.querySelector?.(".fc-recent-visitor-time.has-doc-tip:hover, .fc-recent-visitor-time.has-doc-tip.is-open")
         ),
       );
+      const nowRenderMs = Date.now();
+      const collabThrottled = Boolean(
+        host &&
+        !tabSwitched &&
+        activeTab === "collab" &&
+        host.lastTab === "collab" &&
+        host.collabStructuralKey === collabStructuralKey &&
+        host.lastCollabRenderAt &&
+        (nowRenderMs - host.lastCollabRenderAt) < 1_000,
+      );
       if (tipActiveInDom) {
         this._deferredDockRefresh = true;
+      } else if (collabThrottled) {
+        if (!this._collabThrottleTimer && typeof setTimeout === "function") {
+          const waitMs = Math.max(50, 1_000 - (nowRenderMs - host.lastCollabRenderAt));
+          this._collabThrottleTimer = setTimeout(() => {
+            this._collabThrottleTimer = null;
+            if (this.alive) this.refreshDockViews?.(true);
+          }, waitMs);
+        }
       } else {
       let preservedMentionCard = null;
       if (host && !tabSwitched && activeTab === "collab" && host.mentionCard && host.mentionCardFile === (file?.path || "")) {
@@ -27591,6 +27076,10 @@ module.exports = class FlightClubMarkdown extends Plugin {
         bodySlot.empty?.();
         host.bodyKey = bodyKey;
         host.lastTab = activeTab;
+        if (activeTab === "collab") {
+          host.lastCollabRenderAt = nowRenderMs;
+          host.collabStructuralKey = collabStructuralKey;
+        }
         if (typeof bodySlot.classList?.remove === "function") {
           bodySlot.classList.remove("fc-panel-enter");
           if (tabSwitched) {
@@ -27833,7 +27322,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
             attr: { "data-fc-safety-restore": "" },
             onClick: async () => {
               this.syncSafetyGate = null;
-              this.driveFiles?.clear?.();
+              this.clearDriveOnlyTrackers();
               this.driveFolders?.clear?.();
               this.pendingDriveDeletes = [];
               this.pendingDriveMoves = [];
@@ -27851,7 +27340,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
             attr: { "data-fc-safety-reset-base": "" },
             onClick: async () => {
               this.syncSafetyGate = null;
-              this.driveFiles?.clear?.();
+              this.clearDriveOnlyTrackers();
               this.driveFolders?.clear?.();
               this.pendingDriveDeletes = [];
               this.pendingDriveMoves = [];
@@ -29766,7 +29255,15 @@ module.exports = class FlightClubMarkdown extends Plugin {
     const updated = FC_YAML_PROPS.upsertYamlProperties(current, patch, { removeKeys, parseYaml: obsidian.parseYaml, unescapeBodyCallouts });
     if (updated === current) return false;
     this.markInternalSyncWrite?.(file.path);
-    if (typeof this.app.vault.process === "function") {
+    if (this.safeVaultIo && typeof this.safeVaultIo.safeVaultWrite === "function") {
+      await this.safeVaultIo.safeVaultWrite(file, updated, {
+        op: "yaml_props",
+        reason: "ensureNoteYamlProperties",
+        fileId: this.driveFiles?.get?.(file.path)?.fileId || null,
+        textFile: true,
+        allowShrink: true,
+      });
+    } else if (typeof this.app.vault.process === "function") {
       await this.app.vault.process(file, () => updated);
     } else if (typeof this.app.vault.modify === "function") {
       await this.app.vault.modify(file, updated);
@@ -29933,7 +29430,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
 
   platformNote(file) {
     if (!file) return null;
-    return FC_DRIVE_SYNC.platformBinding(file.path,this.app.metadataCache?.getFileCache(file)?.frontmatter,this.driveFiles?.get(file.path));
+    return FC_DRIVE_SYNC.platformBinding(file.path,this.app.metadataCache?.getFileCache(file)?.frontmatter,this.driveFiles?.get(file.path),this.vaultConfig?.localVaultRoot||"");
   }
 
   platformPublishBaseline(file,platform) {
@@ -30024,12 +29521,6 @@ module.exports = class FlightClubMarkdown extends Plugin {
             .onClick(() => void this.directSaveNote(file)),
         );
       }
-      menu.addItem((item) =>
-        item
-          .setTitle("Додати задачу [ ] у нотатку")
-          .setIcon("check-square")
-          .onClick(() => this.openQuickTaskModal({ defaultProjectPath: file.path })),
-      );
       menu.addItem((item) =>
         item
           .setTitle("🔗 Вставити згадку сайту (@Людина / Майно / Подія)")
@@ -31705,6 +31196,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       }
       changed = true;
     }
+    if (changed) this.invalidateDriveStructureCaches?.();
     if (!this._canvasMoveBusy) {
       if (changed) this.renderFileExplorerBadges();
       this.queuePublishCheck();

@@ -234,8 +234,68 @@ function isValidVaultPath(value) {
   ));
 }
 
-function isReservedSystemPath(fullPath) {
-  return RESERVED_LOCAL_ROOT.test(canonicalizeRelPath(String(fullPath || "")));
+function isReservedSystemPath(fullPath, localRoot = "") {
+  const clean = canonicalizeRelPath(String(fullPath || ""));
+  if (!clean) return false;
+  if (RESERVED_LOCAL_ROOT.test(clean)) return true;
+  const root = canonicalizeRelPath(String(localRoot || ""));
+  if (root) {
+    const cleanFold = foldPath(clean);
+    const rootFold = foldPath(root);
+    if (cleanFold.startsWith(rootFold + "/")) {
+      const rel = canonicalizeRelPath(clean.slice(root.length + 1));
+      if (RESERVED_LOCAL_ROOT.test(rel)) return true;
+    }
+  }
+  return false;
+}
+
+function stripNestedFlightClubPrefix(relPath) {
+  if (typeof relPath !== "string" || !relPath) return "";
+  let cur = nfc(relPath).replace(/\\/g, "/").replace(/\/+/g, "/").replace(/^\/+/, "");
+  let guard = 0;
+  while (/^FlightClub(?:_Vault[^/]*)?\//iu.test(cur) && guard++ < 16) {
+    cur = cur.replace(/^FlightClub(?:_Vault[^/]*)?\//iu, "");
+  }
+  return cur;
+}
+
+function classifyLocalVaultPath(filePath, localRoot = "", remoteFiles = null) {
+  const clean = canonicalizeRelPath(String(filePath || ""));
+  const root = canonicalizeRelPath(String(localRoot || ""));
+  if (!clean) {
+    return { inDriveRoot: false, outsideDriveRoot: false, isLegacyFlightClub: false, blockReason: null };
+  }
+  if (isReservedSystemPath(clean, root) || isIgnoredLocalFile(clean)) {
+    return { inDriveRoot: false, outsideDriveRoot: false, isLegacyFlightClub: false, blockReason: null };
+  }
+  if (isLegacyFlightClubSubtree(clean, root, remoteFiles)) {
+    return {
+      inDriveRoot: false,
+      outsideDriveRoot: true,
+      isLegacyFlightClub: true,
+      blockReason: "legacy_flightclub",
+    };
+  }
+  if (root) {
+    const cleanFold = foldPath(clean);
+    const rootFold = foldPath(root);
+    const insideRoot = cleanFold === rootFold || cleanFold.startsWith(rootFold + "/");
+    if (!insideRoot) {
+      return {
+        inDriveRoot: false,
+        outsideDriveRoot: true,
+        isLegacyFlightClub: false,
+        blockReason: null,
+      };
+    }
+  }
+  return {
+    inDriveRoot: true,
+    outsideDriveRoot: false,
+    isLegacyFlightClub: false,
+    blockReason: null,
+  };
 }
 
 function isIgnoredLocalFile(fullPath) {
@@ -320,9 +380,57 @@ function flattenArchiveFileName(relPath, maxLen = 140) {
   return `${compact}${ext}`;
 }
 
-function resolveArchiveBase(app) {
+// Cyrillic -> Latin confusable skeleton (INV-5: prevents `Р - R&D` duplicating `R - R&D`).
+const CYRILLIC_CONFUSABLE_SKELETON = Object.freeze({
+  "а": "a",
+  "с": "c",
+  "е": "e",
+  "н": "h",
+  "і": "i",
+  "к": "k",
+  "м": "m",
+  "о": "o",
+  "р": "r",
+  "т": "t",
+  "х": "x",
+});
+
+function normalizeFolderHomoglyphKey(name) {
+  const folded = foldPath(String(name || "").trim());
+  let out = "";
+  for (const ch of folded) out += CYRILLIC_CONFUSABLE_SKELETON[ch] || ch;
+  return out;
+}
+
+function resolveLocalVaultPath(relPath, localRoot = "") {
+  const cleanRel = canonicalizeRelPath(String(relPath || ""));
+  const cleanRoot = canonicalizeRelPath(String(localRoot || ""));
+  if (!cleanRoot) return cleanRel;
+  if (!cleanRel) return cleanRoot;
+  const relFold = foldPath(cleanRel);
+  const rootFold = foldPath(cleanRoot);
+  if (relFold === rootFold || relFold.startsWith(rootFold + "/")) return cleanRel;
+  return `${cleanRoot}/${cleanRel}`;
+}
+
+function resolveArchiveBase(app, localRoot = "") {
+  const root = canonicalizeRelPath(String(localRoot || ""));
+  const prefix = root ? `${root}/` : "";
+  // INV-5 / L-OBS-04 FIX: ANY non-empty localRoot (including "FlightClub") MUST keep Sync Archive inside `${prefix}`!
   try {
     const vault = app?.vault;
+    if (prefix) {
+      if (
+        vault?.getAbstractFileByPath?.(`${prefix}інше/00 FlightClub Sync Archive`) ||
+        vault?.getAbstractFileByPath?.(`${prefix}інше`)
+      ) {
+        return `${prefix}інше/00 FlightClub Sync Archive`;
+      }
+      if (vault?.getAbstractFileByPath?.(`${prefix}FlightClub Sync Archive`)) {
+        return `${prefix}FlightClub Sync Archive`;
+      }
+      return `${prefix}FlightClub Sync Archive`;
+    }
     if (vault?.getAbstractFileByPath?.("інше/00 FlightClub Sync Archive") || vault?.getAbstractFileByPath?.("інше")) {
       return "інше/00 FlightClub Sync Archive";
     }
@@ -330,7 +438,7 @@ function resolveArchiveBase(app) {
       return "FlightClub Sync Archive";
     }
   } catch {}
-  return "FlightClub Sync Archive";
+  return prefix ? `${prefix}FlightClub Sync Archive` : "FlightClub Sync Archive";
 }
 
 function resolveRelativeAttachmentPath(parentFilePath, relLink) {
@@ -395,12 +503,17 @@ module.exports = {
   RESERVED_LOCAL_ROOT,
   IGNORED_LOCAL_FILE,
   CYRILLIC_TO_LATIN_DIRECTION,
+  CYRILLIC_CONFUSABLE_SKELETON,
   nfc,
   foldPath,
+  normalizeFolderHomoglyphKey,
+  resolveLocalVaultPath,
   canonicalizeRelPath,
   isValidVaultPath,
   isReservedSystemPath,
   isIgnoredLocalFile,
+  stripNestedFlightClubPrefix,
+  classifyLocalVaultPath,
   isLegacyFlightClubSubtree,
   isLegacyRemoteFlightClubPath,
   hasCanonicalRemoteRoot,

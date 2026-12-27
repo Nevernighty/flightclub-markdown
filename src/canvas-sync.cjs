@@ -1,5 +1,77 @@
 "use strict";
 
+const MAX_CANVAS_BYTES = 1_048_576;
+const MAX_CANVAS_NODES = 2500;
+const MAX_CANVAS_EDGES = 7500;
+const STANDARD_CANVAS_NODE_TYPES = Object.freeze(["text", "file", "link", "group"]);
+const SAFE_CANVAS_NODE_TYPE_RE = /^[a-zA-Z0-9_-]{1,40}$/;
+
+const UTF8_TEXT_ENCODER = typeof TextEncoder !== "undefined" ? new TextEncoder() : null;
+
+function utf8ByteLength(str) {
+  if (UTF8_TEXT_ENCODER) {
+    return UTF8_TEXT_ENCODER.encode(str).byteLength;
+  }
+  return str.length;
+}
+
+function validateCanvasDocument(raw) {
+  if (typeof raw !== "string" || raw.includes("\0") || utf8ByteLength(raw) > MAX_CANVAS_BYTES) {
+    return { ok: false, code: "CONTENT_LIMIT", status: 413, doc: null };
+  }
+  const trimmed = raw.replace(/^\uFEFF/, "").trim();
+  if (!trimmed) {
+    return { ok: false, code: "INVALID_CANVAS", status: 422, doc: null };
+  }
+  let doc;
+  try {
+    doc = JSON.parse(trimmed);
+  } catch {
+    return { ok: false, code: "INVALID_CANVAS", status: 422, doc: null };
+  }
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
+    return { ok: false, code: "INVALID_CANVAS", status: 422, doc: null };
+  }
+  const nodes = doc.nodes === undefined ? [] : doc.nodes;
+  const edges = doc.edges === undefined ? [] : doc.edges;
+  if (!Array.isArray(nodes) || !Array.isArray(edges) || nodes.length > MAX_CANVAS_NODES || edges.length > MAX_CANVAS_EDGES) {
+    return { ok: false, code: "INVALID_CANVAS", status: 422, doc: null };
+  }
+  const ids = new Set();
+  for (const node of nodes) {
+    if (
+      !node ||
+      typeof node !== "object" ||
+      typeof node.id !== "string" ||
+      !node.id ||
+      ids.has(node.id) ||
+      typeof node.type !== "string" ||
+      !SAFE_CANVAS_NODE_TYPE_RE.test(node.type)
+    ) {
+      return { ok: false, code: "INVALID_CANVAS", status: 422, doc: null };
+    }
+    ids.add(node.id);
+  }
+  const edgeIds = new Set();
+  for (const edge of edges) {
+    if (
+      !edge ||
+      typeof edge !== "object" ||
+      typeof edge.id !== "string" ||
+      !edge.id ||
+      edgeIds.has(edge.id) ||
+      typeof edge.fromNode !== "string" ||
+      typeof edge.toNode !== "string" ||
+      !ids.has(edge.fromNode) ||
+      !ids.has(edge.toNode)
+    ) {
+      return { ok: false, code: "INVALID_CANVAS", status: 422, doc: null };
+    }
+    edgeIds.add(edge.id);
+  }
+  return { ok: true, code: null, status: 200, doc: { ...doc, nodes, edges } };
+}
+
 function readCanvas(raw) {
   if (typeof raw !== "string" || !raw.trim()) return null;
   try {
@@ -108,9 +180,8 @@ function mergeList(base, local, remote) {
     }
   }
   const shared = id => a.has(id) && l.has(id) && r.has(id) && merged.has(id);
-  const aOrder = [...a.keys()].filter(shared), lOrder = [...l.keys()].filter(shared), rOrder = [...r.keys()].filter(shared);
-  const localReordered = !same(aOrder, lOrder), remoteReordered = !same(aOrder, rOrder);
-  if (localReordered && remoteReordered && !same(lOrder, rOrder)) return null;
+  const aOrder = [...a.keys()].filter(shared), lOrder = [...l.keys()].filter(shared);
+  const localReordered = !same(aOrder, lOrder);
   const order = localReordered ? new Set([...l.keys(), ...r.keys()]) : ids;
   return [...order].map(id => merged.get(id)).filter(Boolean);
 }
@@ -344,6 +415,132 @@ function mergeCanvasBestEffort(baseRaw, localRaw, remoteRaw, { prefer = "local" 
   const { nodes: _rn, edges: _re, ...remoteMeta } = remote;
   const meta = mergeRecordBestEffort(base ? baseMeta : null, localMeta, remoteMeta, prefer);
   return retainCanvasMedia(serialize({ ...meta, nodes: mergedNodes, edges: mergedEdges }), localRaw, remoteRaw);
+}
+
+function checkCanvasMonotonicity(currentRaw, incomingRaw) {
+  const cur = readCanvas(currentRaw);
+  const inc = readCanvas(incomingRaw);
+  if (!cur || !inc) {
+    return {
+      ok: false,
+      parseError: true,
+      shrunk: true,
+      droppedNodes: [],
+      droppedEdges: [],
+      currentNodeCount: cur ? cur.nodes.length : 0,
+      incomingNodeCount: inc ? inc.nodes.length : 0,
+      currentEdgeCount: cur ? cur.edges.length : 0,
+      incomingEdgeCount: inc ? inc.edges.length : 0,
+    };
+  }
+  const incNodeIds = new Set(inc.nodes.map((n) => n.id));
+  const incEdgeIds = new Set(inc.edges.map((e) => e.id));
+  const droppedNodes = cur.nodes.filter((n) => !incNodeIds.has(n.id)).map((n) => n.id);
+  const droppedEdges = cur.edges.filter((e) => !incEdgeIds.has(e.id)).map((e) => e.id);
+  const shrunk = droppedNodes.length > 0 || droppedEdges.length > 0 || inc.nodes.length < cur.nodes.length;
+  return {
+    ok: !shrunk,
+    parseError: false,
+    shrunk,
+    droppedNodes,
+    droppedEdges,
+    currentNodeCount: cur.nodes.length,
+    incomingNodeCount: inc.nodes.length,
+    currentEdgeCount: cur.edges.length,
+    incomingEdgeCount: inc.edges.length,
+  };
+}
+
+function shortDeterministicHash(input) {
+  let h = 2166136261;
+  const s = String(input || "");
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(16).padStart(8, "0");
+}
+
+function canvasNodeContentDiffers(a, b) {
+  const fields = ["type", "text", "file", "url", "label", "subpath", "background"];
+  for (const key of fields) {
+    if (!same(a?.[key], b?.[key])) return true;
+  }
+  return false;
+}
+
+/**
+ * Strictly additive union merge for Canvas files (INV-3 / INV-5):
+ * Preserves 100% of local.nodes U remote.nodes and local.edges U remote.edges.
+ * When the same node ID was edited differently on both sides, preserves local under its ID
+ * and offsets the conflicting remote variant by +40px with a deterministic conflict ID.
+ */
+function mergeCanvasUnion(localRaw, remoteRaw) {
+  const local = readCanvas(localRaw);
+  const remote = readCanvas(remoteRaw);
+  if (!local || !remote) return null;
+  if (same(local, remote)) return retainCanvasMedia(localRaw, remoteRaw);
+
+  const localNodes = new Map(local.nodes.map((n) => [n.id, n]));
+  const remoteNodes = new Map(remote.nodes.map((n) => [n.id, n]));
+  const usedIds = new Set([...localNodes.keys(), ...remoteNodes.keys()]);
+  const mergedNodes = [];
+
+  for (const lNode of local.nodes) {
+    const rNode = remoteNodes.get(lNode.id);
+    if (!rNode || same(lNode, rNode)) {
+      mergedNodes.push(lNode);
+      continue;
+    }
+    // Preserve local node (retaining remote fc_media_url if local lacks it)
+    const keepLocal = (lNode.type === "file" && !lNode.fc_media_url && rNode.fc_media_url && lNode.file === rNode.file)
+      ? { ...lNode, fc_media_url: rNode.fc_media_url }
+      : lNode;
+    mergedNodes.push(keepLocal);
+    if (canvasNodeContentDiffers(lNode, rNode)) {
+      let dupId = `${rNode.id}-conflict-${shortDeterministicHash(stableJson(rNode))}`;
+      let seq = 1;
+      while (usedIds.has(dupId)) dupId = `${rNode.id}-conflict-${seq++}`;
+      usedIds.add(dupId);
+      const offsetNode = {
+        ...rNode,
+        id: dupId,
+        ...(typeof rNode.x === "number" ? { x: rNode.x + 40 } : {}),
+        ...(typeof rNode.y === "number" ? { y: rNode.y + 40 } : {}),
+      };
+      mergedNodes.push(offsetNode);
+    }
+  }
+  for (const rNode of remote.nodes) {
+    if (!localNodes.has(rNode.id)) {
+      mergedNodes.push(rNode);
+    }
+  }
+
+  const nodeIds = new Set(mergedNodes.map((n) => n.id));
+  const localEdges = new Map(local.edges.map((e) => [e.id, e]));
+  const mergedEdges = [];
+  for (const lEdge of local.edges) {
+    if (nodeIds.has(lEdge.fromNode) && nodeIds.has(lEdge.toNode)) {
+      mergedEdges.push(lEdge);
+    }
+  }
+  for (const rEdge of remote.edges) {
+    if (!localEdges.has(rEdge.id) && nodeIds.has(rEdge.fromNode) && nodeIds.has(rEdge.toNode)) {
+      mergedEdges.push(rEdge);
+    }
+  }
+
+  const { nodes: _ln, edges: _le, ...localMeta } = local;
+  const { nodes: _rn, edges: _re, ...remoteMeta } = remote;
+  const meta = { ...remoteMeta, ...localMeta };
+  const mergedDoc = { ...meta, nodes: mergedNodes, edges: mergedEdges };
+  let out = retainCanvasMedia(serialize(mergedDoc), localRaw, remoteRaw);
+  if (utf8ByteLength(out) > MAX_CANVAS_BYTES) {
+    out = JSON.stringify(mergedDoc) + "\n";
+    if (utf8ByteLength(out) > MAX_CANVAS_BYTES) return null;
+  }
+  return out;
 }
 
 // v1.17.6 · #15 Canvas media relink (DaVinci Resolve style): the user picks ONE folder, every broken file node is
@@ -676,6 +873,12 @@ function applyCanvasFileMoves(raw, movedEntries, { canvasDir = "", ambiguousBase
 }
 
 module.exports = {
+  MAX_CANVAS_BYTES,
+  MAX_CANVAS_NODES,
+  MAX_CANVAS_EDGES,
+  STANDARD_CANVAS_NODE_TYPES,
+  SAFE_CANVAS_NODE_TYPE_RE,
+  validateCanvasDocument,
   readCanvas,
   sanitizeCanvasJson,
   canonicalCanvasJson,
@@ -685,6 +888,8 @@ module.exports = {
   retainCanvasMedia,
   summarizeCanvasDiff,
   mergeCanvasBestEffort,
+  checkCanvasMonotonicity,
+  mergeCanvasUnion,
   planCanvasMediaRelink,
   applyCanvasMediaRelink,
   resolveCanvasRelPath,
