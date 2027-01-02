@@ -9405,3 +9405,33 @@ body .fc-zgraph-gantt-row .fc-zgraph-gantt-bar.fc-zgraph-gantt-bar.is-light-bar 
 }
 
 
+
+/* Editor controls only. Callout Studio owns the rendered callouts and theme. */
+.fc-callouts {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 14px;
+  min-width: 0;
+  padding: 0 2px 4px;
+}
+.fc-callouts > label:not([hidden]) {display:grid;gap:5px;min-width:0}
+.fc-callouts > label > span {color:var(--text-muted);font-size:var(--font-ui-small)}
+.fc-callouts > label > :is(input, select) {width:100%;min-width:0;min-height:38px;text-overflow:ellipsis}
+.fc-callouts > :is(p, pre, div) {grid-column:1/-1;margin:0;min-width:0}
+.fc-callouts-meta {color:var(--text-muted);font-size:var(--font-ui-small);line-height:1.45}
+.fc-callouts-preview {
+  font-family:var(--font-monospace);font-size:var(--font-ui-small);line-height:1.55;
+  white-space:pre-wrap;overflow-wrap:anywhere;overflow:auto;max-height:22vh;
+  border-inline-start:3px solid #ed2939;padding:9px 12px;background:var(--background-secondary);
+}
+.fc-callouts-preview:empty {display:none}
+.fc-callouts-actions {display:flex;flex-wrap:wrap;gap:10px;justify-content:space-between;padding-top:12px;border-top:1px solid var(--background-modifier-border)}
+.fc-callouts-actions > button {min-height:40px;white-space:normal;max-width:100%;height:auto}
+.fc-callouts-actions > button.mod-cta {background:#bd182c;color:#fff}
+.fc-callouts-actions > button.mod-cta:hover {background:#a51225}
+@media (max-width:550px) {
+  .fc-callouts {grid-template-columns:minmax(0,1fr);gap:10px}
+  .fc-callouts > label > :is(input,select), .fc-callouts-actions > button {min-height:44px}
+  .fc-callouts-actions > button {width:100%}
+  .fc-callouts-actions > button.mod-cta {order:-1}
+}

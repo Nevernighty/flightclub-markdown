@@ -57,6 +57,9 @@ const bundled = [
   "})();",
 ].join("\n");
 
+const contextMarker = "/*__FC_CONTEXT_CALLOUTS__*/";
+if (source.split(contextMarker).length !== 2) throw new Error("Expected one context callout placeholder");
+const contextBundle = "const FC_CONTEXT_CALLOUTS = (() => {\nconst module = { exports: {} };\n" + input("fc-callouts.cjs") + "\nreturn module.exports;\n})();";
 const teamPluginsMarker = "/*__FC_TEAM_PLUGINS__*/";
 if (source.split(teamPluginsMarker).length !== 2) throw new Error("Expected one team plugins placeholder");
 const bundledTeamPlugins = "const FC_TEAM_PLUGINS = (() => {\nconst module = { exports: {} };\n" + input("team-plugins.cjs") + "\nreturn module.exports;\n})();";
@@ -95,6 +98,7 @@ const bundledDiff = "const FC_MARKDOWN_DIFF = (() => {\n" + sharedDiff + "\nretu
 const builtJs = source
   .replace(marker, () => "data:image/png;base64," + logo)
   .replace(sync, () => bundled)
+  .replace(contextMarker, () => contextBundle)
   .replace(teamPluginsMarker, () => bundledTeamPlugins)
   .replace(eventPublishMarker, () => bundledEventPublish)
   .replace(directInstallerMarker, () => directInstaller)

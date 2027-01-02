@@ -9,7 +9,8 @@ const { MarkdownView, Menu, Modal, Notice, Platform, Plugin, TFile, TFolder, req
 /*__FC_PLUGIN_UPDATE__*/
 /*__FC_MARKDOWN_MEDIA__*/
 /*__FC_MARKDOWN_DIFF__*/
-const PLUGIN_VERSION = "1.20.6";
+/*__FC_CONTEXT_CALLOUTS__*/
+const PLUGIN_VERSION = "1.21.0";
 
 function fcSanitizeTeamSettingsPayload({ coreConfigs = null, plugins = null } = {}) {
   const hasLegacyPrefix = (rawPath) => (
@@ -4474,6 +4475,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       }),
     );
 
+    FC_CONTEXT_CALLOUTS.register(this, obsidian);
     this.addCommand({ id: "sync-vault-folder", name: "Синхронізувати спільну папку FlightClub Sync", callback: () => void this.previewTreeSync() });
     this.addCommand({
       id: "drive-sync-now",
@@ -17493,6 +17495,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
         pending_delete_confirm:"Файл видалено локально. Він не повернеться: підтвердіть видалення в Drive або відновіть файл.",
         trash_remote_edited:"Після вашого видалення файл змінив інший учасник. Підтвердіть видалення в Drive або відновіть нову версію.",
         restored_remote_edit:"Файл було видалено локально, але інший учасник змінив його на Drive: відновлено нову версію.",
+        remote_delete_local_edits:"На Drive файл відсутній, а локальна копія містить непередані зміни. Її залишено на місці. Звірте версії перед відновленням або видаленням.",
         unlisted_on_drive:"Drive ще не показує цей файл у списку. Локальну копію збережено; повторна перевірка під час наступної синхронізації.",
         moved_outside_sync_root:"Папку перенесено за межі кореня синхронізації. Drive не змінено, дублікат не завантажено. Структуру в Drive змінює ADMAX.",
         oversized:"Файл перевищує ліміт розміру синхронізації (1 МБ для тексту, 8 МБ для зображень).",
