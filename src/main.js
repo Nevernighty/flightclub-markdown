@@ -10,7 +10,9 @@ const { MarkdownView, Menu, Modal, Notice, Platform, Plugin, TFile, TFolder, req
 /*__FC_MARKDOWN_MEDIA__*/
 /*__FC_MARKDOWN_DIFF__*/
 /*__FC_CONTEXT_CALLOUTS__*/
-const PLUGIN_VERSION = "1.21.0";
+/*__FC_CALLOUTS_RENDER__*/
+/*__FC_CONFLICT_ACTIONS__*/
+const PLUGIN_VERSION = "1.22.0";
 
 function fcSanitizeTeamSettingsPayload({ coreConfigs = null, plugins = null } = {}) {
   const hasLegacyPrefix = (rawPath) => (
@@ -4476,6 +4478,9 @@ module.exports = class FlightClubMarkdown extends Plugin {
     );
 
     FC_CONTEXT_CALLOUTS.register(this, obsidian);
+    if (typeof FC_CALLOUTS_RENDER?.registerNativeCalloutRendering === "function") {
+      FC_CALLOUTS_RENDER.registerNativeCalloutRendering(this, obsidian);
+    }
     this.addCommand({ id: "sync-vault-folder", name: "Синхронізувати спільну папку FlightClub Sync", callback: () => void this.previewTreeSync() });
     this.addCommand({
       id: "drive-sync-now",
@@ -17371,9 +17376,13 @@ module.exports = class FlightClubMarkdown extends Plugin {
       batchUploadBtn.disabled = true;
       batchDownloadBtn.disabled = true;
       const selectedEntries = new Set();
+      const deleteConflictReasons = Array.isArray(FC_CONFLICT_ACTIONS?.DELETE_CONFLICT_REASONS)
+        ? FC_CONFLICT_ACTIONS.DELETE_CONFLICT_REASONS
+        : ["remote_delete_local_edits", "pending_delete_confirm", "trash_remote_edited"];
+      const nonBatchReasons = new Set(["ambiguous_path", "path_collision", "duplicate_binding", "unsupported", ...deleteConflictReasons]);
 
       const updateBatchBar = () => {
-        const selectable = visible.filter(e => !["ambiguous_path", "path_collision", "duplicate_binding", "unsupported"].includes(e.reason));
+        const selectable = visible.filter(e => !nonBatchReasons.has(e.reason));
         const checkedCount = selectable.filter(e => selectedEntries.has(e)).length;
         const hasSelectable = selectable.length > 0;
         selectAllCb.disabled = busy || !hasSelectable;
@@ -17396,7 +17405,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
       };
 
       const runBatchDirection = async (direction) => {
-        const targets = visible.filter(e => selectedEntries.has(e) && !["ambiguous_path", "path_collision", "duplicate_binding", "unsupported"].includes(e.reason));
+        const targets = visible.filter(e => selectedEntries.has(e) && !nonBatchReasons.has(e.reason));
         if (!targets.length || !current() || busy) return;
         busy = true;
         this.reviewSyncBusy = true;
@@ -17449,7 +17458,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
 
       selectAllCb.addEventListener("change", () => {
         if (busy) return;
-        const selectable = visible.filter(e => !["ambiguous_path", "path_collision", "duplicate_binding", "unsupported"].includes(e.reason));
+        const selectable = visible.filter(e => !nonBatchReasons.has(e.reason));
         if (selectAllCb.checked) {
           for (const e of selectable) selectedEntries.add(e);
         } else {
@@ -17475,6 +17484,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
         moved_local: ["Переміщено", "is-saved"],
         moved_remote: ["Переміщено в Drive", "is-uploaded"],
         moved_folder_remote: ["Папку оновлено", "is-uploaded"],
+        trashed_remote: ["Видалено в Drive", "is-uploaded"],
         dirty: ["Локальні правки", "is-dirty"],
         conflict: ["Конфлікт", "is-conflict"],
         archived_conflict: ["Архів конфлікту", "is-conflict"],
@@ -17708,7 +17718,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
           }
         }
         if (entry.reason === "unsupported") return;
-        if (["ambiguous_path", "path_collision", "duplicate_binding"].includes(entry.reason)) {
+        if (["ambiguous_path", "path_collision", "duplicate_binding", ...deleteConflictReasons].includes(entry.reason)) {
           const resolver = detail.createDiv({
             cls: "fc-sync-conflict-resolver",
             attr: { "data-fc-special-conflict": entry.reason },
@@ -17755,19 +17765,25 @@ module.exports = class FlightClubMarkdown extends Plugin {
             }
             return backupPath;
           };
-          const finishSpecialConflict = async (message, { triggerDownload = false, queuePush = false, includePlatform = false } = {}) => {
+          const finishSpecialConflict = async (message, { triggerDownload = false, queuePush = false, includePlatform = false, nextStatus = "saved", structureMode = null } = {}) => {
             if (!sameAccount()) return;
             if (Array.isArray(this.lastDuplicateCopies) && entry.fileId) {
               this.lastDuplicateCopies = this.lastDuplicateCopies.filter(d => d?.fileId !== entry.fileId);
             }
             const totals = initialEntry ? null : this.syncTotals?.[channel];
-            const counter = entry.status === "conflict" ? "conflicts" : entry.status;
-            if (totals && counter !== "saved") {
-              totals[counter] = Math.max(0, (totals[counter] || 0) - 1);
-              totals.saved = (totals.saved || 0) + 1;
+            const counter = entry.status === "conflict"
+              ? "conflicts"
+              : entry.status === "archived_conflict"
+                ? "archivedConflicts"
+                : entry.status === "archived_delete"
+                  ? "archivedRemoteDelete"
+                  : entry.status;
+            if (totals && counter !== nextStatus) {
+              if (typeof totals[counter] === "number") totals[counter] = Math.max(0, totals[counter] - 1);
+              if (nextStatus === "saved") totals.saved = (totals.saved || 0) + 1;
             }
             entry.resolved = true;
-            entry.status = "saved";
+            entry.status = nextStatus;
             entry.reason = null;
             selectedEntries.delete(entry);
             this.syncDrivePreviewDesyncFromTotals?.();
@@ -17780,7 +17796,12 @@ module.exports = class FlightClubMarkdown extends Plugin {
             if (queuePush) this.queuePublishCheck();
             if (open) { draw(); status.setAttribute("tabindex", "-1"); status.focus(); }
             if (triggerDownload) {
-              void this.startVaultDownload(undefined, { pushLocal: false, ...(includePlatform ? { includePlatform: true } : {}), showResults: false });
+              void this.startVaultDownload(undefined, {
+                pushLocal: false,
+                ...(includePlatform ? { includePlatform: true } : {}),
+                ...(structureMode ? { structureMode } : {}),
+                showResults: false,
+              });
             }
           };
           const askConfirm = (explanation, triggerBtn, runAction) => {
@@ -18161,6 +18182,158 @@ module.exports = class FlightClubMarkdown extends Plugin {
                 );
               });
             }
+          } else if (entry.reason === "remote_delete_local_edits") {
+            const canWrite = Boolean(this.vaultConfig?.pairedCanEdit || this.accountIsAdmax);
+            const localAf = this.app.vault.getAbstractFileByPath(entry.path);
+            const hasLocal = localAf instanceof TFile;
+            resolver.createEl("h4", { text: "Оберіть дію для локальних правок" });
+            if (!canWrite) {
+              resolver.createEl("p", {
+                cls: "fc-sync-review-note",
+                text: "Акаунт має доступ лише для читання: можна прийняти видалення (локальна копія збережеться в архіві).",
+              });
+            }
+            const delActions = resolver.createDiv({ cls: "fc-sync-review-actions fc-sync-review-actions-top" });
+            if (hasLocal && canWrite) {
+              const recreateBtn = delActions.createEl("button", {
+                text: "Зберегти на Drive як нову нотатку",
+                cls: "mod-cta fc-btn-local-keep",
+                attr: { type: "button", "data-fc-resolve-recreate-drive": "" },
+              });
+              recreateBtn.addEventListener("click", () => {
+                askConfirm(
+                  `Зніме застаріле посилання Drive у властивостях «${entry.path}» (із копією в Машині часу) та завантажить файл у Google Drive як нову нотатку.`,
+                  recreateBtn,
+                  async () => {
+                    const res = await FC_CONFLICT_ACTIONS.resolveRemoteDeleteRecreate({
+                      plugin: this,
+                      entry,
+                      isFile: f => f instanceof TFile,
+                    });
+                    await finishSpecialConflict(
+                      res.mode === "recreated"
+                        ? `Нотатку збережено на Google Drive як новий файл (v${res.version || "1"}).`
+                        : "Прив’язку оновлено. Запущено відправку нотатки на Google Drive.",
+                      {
+                        nextStatus: res.mode === "recreated" ? "created_remote" : "saved",
+                        queuePush: Boolean(res.queuePush),
+                      },
+                    );
+                  },
+                );
+              });
+            }
+            const acceptDelBtn = delActions.createEl("button", {
+              text: "Прийняти видалення (в архів + прибрати)",
+              cls: hasLocal && canWrite ? "fc-btn-secondary-danger" : "mod-cta",
+              attr: { type: "button", "data-fc-resolve-accept-remote-delete": "" },
+            });
+            acceptDelBtn.addEventListener("click", () => {
+              askConfirm(
+                hasLocal
+                  ? `Локальний файл «${entry.path}» спершу буде збережено у «${archiveRoot}/conflict-resolved», після чого прибрано з робочої папки та з прив’язки синхронізації.`
+                  : `Очистить застарілу прив’язку синхронізації для «${entry.path}».`,
+                acceptDelBtn,
+                async () => {
+                  const res = await FC_CONFLICT_ACTIONS.resolveRemoteDeleteAccept({
+                    plugin: this,
+                    entry,
+                    archiveLocalCopy,
+                    isFile: f => f instanceof TFile,
+                    driveSyncModule: FC_DRIVE_SYNC,
+                  });
+                  await finishSpecialConflict(
+                    res.backupPath
+                      ? `Локальну копію збережено в архів (${res.backupPath}), файл прибрано.`
+                      : "Застарілу прив’язку очищено.",
+                    { nextStatus: "saved" },
+                  );
+                },
+              );
+            });
+            if (hasLocal && /\.(?:md|markdown|canvas|txt|json)$/i.test(entry.path)) {
+              try {
+                const rawLocal = await this.app.vault.read(localAf);
+                if (current() && generation === epoch) {
+                  const previewDetails = resolver.createEl("details", { cls: "fc-sync-conflict-diff" });
+                  previewDetails.open = true;
+                  previewDetails.createEl("summary", { text: "Попередній перегляд локальних змін" });
+                  const pre = previewDetails.createEl("pre", { cls: "fc-sync-conflict-preview" });
+                  const clipped = rawLocal.length > 1600 ? rawLocal.slice(0, 1600) + "\n…" : rawLocal;
+                  pre.createEl("code", { text: clipped || "(порожній файл)" });
+                }
+              } catch {}
+            }
+          } else if (entry.reason === "pending_delete_confirm" || entry.reason === "trash_remote_edited") {
+            const canWrite = Boolean(this.vaultConfig?.pairedCanEdit || this.accountIsAdmax);
+            const isRemoteEdited = entry.reason === "trash_remote_edited";
+            resolver.createEl("h4", {
+              text: isRemoteEdited
+                ? "Відновити свіжу версію чи видалити в Drive?"
+                : "Підтвердьте видалення або відновлення файлу",
+            });
+            const locDelActions = resolver.createDiv({ cls: "fc-sync-review-actions fc-sync-review-actions-top" });
+            const restoreBtn = locDelActions.createEl("button", {
+              text: "Відновити файл із Drive",
+              cls: isRemoteEdited ? "mod-cta fc-btn-remote-keep" : "fc-btn-remote-keep",
+              attr: { type: "button", "data-fc-resolve-restore-from-drive": "" },
+            });
+            restoreBtn.addEventListener("click", () => {
+              askConfirm(
+                `Скасує очікуване видалення для «${entry.path}» і завантажить актуальну версію файлу з Google Drive у ваш Vault.`,
+                restoreBtn,
+                async () => {
+                  const res = await FC_CONFLICT_ACTIONS.resolveLocalDeleteRestoreFromDrive({
+                    plugin: this,
+                    entry,
+                  });
+                  if (!res.ok) {
+                    confirmBox.empty();
+                    const msg = res.message || "Файл уже відсутній на Google Drive.";
+                    status.setText(msg);
+                    new Notice(msg);
+                    return;
+                  }
+                  await finishSpecialConflict(
+                    res.mode === "restored_single"
+                      ? `Файл «${entry.path.split("/").at(-1) || entry.path}» відновлено з Google Drive.`
+                      : "Чергу видалення скасовано. Відновлюємо файл із Google Drive…",
+                    {
+                      nextStatus: "saved",
+                      triggerDownload: Boolean(res.triggerDownload),
+                      structureMode: res.triggerDownload ? "revert" : null,
+                    },
+                  );
+                },
+              );
+            });
+            if (canWrite && entry.fileId && typeof this.driveClient?.trashSingleFile === "function") {
+              const confirmTrashBtn = locDelActions.createEl("button", {
+                text: "Видалити у Google Drive",
+                cls: isRemoteEdited ? "fc-btn-secondary-danger" : "mod-cta",
+                attr: { type: "button", "data-fc-resolve-confirm-delete-drive": "" },
+              });
+              confirmTrashBtn.addEventListener("click", () => {
+                askConfirm(
+                  isRemoteEdited
+                    ? `Перемістить актуальну версію «${entry.path}» у кошик Google Drive (включно з останніми правками колег) і очистить прив’язку синхронізації.`
+                    : `Перемістить «${entry.path}» у кошик Google Drive та очистить чергу видалення.`,
+                  confirmTrashBtn,
+                  async () => {
+                    const res = await FC_CONFLICT_ACTIONS.resolveLocalDeleteConfirmDrive({
+                      plugin: this,
+                      entry,
+                    });
+                    await finishSpecialConflict(
+                      res.alreadyTrashed
+                        ? "Файл уже перебував у кошику Google Drive. Прив’язку очищено."
+                        : "Файл переміщено у кошик Google Drive.",
+                      { nextStatus: "trashed_remote" },
+                    );
+                  },
+                );
+              });
+            }
           }
           return;
         }
@@ -18322,7 +18495,7 @@ module.exports = class FlightClubMarkdown extends Plugin {
           const row=list.createEl("li");
           const badge = statusBadgeMeta[entry.status] || [entry.status, "is-quiet"];
           const rowTop = row.createDiv({ cls: "fc-sync-review-row-top" });
-          const canSelect = !["ambiguous_path", "path_collision", "duplicate_binding", "unsupported"].includes(entry.reason);
+          const canSelect = !nonBatchReasons.has(entry.reason);
           if (canSelect) {
             const cb = rowTop.createEl("input", {
               cls: "fc-sync-review-row-cb",

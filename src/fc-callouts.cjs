@@ -127,7 +127,7 @@ function unchanged(plugin,s) {
     throw Error("Ця нотатка доступна лише для читання.");
   const session=plugin.liveSession?.file===file ? plugin.liveSession : null;
   if (plugin.treeSyncBusy || plugin.driveDownloading || plugin.publishingDrive || plugin.updatingPlugin ||
-      session?.busy || session?.conflict || session?.batch || session?.applyingRemote)
+      session?.busy || session?.conflict || session?.batch || session?.canvasPendingEdit)
     throw Error("Завершіть синхронізацію або узгодьте конфлікт і спробуйте ще раз.");
 }
 async function commit(plugin,s,patch,active=()=>true) {
@@ -165,16 +165,16 @@ function register(plugin,{Modal,Notice}) {
     modal.onClose=()=>{open=false;panels.delete(modal);root.empty();};
     modal.titleEl.setText("Оформити фрагмент");
     root.addClass("fc-callouts");
-    root.createEl("p",{cls:"fc-callouts-meta",text:studio?"Callout Studio · Стилі з вашого сховища":"Блоки Obsidian · Увімкніть Callout Studio для заголовків і фраз"});
+    root.createEl("p",{cls:"fc-callouts-meta",text:studio?"Callout Studio · Стилі з вашого сховища":"Вбудовані стилі FlightClub · Блоки, заголовки та позначки в рядку"});
     const field=(name,tag)=>{const row=root.createEl("label");row.createEl("span",{text:name});return row.createEl(tag);};
     const options=(node,list)=>list.forEach(([value,text])=>node.createEl("option",{text,attr:{value}}));
     const type=field("Тип","select");
     options(type,Array.from(types.values(),c=>[c.id,c.title+"  ·  "+c.id]));
     type.value=pick.id;
     const mode=field("Формат","select");
-    options(mode,[["block","Блок"],...(studio?[["heading","Заголовок"],["inline","У рядку"]]:[])]);
-    if (studio && s.from.line===s.to.line && !same(s.from,s.to) && (s.from.ch || s.to.ch!==s.lines[s.start].length)) mode.value="inline";
-    else if (studio && /^#{1,6}\s/.test(s.body)) mode.value="heading";
+    options(mode,[["block","Блок"],["heading","Заголовок"],["inline","У рядку"]]);
+    if (s.from.line===s.to.line && !same(s.from,s.to) && (s.from.ch || s.to.ch!==s.lines[s.start].length)) mode.value="inline";
+    else if (/^#{1,6}\s/.test(s.body)) mode.value="heading";
     const title=field("Назва","input");title.value=pick.title;title.maxLength=140;
     const fold=field("Показ","select"); options(fold,[["","Без згортання"],["+","Відкритий"],["-","Згорнутий"]]);
     if (pick.id==="warning") fold.value="+";
@@ -204,7 +204,7 @@ function register(plugin,{Modal,Notice}) {
       for (const e of [add,recent,title,mode,fold,type]) e.disabled=true;
       try {
         const current=catalog(plugin.app);
-        if (!current.types.has(type.value)||(!current.studio && mode.value!=="block")) throw Error("Стиль став недоступним. Відкрийте меню знову.");
+        if (!current.types.has(type.value)) throw Error("Стиль став недоступним. Відкрийте меню знову.");
         const patch=plan(s,mode.value,type.value,title.value,fold.value);
         status.textContent="Перевіряємо локальну копію…";
         if (await commit(plugin,s,patch,()=>open)) {modal.close();editor.focus();}
@@ -216,7 +216,7 @@ function register(plugin,{Modal,Notice}) {
     };
     preview(); panels.add(modal); modal.open();
   };
-  plugin.addCommand({id:"context-callout",name:"Оформити фрагмент · Callout Studio",editorCallback:show});
+  plugin.addCommand({id:"context-callout",name:"Оформити фрагмент · FlightClub",editorCallback:show});
   plugin.addCommand({id:"callout-recovery",name:"Історія цієї нотатки · Машина часу",editorCallback:(_,v)=>void plugin.openTimeMachineModal(v.file?.path||"")});
   plugin.registerEvent(plugin.app.workspace.on("editor-menu",(menu,editor,view)=>{
     if (view?.file?.extension==="md") menu.addItem(i=>i.setTitle("Оформити фрагмент · FlightClub").setIcon("text-quote").onClick(()=>show(editor,view)));
