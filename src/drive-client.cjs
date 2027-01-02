@@ -2840,6 +2840,36 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
       await safeIo.safeVaultDelete(fileObj, { reason, fileId });
       disk.delete(oldPath.normalize("NFC").toLowerCase());
     }
+    // A TFile is mutable. Guard the original path, the binding and the live
+    // editor before archiving and again after the WAL's asynchronous writes.
+    const pendingLocalDelete = new Set();
+    function canArchiveLocal(file, path, fileId, tracked) {
+      sameIdentity(identity);
+      const current = lookupNfc(path);
+      return !isCancelled() && file.path === path && vault.getAbstractFileByPath(path) === file
+        && (!current?.fileId || (tracked && current.fileId === fileId && current.userId === identity.userId))
+        && !isEditorDirty(file) && !isActivelyTyping(file) && !isActiveLiveFile(path)
+        && !leases.isLiveProtected(path) && !leases.isLiveProtected(fileId);
+    }
+    async function archiveAndRemove(file, path, fileId, tracked, rel, bytes, hash, category) {
+      const originalBindingId = lookup(path)?.fileId;
+      const canDelete = () => canArchiveLocal(file, path, fileId, tracked) && lookup(path)?.fileId === originalBindingId;
+      const defer = () => {
+        pendingLocalDelete.add(file);
+        counts.deferred++;
+        emit("deferred", null, path, { reason: "open_editor", fileId });
+        return null;
+      };
+      if (!canDelete()) return defer();
+      const backup = await writeArchiveBackup(rel, bytes, category);
+      if (!canDelete()) return defer();
+      const result = await safeIo.safeVaultDelete(file, {
+        reason: "sync_delete", fileId, expectedSha256: hash, canDelete, onDeleting: markInternalPath,
+      });
+      if (!result?.ok || result.skipped) return defer();
+      disk.delete(nfcKey(path));
+      return backup;
+    }
     async function writeArchiveBackup(relPath, bytesBuffer, category = "conflicts") {
       const archiveBase = archiveRootDir();
       const baseFlat = flattenArchiveFileName(relPath || "note.md");
@@ -3354,6 +3384,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
         const chunk = uniqueIds.slice(off, off + 50);
         try {
           const res = await syncCall(identity, { checkIds: chunk.join(","), revision: listing.bindingRevision });
+          if (res?.bindingRevision && res.bindingRevision !== listing.bindingRevision) throw syncError("ROOT_BINDING_CHANGED");
           if (res && res.results && typeof res.results === "object") {
             for (const idStr of chunk) {
               const st = res.results[idStr];
@@ -3374,7 +3405,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
     };
     const confirmGoneOnDrive = async (fileId, rowBindingRev = null) => {
       const idStr = String(fileId || "");
-      if (!ID.test(idStr)) return true;
+      if (!ID.test(idStr)) return false;
       if (bindingTransition && (rootSwitched || !rowBindingRev || rowBindingRev !== listing.bindingRevision)) return true;
       if (probeGoneCache.has(idStr)) return probeGoneCache.get(idStr);
       if (probeGonePending.has(idStr)) return probeGonePending.get(idStr);
@@ -5046,7 +5077,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
           emit("deferred", null, trackedPath, { reason: "open_editor" });
           continue;
         }
-        step4Candidates.push({ trackedPath, row, existing: existingNfc || existing });
+        step4Candidates.push({ trackedPath, row, existing: existingNfc || existing, originalPath: (existingNfc || existing)?.path });
       }
       if (step4Candidates.length > 0 && !bindingTransition) {
         await probeBatchGoneOnDrive(step4Candidates.map(item => item.row.fileId));
@@ -5066,7 +5097,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
         }));
         if (probeFatal) throw probeFatal;
       }
-      for (const { trackedPath, row, existing } of step4Candidates) {
+      for (const { trackedPath, row, existing, originalPath } of step4Candidates) {
         if (isCancelled()) break;
         if (!(await confirmGoneOnDrive(row.fileId, row.bindingRevision))) {
           counts.deferred++;
@@ -5074,11 +5105,26 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
           continue;
         }
         if (existing instanceof TFile) {
+          if (!canArchiveLocal(existing, originalPath, row.fileId, true)) {
+            pendingLocalDelete.add(existing);
+            counts.deferred++;
+            emit("deferred", null, trackedPath, { reason: "open_editor", fileId: row.fileId });
+            continue;
+          }
           const localBytes = await vault.readBinary(existing);
           const localHash = await hashBytes(localBytes);
           const localClean = Boolean(!bindingTransition && row?.sha256 && (localHash === row.sha256 || (row.remoteSha256 && localHash === row.remoteSha256)));
-          const backup = await writeArchiveBackup(row.sourcePath || trackedPath, localBytes, bindingTransition ? "migrated-checkpoint" : "deleted-on-drive");
-          await removeLocal(existing);
+          // Retain unpushed edits and their binding. Step 5 must not recreate
+          // the deleted document on Drive or overwrite it on the next pass.
+          if (!localClean && !bindingTransition && !allowSafetyOverride) {
+            pendingLocalDelete.add(existing);
+            counts.conflicts++;
+            emit("conflict", null, trackedPath, { reason: "remote_delete_local_edits", fileId: row.fileId });
+            continue;
+          }
+          const backup = await archiveAndRemove(existing, originalPath, row.fileId, true, row.sourcePath || trackedPath,
+            localBytes, localHash, bindingTransition ? "migrated-checkpoint" : "deleted-on-drive");
+          if (!backup) continue;
           counts.archivedRemoteDelete++;
           if (bindingTransition) counts.migratedArchive++;
           else if (localClean) counts.cleanRemoteDelete++;
@@ -5189,6 +5235,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
       const toCreate = [];
       for (const file of vault.getAllLoadedFiles()) {
         if (!(file instanceof TFile)) continue;
+        if (pendingLocalDelete.has(file)) continue;
         if (isReservedSystemPath(file.path) || IGNORED_LOCAL_FILE.test(file.path)) continue;
         if (deferredStructureLocalPaths.has(file.path)) continue;
         const rel = stripPrefix(file.path);
@@ -5240,7 +5287,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
           continue;
         }
         const format = formatForExtension(file.path);
-        if (format) toCreate.push({ file, rel, format, statMtime, statSize });
+        if (format) toCreate.push({ file, originalPath: file.path, rel, format, statMtime, statSize });
       }
       if (toCreate.length) {
         // Defense-in-depth against RC-2 duplicate folder race: when 2+ parallel uploads target the same
@@ -5317,7 +5364,7 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
         uploadProgress.step(toCreate[0]?.file?.path || null, "uploading");
         await Promise.all(Array.from({ length: Math.min(4, toCreate.length) }, async () => {
           while (!fatal && createNext < toCreate.length && !isCancelled()) {
-            const { file, rel, format, statMtime, statSize } = toCreate[createNext++];
+            const { file, originalPath, rel, format, statMtime, statSize } = toCreate[createNext++];
             uploadProgress.step(file.path, "uploading");
             if (isActiveLiveFile(file.path) || leases.isLiveProtected(file.path)) { uploadProgress.settle(file.path, "deferred"); continue; }
             try {
@@ -5392,10 +5439,13 @@ function createDriveClient({ app, requestUrl, origin, TFile, TFolder, getIdentit
                       continue;
                     }
                     const gone = await confirmGoneOnDrive(embeddedId);
-                    if (gone) {
-                      const backup = await writeArchiveBackup(rel, localBytes, "deleted-on-drive");
-                      await removeLocal(file);
-                      forget(file.path);
+                    // An unbound note can contain a copied YAML link. A 404
+                    // alone does not establish that the note itself was trashed.
+                    if (gone && remoteStatusById.get(embeddedId) === "trashed") {
+                      const backup = await archiveAndRemove(file, originalPath, embeddedId, false, rel,
+                        localBytes, await hashBytes(localBytes), "deleted-on-drive");
+                      if (!backup) continue;
+                      forget(originalPath);
                       counts.archivedRemoteDelete++;
                       counts.backups.push({ path: file.path, backupPath: backup, reason: "deleted_on_drive" });
                       emit("archived_delete", null, file.path, { backupPath: backup, fileId: embeddedId });

@@ -575,6 +575,19 @@ function createSafeVaultIo({
       reason: meta.reason || "delete",
       fileId: meta.fileId || null,
     });
+    // A sync archive may predate an edit, a rename or a replacement at the
+    // same path. Verify the archived bytes against BOTH the WAL pre-image
+    // and the current file. Never mark a rejected change as an internal edit.
+    if (meta.expectedSha256 !== undefined) {
+      const held = { ok: false, skipped: true, reason: "local_changed", walFile: wal.walFile };
+      const sameFile = () => fileObj.path === targetPath && vault.getAbstractFileByPath(targetPath) === fileObj;
+      if (!sameFile() || !meta.expectedSha256 || wal.prevSha256 !== meta.expectedSha256) return held;
+      const latest = await readExistingBytes(fileObj);
+      if (latest === null || await computeSha256(latest) !== meta.expectedSha256) return held;
+      if (!sameFile() || (meta.canDelete && !meta.canDelete())) return held;
+      if (typeof vault.trash !== "function" && typeof vault.delete !== "function") return held;
+      meta.onDeleting?.(targetPath);
+    }
     markInternalPath(targetPath);
     if (typeof vault.trash === "function") await vault.trash(fileObj, false);
     else if (typeof vault.delete === "function") await vault.delete(fileObj);
