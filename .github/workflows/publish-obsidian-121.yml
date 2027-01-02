@@ -1,0 +1,53 @@
+name: Publish FlightClub Markdown 1.21.0
+on:
+  push:
+    branches: ["release/publish-obsidian-1.21.0"]
+    paths: [".github/workflows/publish-obsidian-121.yml"]
+permissions: {}
+concurrency: flightclub-markdown-1-21-0
+jobs:
+  release:
+    if: github.repository == 'Nevernighty/flightclub-markdown' && github.ref == 'refs/heads/release/publish-obsidian-1.21.0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: e9d6ca913f1c58c1cdca78bec874a7d876b3fd97
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.x"
+      - name: Check the reviewed source, run tests and reproduce assets
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "e9d6ca913f1c58c1cdca78bec874a7d876b3fd97"
+          test "$(git rev-parse HEAD^{tree})" = "004bbccb41f56cf7f7291044c39a793b455cabc9"
+          node -e 'const m = require("./manifest.json"); if (m.version !== "1.21.0" || require("./versions.json")[m.version] !== m.minAppVersion) process.exit(1)'
+          node --test src/sync-guard.test.cjs
+          npm run build
+          npm run verify:compliance
+          sha256sum -c <<'END'
+          d6802ac5dca64946990a7fac6b31ba98ee599a174f0fc5081373263624806a02  main.js
+          2c5c894a7dc5a5431617f1ce9630649b075b45bf66250329b16c2343ddc9c915  manifest.json
+          206cfe07866360962573a66cdd77a7c542fe88775e8e839408128d279d04a25e  styles.css
+          END
+      - uses: actions/attest@v4
+        with:
+          subject-path: |
+            main.js
+            manifest.json
+            styles.css
+      - name: Publish the verified release without replacing any prior tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: Nevernighty/flightclub-markdown
+        run: |
+          set -euo pipefail
+          test "$(gh api repos/Nevernighty/flightclub-markdown/git/ref/heads/main --jq .object.sha)" = "460e3e8efacb9486b8deb4d7a02f148cdee2c787"
+          test "$(gh api repos/Nevernighty/flightclub-markdown/git/matching-refs/tags/1.21.0 --jq length)" = 0
+          gh release create 1.21.0 --target e9d6ca913f1c58c1cdca78bec874a7d876b3fd97 --title '1.21.0' --notes 'FlightClub Markdown 1.21.0. Локальні зміни зберігаються, якщо файл зникає на Drive. Команда «Оформити фрагмент» пропонує тип блоку за контекстом і додає попередній перегляд. Для додаткових стилів окремо увімкніть Callout Studio в плагінах спільноти. Перед оновленням збережіть резервну копію сховища.' main.js manifest.json styles.css
